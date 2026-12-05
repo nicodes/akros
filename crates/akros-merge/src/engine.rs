@@ -1,3 +1,5 @@
+mod stale;
+
 use crate::api::{get, pages};
 use crate::{BotCommit, Change, GitHub, Result, Tier, classify, verified_updates};
 use akros_config::MergePolicy;
@@ -21,6 +23,8 @@ pub enum State {
     Waiting,
     NeedsRebase,
     RebaseRequested,
+    NeedsValidation,
+    ValidationRequested,
     Ready,
     Paused,
     Merged,
@@ -36,6 +40,8 @@ pub struct Evaluation {
     pub reason: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_commit: Option<String>,
+    #[serde(skip)]
+    validated_tree: Option<String>,
 }
 
 pub struct Engine<'a, G> {
@@ -138,6 +144,7 @@ impl<'a, G: GitHub> Engine<'a, G> {
             .iter()
             .filter(|run| {
                 run.status == "completed"
+                    && !run.validation_dispatch()
                     && matches!(run.event.as_str(), "push" | "workflow_dispatch")
                     && matches!(run.conclusion.as_deref(), Some("success" | "failure"))
                     && run.workflow_id == workflow.id
@@ -229,6 +236,7 @@ impl<'a, G: GitHub> Engine<'a, G> {
             state,
             reason,
             merge_commit: None,
+            validated_tree: None,
         };
         if pull.number != number || !pull.eligible(self.repository) {
             return Ok(report(
@@ -282,6 +290,14 @@ impl<'a, G: GitHub> Engine<'a, G> {
                 .and_then(Value::as_str)
                 != Some(base.as_str())
         {
+            if self.policy.validate_stale {
+                let mut evaluation = report(
+                    State::NeedsValidation,
+                    "Proposed merge into current main requires validation",
+                );
+                self.stale_validation(&mut evaluation)?;
+                return Ok(evaluation);
+            }
             return Ok(report(
                 State::NeedsRebase,
                 "Pull request must be rebased onto the current main",
@@ -321,6 +337,7 @@ impl<'a, G: GitHub> Engine<'a, G> {
             State::NeedsRebase => {
                 self.request_rebase(&mut evaluation)?;
             }
+            State::NeedsValidation => self.dispatch_validation(&mut evaluation)?,
             State::Ready => self.merge_ready(&mut evaluation, deploy)?,
             _ => {}
         }
@@ -392,6 +409,7 @@ impl<'a, G: GitHub> Engine<'a, G> {
                     && run.workflow_id == workflow.id
                     && run.path == workflow.path
                     && run.repository.matches(self.repository)
+                    && !run.validation_dispatch()
                     && matches!(run.event.as_str(), "push" | "workflow_dispatch")
                     && run.conclusion.as_deref() != Some("cancelled")
             })
@@ -410,15 +428,16 @@ impl<'a, G: GitHub> Engine<'a, G> {
             evaluation.reason = "Enable Allow merge commits before using Akros auto-merge";
             return Ok(());
         }
-        let head_commit: Value = get(
-            self.github,
-            &format!("repos/{repository}/git/commits/{}", evaluation.head),
-        )?;
-        let head_tree = head_commit
-            .pointer("/tree/sha")
-            .and_then(Value::as_str)
-            .filter(|sha| valid_sha(sha))
-            .ok_or("Pull request head has no valid tree SHA")?;
+        let tree = match &evaluation.validated_tree {
+            Some(tree) => tree.clone(),
+            None => {
+                let commit: Value = get(
+                    self.github,
+                    &format!("repos/{repository}/git/commits/{}", evaluation.head),
+                )?;
+                commit_tree(&commit)?.to_owned()
+            }
+        };
         let mut destinations = vec!["ci.yml"];
         if deploy {
             destinations.push("deploy.yml");
@@ -439,7 +458,8 @@ impl<'a, G: GitHub> Engine<'a, G> {
         let fresh: Pull = get(self.github, &format!("repos/{repository}/pulls/{number}"))?;
         if !fresh.eligible(repository)
             || fresh.head.sha != evaluation.head
-            || fresh.base.sha != evaluation.base
+            || fresh.mergeable == Some(false)
+            || (evaluation.validated_tree.is_none() && fresh.base.sha != evaluation.base)
             || self.main()? != evaluation.base
         {
             evaluation.state = State::Waiting;
@@ -474,7 +494,7 @@ impl<'a, G: GitHub> Engine<'a, G> {
             .ok_or("GitHub merged the PR but supplied no valid merge commit SHA")?;
         evaluation.merge_commit = Some(sha.to_owned());
 
-        let delivery = self.verify_and_dispatch(evaluation, sha, head_tree, &workflows);
+        let delivery = self.verify_and_dispatch(evaluation, sha, &tree, &workflows);
         match delivery {
             Ok(()) => {
                 evaluation.state = State::Merged;
@@ -766,6 +786,14 @@ fn valid_sha(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn commit_tree(commit: &Value) -> Result<&str> {
+    commit
+        .pointer("/tree/sha")
+        .and_then(Value::as_str)
+        .filter(|sha| valid_sha(sha))
+        .ok_or_else(|| "GitHub commit has no valid tree SHA".into())
+}
+
 #[derive(Deserialize)]
 struct Actor {
     login: String,
@@ -842,6 +870,18 @@ struct Run {
     repository: Repository,
     status: String,
     conclusion: Option<String>,
+    display_title: Option<String>,
+    actor: Option<Actor>,
+}
+
+impl Run {
+    fn validation_dispatch(&self) -> bool {
+        self.event == "workflow_dispatch"
+            && self
+                .display_title
+                .as_deref()
+                .is_some_and(|title| title.starts_with("validate #"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -854,6 +894,15 @@ struct Job {
     name: String,
     head_sha: String,
     run_attempt: u64,
+    status: String,
+    conclusion: Option<String>,
+    #[serde(default)]
+    steps: Vec<Step>,
+}
+
+#[derive(Deserialize)]
+struct Step {
+    name: String,
     status: String,
     conclusion: Option<String>,
 }

@@ -92,7 +92,11 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
         };
         let terminal = matches!(
             evaluation.state,
-            State::Merged | State::DeliveryError | State::Paused | State::RebaseRequested
+            State::Merged
+                | State::DeliveryError
+                | State::Paused
+                | State::RebaseRequested
+                | State::ValidationRequested
         );
         results.push(evaluation);
         if terminal {
