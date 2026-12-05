@@ -26,6 +26,13 @@ pub(super) fn render(
         .and_then(Value::as_array)
         .ok_or("Expected native release targets")?;
     let publication = section(manifest, "publication")?;
+    let first_version = match text(publication, "initial")?.unwrap_or("first") {
+        "first" => "FIRST_VERSION=0.0.1",
+        "bump" => {
+            "case \"$BUMP\" in patch) FIRST_VERSION=0.0.1 ;; minor) FIRST_VERSION=0.1.0 ;; major) FIRST_VERSION=1.0.0 ;; *) exit 1 ;; esac"
+        }
+        _ => return Err("Unsupported initial release policy".into()),
+    };
     let validation_timeout = timeout(publication, "validation_timeout", 45)?;
     let acceptance_timeout = timeout(publication, "acceptance_timeout", 30)?;
     let ci = section(manifest, "ci")?;
@@ -56,22 +63,23 @@ pub(super) fn render(
             "native release target",
         )?;
         let target = text(value, "target")?.ok_or("Missing native Rust target")?;
-        let (runner, architecture) = match target {
-            "x86_64-unknown-linux-musl" => ("ubuntu-24.04", "x86_64"),
-            "aarch64-unknown-linux-musl" => ("ubuntu-24.04-arm", "arm64"),
+        let (runner, platform, architecture) = match target {
+            "x86_64-unknown-linux-musl" => ("ubuntu-24.04", "Linux", "x86_64"),
+            "aarch64-unknown-linux-musl" => ("ubuntu-24.04-arm", "Linux", "arm64"),
+            "x86_64-apple-darwin" => ("macos-15-intel", "Darwin", "x86_64"),
+            "aarch64-apple-darwin" => ("macos-15", "Darwin", "arm64"),
             _ => return Err(format!("Unsupported native release target {target}").into()),
         };
         if text(value, "runner")? != Some(runner)
             || text(value, "arch")? != Some(architecture)
-            || text(value, "platform")? != Some("Linux")
+            || text(value, "platform")? != Some(platform)
             || text(value, "extension")? != Some("tar.gz")
         {
-            return Err(format!(
-                "Expected a matching Linux runner and archive declaration for {target}"
-            )
-            .into());
+            return Err(
+                format!("Expected a matching runner and archive declaration for {target}").into(),
+            );
         }
-        let archive = format!("{binary}_Linux_{architecture}.tar.gz");
+        let archive = format!("{binary}_{platform}_{architecture}.tar.gz");
         let release_timeout = timeout(value, "timeout_minutes", validation_timeout)?;
         let ci_timeout = previous
             .iter()
@@ -82,8 +90,14 @@ pub(super) fn render(
         if !archive_names.insert(archive.clone()) {
             return Err("Native artifact names must be distinct".into());
         }
-        ci_targets.push_str(&row(target, runner, architecture, ci_timeout));
-        release_targets.push_str(&row(target, runner, architecture, release_timeout));
+        ci_targets.push_str(&row(target, runner, platform, architecture, ci_timeout));
+        release_targets.push_str(&row(
+            target,
+            runner,
+            platform,
+            architecture,
+            release_timeout,
+        ));
     }
     if archive_names.is_empty() {
         return Err("At least one native archive must be declared".into());
@@ -117,6 +131,7 @@ pub(super) fn render(
     ci.push_str(&CI.replace("@MATRIX@", ci_targets.trim_end()));
     let release = RELEASE
         .replace("@MATRIX@", release_targets.trim_end())
+        .replace("@FIRST_VERSION@", first_version)
         .replace("@ACCEPTANCE_TIMEOUT@", &acceptance_timeout.to_string())
         .replace("@PREFIX@", prefix)
         .replace("@BINARY@", binary)
@@ -132,8 +147,8 @@ pub(super) fn render(
     })
 }
 
-fn row(target: &str, runner: &str, architecture: &str, minutes: i64) -> String {
+fn row(target: &str, runner: &str, platform: &str, architecture: &str, minutes: i64) -> String {
     format!(
-        "          - target: {target}\n            runner: {runner}\n            arch: {architecture}\n            timeout_minutes: {minutes}\n"
+        "          - target: {target}\n            runner: {runner}\n            platform: {platform}\n            arch: {architecture}\n            timeout_minutes: {minutes}\n"
     )
 }

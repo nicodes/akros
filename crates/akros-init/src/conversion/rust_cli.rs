@@ -2,7 +2,9 @@ use super::render::{
     insert, json_strings, paths, render_config, render_dependabot, section, set_task, shell,
     supported, timeout, token,
 };
-use super::{DEPENDABOT, Pin, Result, Stack, read_yaml, relative, remove_generated, strings, text};
+use super::{
+    DEPENDABOT, Pin, Result, Stack, boolean, read_yaml, relative, remove_generated, strings, text,
+};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -44,6 +46,8 @@ pub(super) fn render(
             "files",
             "version_arguments",
             "version_fields",
+            "version_template",
+            "release_metadata",
             "native_targets",
         ],
         "Rust CLI package",
@@ -51,9 +55,17 @@ pub(super) fn render(
     let binary = text(package, "binary")?
         .filter(|name| token(name))
         .ok_or("Expected a declared executable name")?;
-    if strings(package, "files")? != ["README.md", "LICENSE"] {
+    let files = strings(package, "files")?;
+    if files != ["README.md", "LICENSE"]
+        && (files != ["README.md"] || root.join("LICENSE").exists())
+    {
         return Err(
-            "The Rust CLI converter requires the standard README and LICENSE archive files".into(),
+            "The Rust CLI converter requires the standard README and optional LICENSE archive files".into(),
+        );
+    }
+    if boolean(package, "release_metadata")? == Some(true) {
+        return Err(
+            "The Rust CLI converter requires an archive without embedded release metadata".into(),
         );
     }
     let publication = section(manifest, "publication")?;
@@ -68,8 +80,10 @@ pub(super) fn render(
         ],
         "Rust CLI publication",
     )?;
-    if text(publication, "initial")?.unwrap_or("first") != "first"
-        || text(publication, "version_identity")?.unwrap_or("tag") != "tag"
+    if !matches!(
+        text(publication, "initial")?.unwrap_or("first"),
+        "first" | "bump"
+    ) || text(publication, "version_identity")?.unwrap_or("tag") != "tag"
     {
         return Err(
             "The Rust CLI converter currently requires first-version and tag identity settings"
@@ -113,6 +127,21 @@ fn render_mise(
         return Err("Expected the generated Cookbook Mise task block".into());
     }
     let mut mise: DocumentMut = kept.parse()?;
+    if let Some(version) = mise["tools"]
+        .get("cargo:cargo-audit")
+        .and_then(Item::as_str)
+        .map(str::to_owned)
+    {
+        mise["tools"]
+            .as_table_mut()
+            .ok_or("Expected a tool table")?
+            .remove("cargo:cargo-audit");
+        insert(
+            &mut mise["tools"],
+            "aqua:rustsec/rustsec/cargo-audit",
+            value(version),
+        )?;
+    }
     for (name, version) in [
         (
             "github:nicodes/akros",
@@ -239,22 +268,37 @@ fn render_mise(
     unit.extend(node(plan, "unit")?);
     set_task(tasks, "test:unit", "Run Cargo and UI unit checks", unit)?;
 
-    let security = section(manifest, "security")?;
-    supported(security, &["rust_inventory_manifests"], "Rust security")?;
-    let manifests = strings(security, "rust_inventory_manifests")?;
+    let inventory = manifest.contains_key("security");
+    let manifests = if inventory {
+        let security = section(manifest, "security")?;
+        supported(security, &["rust_inventory_manifests"], "Rust security")?;
+        let evidence = section(manifest, "artifacts")?;
+        supported(evidence, &["evidence_paths"], "Rust build evidence")?;
+        if strings(evidence, "evidence_paths")? != [".artifacts/security/rust-source.json"] {
+            return Err(
+                "The Rust CLI converter requires the declared source inventory report path".into(),
+            );
+        }
+        strings(security, "rust_inventory_manifests")?
+    } else if !manifest.contains_key("artifacts")
+        && components
+            .get("rust")
+            .and_then(Value::as_array)
+            .is_some_and(|rust| {
+                rust.len() == 1
+                    && rust[0].get("manifest").and_then(Value::as_str) == Some("Cargo.toml")
+            })
+    {
+        vec!["Cargo.toml"]
+    } else {
+        return Err("Multi-package Rust projects must declare a source inventory".into());
+    };
     if manifests.is_empty()
         || manifests
             .iter()
             .any(|name| !relative(name) || !name.ends_with("Cargo.toml"))
     {
         return Err("Declare the Cargo manifests in the Rust security inventory".into());
-    }
-    let evidence = section(manifest, "artifacts")?;
-    supported(evidence, &["evidence_paths"], "Rust build evidence")?;
-    if strings(evidence, "evidence_paths")? != [".artifacts/security/rust-source.json"] {
-        return Err(
-            "The Rust CLI converter requires the declared source inventory report path".into(),
-        );
     }
     let mut security_tasks =
         vec!["gitleaks dir --redact --no-banner --max-target-megabytes=4 .".to_owned()];
@@ -266,9 +310,13 @@ fn render_mise(
                 .ok_or("Expected a UTF-8 Cargo lockfile path")?,
         );
         security_tasks.push(format!("cargo audit --file {lockfile}"));
-        security_tasks.push(format!("mkdir -p .artifacts/security/rust-inputs/{index} && cp -- {lockfile} .artifacts/security/rust-inputs/{index}/Cargo.lock"));
+        if inventory {
+            security_tasks.push(format!("mkdir -p .artifacts/security/rust-inputs/{index} && cp -- {lockfile} .artifacts/security/rust-inputs/{index}/Cargo.lock"));
+        }
     }
-    security_tasks.push("trivy fs --quiet --scanners vuln --pkg-types library --include-dev-deps --list-all-pkgs --format json --output .artifacts/security/rust-source.json .artifacts/security/rust-inputs".to_owned());
+    if inventory {
+        security_tasks.push("trivy fs --quiet --scanners vuln --pkg-types library --include-dev-deps --list-all-pkgs --format json --output .artifacts/security/rust-source.json .artifacts/security/rust-inputs".to_owned());
+    }
     security_tasks.extend(node(plan, "security")?);
     set_task(
         tasks,
@@ -301,7 +349,7 @@ fn render_mise(
     );
     integration.insert(
         1,
-        "sha256sum --check .artifacts/build/executable.sha256".to_owned(),
+        "shasum -a 256 --check .artifacts/build/executable.sha256".to_owned(),
     );
     set_task(
         tasks,
@@ -312,9 +360,9 @@ fn render_mise(
     set_task(
         tasks,
         "test:native",
-        "Verify native linkage and run the integration checks",
+        "Verify static linkage on the Linux release targets",
         vec![format!(
-            "if test -n \"${{AKROS_RUST_TARGET:-}}\"; then ELF_HEADERS=$(readelf -W -l -d .artifacts/build/{}) && ! printf '%s\\n' \"$ELF_HEADERS\" | grep -Eq 'INTERP|\\(NEEDED\\)'; fi",
+            "case ${{AKROS_RUST_TARGET:-}} in *-linux-*) ELF_HEADERS=$(readelf -W -l -d .artifacts/build/{}) && ! printf '%s\\n' \"$ELF_HEADERS\" | grep -Eq 'INTERP|\\(NEEDED\\)' ;; esac",
             shell(binary)
         )],
     )?;
@@ -337,12 +385,16 @@ fn render_mise(
 
 fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Result<Vec<String>> {
     let components = section(manifest, "components")?;
+    let mut operations = node(plan, "build")?;
     let ui = components
         .get("ui")
-        .and_then(Value::as_array)
-        .ok_or("Expected a UI build declaration")?;
-    let mut operations = node(plan, "build")?;
-    for ui in ui {
+        .map(|value| {
+            value
+                .as_array()
+                .ok_or("Expected a list of UI build declarations")
+        })
+        .transpose()?;
+    for ui in ui.into_iter().flatten() {
         let ui = ui.as_table().ok_or("Expected a UI table")?;
         supported(ui, &["required_files"], "embedded UI")?;
         for path in strings(ui, "required_files")? {
@@ -362,19 +414,45 @@ fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Re
         .get("rust")
         .and_then(Value::as_array)
         .ok_or("Missing declared Cargo components")?;
+    let package = section(manifest, "package")?;
+    let simple = !components.contains_key("native");
     let roles = components
         .get("native")
-        .and_then(Value::as_array)
-        .ok_or("Expected the native component graph")?;
-    if roles.len() != cargo.len() || rust.len() != cargo.len() {
-        return Err("Expected one native role for each declared Cargo build vector".into());
-    }
+        .map(|value| {
+            value
+                .as_array()
+                .ok_or("Expected the native component graph")
+        })
+        .transpose()?;
     if native {
         operations.push("test -n \"$AKROS_RUST_TARGET\"".to_owned());
         operations
             .push("case \"$AKROS_RUST_ARCH\" in x86_64|arm64) ;; *) exit 1 ;; esac".to_owned());
     }
-    for ((vector, component), role) in cargo.iter().zip(rust).zip(roles) {
+    let target = if native {
+        " --target \"$AKROS_RUST_TARGET\""
+    } else {
+        ""
+    };
+    if simple {
+        if cargo.len() != 1
+            || rust.len() != 1
+            || rust[0].get("manifest").and_then(Value::as_str) != Some("Cargo.toml")
+            || strings(package, "version_arguments")? != ["--version"]
+            || text(package, "version_template")? != Some("{binary} {version}\nsource: {commit}")
+        {
+            return Err(
+                "Expected one root Cargo executable with standard two-line version output".into(),
+            );
+        }
+        operations.push(format!(
+            "COMMIT=$(git rev-parse HEAD); env COMMIT=\"$COMMIT\" VERSION=\"${{AKROS_RELEASE_TAG:-dev}}\" {}{target}",
+            render_command(&cargo[0])?,
+        ));
+    } else if roles.is_none_or(|roles| roles.len() != cargo.len() || rust.len() != cargo.len()) {
+        return Err("Expected one native role for each declared Cargo build vector".into());
+    }
+    for ((vector, component), role) in cargo.iter().zip(rust).zip(roles.into_iter().flatten()) {
         let role = role.as_table().ok_or("Expected a native role table")?;
         supported(
             role,
@@ -419,9 +497,7 @@ fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Re
             command.push(' ');
             command.push_str(&shell(argument));
         }
-        if native {
-            command.push_str(" --target \"$AKROS_RUST_TARGET\"");
-        }
+        command.push_str(target);
         operations.push(command);
         if native {
             let role_binary = text(role, "binary")?
@@ -438,47 +514,49 @@ fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Re
                 .parent()
                 .and_then(Path::to_str)
                 .ok_or("Expected the native output directory")?;
-            operations.push(format!("mkdir -p {} && install -m 755 \"${{CARGO_TARGET_DIR:-target}}/$AKROS_RUST_TARGET/release/{role_binary}\" {}\"Linux_$AKROS_RUST_ARCH\"", shell(parent), shell(literal)));
+            operations.push(format!("mkdir -p {} && install -m 755 \"${{CARGO_TARGET_DIR:-target}}/$AKROS_RUST_TARGET/release/{role_binary}\" {}\"${{AKROS_RUST_PLATFORM:-$(uname -s)}}_$AKROS_RUST_ARCH\"", shell(parent), shell(literal)));
         }
     }
     operations.push("mkdir -p .artifacts/build".to_owned());
     let target_dir = if native { "/$AKROS_RUST_TARGET" } else { "" };
     operations.push(format!("install -m 755 \"${{CARGO_TARGET_DIR:-target}}{target_dir}/release/{binary}\" .artifacts/build/{}", shell(binary)));
-    let target = if native {
-        " --target \"$AKROS_RUST_TARGET\""
-    } else {
-        ""
-    };
     operations.push("akros clean dist".to_owned());
     operations.push(format!(
         "akros package --tag \"${{AKROS_RELEASE_TAG:-build}}\" --binary {}{target} --output dist",
         shell(binary)
     ));
-    let package = section(manifest, "package")?;
-    let fields = section(package, "version_fields")?;
-    if fields.get("result.commit").and_then(Value::as_str) != Some("{commit}")
-        || fields.get("result.version").and_then(Value::as_str) != Some("{version}")
-        || strings(package, "version_arguments")? != ["--json", "version"]
-    {
-        return Err(
-            "The native version verifier needs a mapping for the declared machine identity".into(),
-        );
+    if simple {
+        operations.push(format!(
+            "actual=$(.artifacts/build/{} --version) && expected=$(printf '%s %s\\nsource: %s' {} \"${{AKROS_RELEASE_TAG:-dev}}\" \"$(git rev-parse HEAD)\") && test \"$actual\" = \"$expected\"",
+            shell(binary), shell(binary),
+        ));
+    } else {
+        let fields = section(package, "version_fields")?;
+        if fields.get("result.commit").and_then(Value::as_str) != Some("{commit}")
+            || fields.get("result.version").and_then(Value::as_str) != Some("{version}")
+            || strings(package, "version_arguments")? != ["--json", "version"]
+        {
+            return Err(
+                "The native version verifier needs a mapping for the declared machine identity"
+                    .into(),
+            );
+        }
+        operations.push(format!(".artifacts/build/{} --json version | jq -e --arg commit \"$(git rev-parse HEAD)\" '.result.commit == $commit' >/dev/null", shell(binary)));
+        operations.push(format!("if test -n \"${{AKROS_RELEASE_TAG:-}}\"; then .artifacts/build/{} --json version | jq -e --arg version \"$AKROS_RELEASE_TAG\" '.result.version == $version' >/dev/null; fi", shell(binary)));
     }
-    operations.push(format!(".artifacts/build/{} --json version | jq -e --arg commit \"$(git rev-parse HEAD)\" '.result.commit == $commit' >/dev/null", shell(binary)));
-    operations.push(format!("if test -n \"${{AKROS_RELEASE_TAG:-}}\"; then .artifacts/build/{} --json version | jq -e --arg version \"$AKROS_RELEASE_TAG\" '.result.version == $version' >/dev/null; fi", shell(binary)));
     operations.push(format!(
         "{} > .artifacts/build/source.sha256",
         source_checksum()
     ));
     operations.push(format!(
-        "sha256sum .artifacts/build/{} > .artifacts/build/executable.sha256",
+        "shasum -a 256 .artifacts/build/{} > .artifacts/build/executable.sha256",
         shell(binary)
     ));
     Ok(operations)
 }
 
 fn source_checksum() -> &'static str {
-    "{ git rev-parse HEAD && git diff --binary HEAD --; } | sha256sum"
+    "{ git rev-parse HEAD && git diff --binary HEAD --; } | shasum -a 256"
 }
 
 fn cargo(plan: &Json, operation: &str) -> Result<Vec<String>> {
@@ -540,9 +618,26 @@ fn test_case(case: &Json, binary: &str) -> Result<String> {
     let time = case["timeout_seconds"]
         .as_u64()
         .ok_or("Expected a test deadline")?;
+    let portable_timeout = r#"import os
+import signal
+import subprocess
+import sys
+
+process = subprocess.Popen(sys.argv[2:], start_new_session=True)
+try:
+    raise SystemExit(process.wait(timeout=int(sys.argv[1])))
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+    raise SystemExit(124)
+"#;
     Ok(format!(
-        "AKROS_ROOT=$PWD; cd {} && timeout {time}s {program}",
-        shell(directory)
+        "AKROS_ROOT=$PWD; cd {} && if command -v timeout >/dev/null; then timeout {time}s {program}; else python3 -c {} {time} {program}; fi",
+        shell(directory),
+        shell(portable_timeout),
     ))
 }
 
