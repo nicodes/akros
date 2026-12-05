@@ -81,7 +81,7 @@ pub(super) fn render(
         return Err("Expected a literal release tag prefix".into());
     }
     let pipeline = workflows::render(root, manifest, pin, binary, prefix)?;
-    let mise = render_mise(root, manifest, plan, pin, binary, prefix)?;
+    let mise = render_mise(root, manifest, plan, pin, binary)?;
     Ok(BTreeMap::from([
         ("akros.toml", render_config(plan, Stack::RustCli)?),
         ("mise.toml", mise),
@@ -106,7 +106,6 @@ fn render_mise(
     plan: &Json,
     pin: &Pin,
     binary: &str,
-    prefix: &str,
 ) -> Result<String> {
     let original = fs::read_to_string(root.join("mise.toml"))?;
     let kept = remove_generated(&original, "TASKS")?;
@@ -191,8 +190,8 @@ fn render_mise(
         vec![format!("akros clean {}", paths(clean, "paths")?)],
     )?;
 
-    let build = render_build(manifest, plan, binary, prefix, false)?;
-    let native_build = render_build(manifest, plan, binary, prefix, true)?;
+    let build = render_build(manifest, plan, binary, false)?;
+    let native_build = render_build(manifest, plan, binary, true)?;
     set_task(
         tasks,
         "build",
@@ -335,13 +334,7 @@ fn render_mise(
     Ok(format!("{}\n", mise.to_string().trim_end()))
 }
 
-fn render_build(
-    manifest: &Table,
-    plan: &Json,
-    binary: &str,
-    prefix: &str,
-    native: bool,
-) -> Result<Vec<String>> {
+fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Result<Vec<String>> {
     let components = section(manifest, "components")?;
     let ui = components
         .get("ui")
@@ -415,7 +408,7 @@ fn render_build(
             }
             let expansion = match template.as_str() {
                 Some("{commit}") => "\"$AKROS_COMMIT\"".to_owned(),
-                Some("{version}") => format!("\"${{AKROS_VERSION#{prefix}}}\""),
+                Some("{version}") => "\"$AKROS_VERSION\"".to_owned(),
                 _ => return Err("Unsupported native build environment binding".into()),
             };
             command.push_str(&format!(" {name}={expansion}"));
@@ -471,7 +464,7 @@ fn render_build(
         );
     }
     operations.push(format!(".artifacts/build/{} --json version | jq -e --arg commit \"$(git rev-parse HEAD)\" '.result.commit == $commit' >/dev/null", shell(binary)));
-    operations.push(format!("if test -n \"${{AKROS_RELEASE_TAG:-}}\"; then .artifacts/build/{} --json version | jq -e --arg version \"${{AKROS_RELEASE_TAG#{prefix}}}\" '.result.version == $version' >/dev/null; fi", shell(binary)));
+    operations.push(format!("if test -n \"${{AKROS_RELEASE_TAG:-}}\"; then .artifacts/build/{} --json version | jq -e --arg version \"$AKROS_RELEASE_TAG\" '.result.version == $version' >/dev/null; fi", shell(binary)));
     operations.push(format!(
         "{} > .artifacts/build/source.sha256",
         source_checksum()
@@ -550,4 +543,43 @@ fn test_case(case: &Json, binary: &str) -> Result<String> {
         "AKROS_ROOT=$PWD; cd {} && timeout {time}s {program}",
         shell(directory)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r_stack_rust_release_tag_is_preserved_in_build_and_validation() {
+        let manifest = toml::from_str(
+            r#"
+                [components]
+                ui = []
+                rust = [{ name = "cli" }]
+                native = [{ component = "cli", binary = "fixture", output = ".artifacts/native/fixture_{platform}_{arch}", environment = { APP_VERSION = "{version}" } }]
+
+                [package]
+                version_arguments = ["--json", "version"]
+                version_fields = { "result.version" = "{version}", "result.commit" = "{commit}" }
+            "#,
+        )
+        .unwrap();
+        let plan = serde_json::json!({
+            "cargo_argv": { "build": [["cargo", "build", "--release"]] },
+            "node_commands": [],
+        });
+        for native in [false, true] {
+            let commands = render_build(&manifest, &plan, "fixture", native).unwrap();
+            assert!(
+                commands
+                    .iter()
+                    .any(|command| command.contains("APP_VERSION=\"$AKROS_VERSION\""))
+            );
+            assert!(
+                commands
+                    .iter()
+                    .any(|command| command.contains("--arg version \"$AKROS_RELEASE_TAG\""))
+            );
+        }
+    }
 }
