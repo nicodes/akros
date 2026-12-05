@@ -13,7 +13,7 @@ run = "printf '%s\\n' 'mise run setup  Prepare pinned tools and dependencies' 'm
 
 [tasks.setup]
 description = "Prepare pinned tools and dependencies"
-run = ["mise install", "cargo fetch --locked", "akros --fetch"]
+run = ["mise install", "mise exec -- cargo fetch --locked", "mise exec -- akros --fetch"]
 
 [tasks.fmt]
 description = "Apply formatting"

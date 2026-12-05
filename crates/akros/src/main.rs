@@ -1,15 +1,30 @@
 #![forbid(unsafe_code)]
 
+mod clean;
 mod enrollment;
 mod godot;
 mod publication;
 mod reconciliation;
 mod runtime;
+mod runtime_inputs;
 
 use std::env;
 use std::process::ExitCode;
 
-const HELP: &str = "Usage: akros <command>\n\nCommands:\n  check     Check the current repository\n  init      Scaffold an app with --stack rust-cli\n  template  Display a current stack template\n  merge     Check or reconcile dependency updates\n  package   Archive a built application\n  release   Plan, verify, or publish an application release\n  godot     Validate native Godot tests and select suites for a shard\n  help      Show available commands\n  version   Show the installed version";
+const HELP: &str = "Usage: akros <command>
+
+Commands:
+  check     Check the current repository
+  clean     Remove declared generated outputs
+  init      Scaffold an app with --stack rust-cli
+  template  Display a current stack template
+  merge     Check or reconcile dependency updates
+  package   Archive a built application
+  release   Plan, verify, or publish an application release
+  godot     Validate native Godot tests and select suites for a shard
+  runtime-inputs  Prepare application runtime files from a manifest
+  help      Show available commands
+  version   Show the installed version";
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
@@ -17,6 +32,12 @@ fn main() -> ExitCode {
         return result;
     }
     match arguments.as_slice() {
+        [command, manifest] if command == "runtime-inputs" => {
+            return enrollment::finish(runtime_inputs::run(manifest));
+        }
+        [command, rest @ ..] if command == "clean" => {
+            return enrollment::finish(clean::run(rest));
+        }
         [command, rest @ ..] if command == "godot" => {
             return enrollment::finish(godot::run(rest));
         }

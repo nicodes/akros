@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod conversion;
 mod release;
 
 use akros_config::{Pin, Stack};
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Item, Table};
 
+pub use conversion::{apply_conversion, inspect_conversion};
 pub use release::resolve;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -73,7 +75,7 @@ pub fn initialize(root: &Path, stack: Stack, pin: &Pin, force: bool) -> Result<V
             let generated = template(stack, relative, pin)?;
             let contents = match &existed {
                 Some(previous) if *relative == "mise.toml" => {
-                    merge_mise(std::str::from_utf8(previous)?, &generated)?
+                    merge_mise(std::str::from_utf8(&previous.contents)?, &generated)?
                 }
                 Some(_) if !force => {
                     return Err(format!(
@@ -87,14 +89,23 @@ pub fn initialize(root: &Path, stack: Stack, pin: &Pin, force: bool) -> Result<V
             Ok(Change {
                 path,
                 previous: existed,
-                contents,
+                contents: Some(contents),
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    apply(planned)
+}
 
+fn apply(planned: Vec<Change>) -> Result<Vec<PathBuf>> {
     let staged = planned
         .iter()
-        .map(|change| stage(&change.path, change.contents.as_bytes()))
+        .map(|change| {
+            change
+                .contents
+                .as_ref()
+                .map(|contents| stage(&change.path, contents.as_bytes()))
+                .transpose()
+        })
         .collect::<io::Result<Vec<_>>>()?;
     let mut committed = Vec::new();
     for (change, file) in planned.iter().zip(staged) {
@@ -123,11 +134,16 @@ pub fn initialize(root: &Path, stack: Stack, pin: &Pin, force: bool) -> Result<V
 
 struct Change {
     path: PathBuf,
-    previous: Option<Vec<u8>>,
-    contents: String,
+    previous: Option<Snapshot>,
+    contents: Option<String>,
 }
 
-fn read_existing(root: &Path, relative: &str) -> io::Result<Option<Vec<u8>>> {
+struct Snapshot {
+    contents: Vec<u8>,
+    permissions: fs::Permissions,
+}
+
+fn read_existing(root: &Path, relative: &str) -> io::Result<Option<Snapshot>> {
     let destination = root.join(relative);
     for parent in destination
         .ancestors()
@@ -147,7 +163,10 @@ fn read_existing(root: &Path, relative: &str) -> io::Result<Option<Vec<u8>>> {
         }
     }
     match destination.symlink_metadata() {
-        Ok(metadata) if metadata.is_file() => fs::read(destination).map(Some),
+        Ok(metadata) if metadata.is_file() => Ok(Some(Snapshot {
+            contents: fs::read(destination)?,
+            permissions: metadata.permissions(),
+        })),
         Ok(_) => Err(io::Error::other(format!(
             "{} must be a regular file",
             destination.display()
@@ -168,38 +187,58 @@ fn stage(destination: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
     Ok(file)
 }
 
-fn commit(change: &Change, file: NamedTempFile) -> io::Result<()> {
+fn commit(change: &Change, file: Option<NamedTempFile>) -> io::Result<()> {
     match &change.previous {
         Some(previous) => {
             let metadata = change.path.symlink_metadata()?;
-            if !metadata.is_file() || fs::read(&change.path)? != *previous {
+            if !metadata.is_file() || fs::read(&change.path)? != previous.contents {
                 return Err(io::Error::other(
                     "destination changed while preparing files",
                 ));
             }
-            file.as_file().set_permissions(metadata.permissions())?;
-            file.persist(&change.path).map_err(|error| error.error)?;
+            match file {
+                Some(file) => {
+                    file.as_file().set_permissions(metadata.permissions())?;
+                    file.persist(&change.path).map_err(|error| error.error)?;
+                }
+                None => fs::remove_file(&change.path)?,
+            }
         }
         None => {
-            file.persist_noclobber(&change.path)
-                .map_err(|error| error.error)?;
+            if let Some(file) = file {
+                file.persist_noclobber(&change.path)
+                    .map_err(|error| error.error)?;
+            }
         }
     }
     Ok(())
 }
 
 fn restore(change: &Change) -> io::Result<()> {
-    if !change.path.symlink_metadata()?.is_file()
-        || fs::read(&change.path)? != change.contents.as_bytes()
-    {
+    let unchanged = match &change.contents {
+        Some(contents) => {
+            change.path.symlink_metadata()?.is_file()
+                && fs::read(&change.path)? == contents.as_bytes()
+        }
+        None => match change.path.symlink_metadata() {
+            Ok(_) => false,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error),
+        },
+    };
+    if !unchanged {
         return Err(io::Error::other("destination changed after it was written"));
     }
     if let Some(previous) = &change.previous {
-        let file = stage(&change.path, previous)?;
+        let file = stage(&change.path, &previous.contents)?;
         file.as_file()
-            .set_permissions(change.path.metadata()?.permissions())?;
-        file.persist(&change.path).map_err(|error| error.error)?;
-    } else {
+            .set_permissions(previous.permissions.clone())?;
+        match change.contents {
+            Some(_) => file.persist(&change.path),
+            None => file.persist_noclobber(&change.path),
+        }
+        .map_err(|error| error.error)?;
+    } else if change.contents.is_some() {
         fs::remove_file(&change.path)?;
     }
     Ok(())

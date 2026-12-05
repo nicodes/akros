@@ -6,6 +6,29 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
+    if matches!(arguments, [flag] if flag == "--from-cookbook") {
+        let plan = akros_init::inspect_conversion(&env::current_dir()?)?;
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(());
+    }
+    if let [flag, yes, rest @ ..] = arguments
+        && flag == "--from-cookbook"
+        && yes == "--yes"
+    {
+        let version = match rest {
+            [] => None,
+            [flag, tag] if flag == "--version" => {
+                Some(tag.to_str().ok_or("Expected a UTF-8 release tag")?)
+            }
+            _ => return Err("usage: akros init --from-cookbook --yes [--version <tag>]".into()),
+        };
+        let pin = akros_init::resolve(version)?;
+        let root = env::current_dir()?;
+        for path in akros_init::apply_conversion(&root, &pin)? {
+            println!("{}", path.strip_prefix(&root)?.display());
+        }
+        return Ok(());
+    }
     let mut stack = None;
     let mut version = None;
     let mut force = false;
