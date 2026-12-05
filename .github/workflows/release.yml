@@ -53,6 +53,8 @@ jobs:
       AKROS_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
       AKROS_BUILD_SHA: ${{ github.sha }}
       AKROS_TARGET: ${{ matrix.target }}
+      MISE_AUTO_INSTALL: 'false'
+      MISE_EXEC_AUTO_INSTALL: 'false'
     steps:
       - uses: actions/checkout@v7
         with:
