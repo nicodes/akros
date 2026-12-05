@@ -45,13 +45,16 @@ const TEMPLATES: &[(&str, &str)] = &[
 ];
 
 pub fn template(stack: Stack, path: &str, pin: &Pin) -> Result<String> {
-    if stack != Stack::RustCli {
-        return Err(format!("the {} stack template is unavailable", stack.as_str()).into());
-    }
-    let (_, source) = TEMPLATES
-        .iter()
-        .find(|(name, _)| *name == path)
-        .ok_or_else(|| format!("no rust-cli template for {path}"))?;
+    let source = match (stack, path) {
+        (Stack::GodotGame, ".github/workflows/ci.yml") => {
+            include_str!("../../../templates/godot-game/.github/workflows/ci.yml")
+        }
+        (Stack::RustCli, _) => TEMPLATES
+            .iter()
+            .find_map(|(name, source)| (*name == path).then_some(*source))
+            .ok_or_else(|| format!("no rust-cli template for {path}"))?,
+        _ => return Err(format!("no {} template for {path}", stack.as_str()).into()),
+    };
     Ok(source
         .replace("@AKROS_SHA@", pin.sha())
         .replace("@AKROS_TAG@", pin.tag().as_str())

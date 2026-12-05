@@ -72,7 +72,12 @@ impl Config {
                     format!("could not check {}: {error}", exemption.path),
                 )
             })?;
-            if !exists {
+            let missing_workflow = exemption.rule == Rule::Structure
+                && exemption
+                    .path
+                    .strip_prefix(".github/workflows/")
+                    .is_some_and(|name| config.stack.required_workflows().contains(&name));
+            if !exists && !missing_workflow {
                 return Err(Error::new(
                     location,
                     format!("{} does not exist", exemption.path),
@@ -140,6 +145,15 @@ impl Stack {
             Self::ReactNative => "react-native",
             Self::GodotGame => "godot-game",
             Self::GodotAddon => "godot-addon",
+        }
+    }
+
+    pub fn required_workflows(self) -> &'static [&'static str] {
+        match self {
+            Self::RustCli | Self::GodotAddon => &["ci.yml", "release.yml", "merge.yml"],
+            Self::GodotGame | Self::ReactNative => {
+                &["ci.yml", "deploy.yml", "ops.yml", "merge.yml"]
+            }
         }
     }
 }
