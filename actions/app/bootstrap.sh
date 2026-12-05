@@ -4,7 +4,8 @@ set -euo pipefail
 repo=nicodes/akros
 pin_file="$GITHUB_WORKSPACE/.akros/action.yml"
 pin=$(awk '/^[[:space:]]*(-[[:space:]]+)?uses[[:space:]]*:/ { print }' "$pin_file")
-pattern='^[[:space:]]*-[[:space:]]+uses:[[:space:]]+nicodes/akros/actions/app@([0-9a-f]{40})[[:space:]]+#[[:space:]]+(v[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}(\.[0-9]+)?(-rc\.[0-9]+)?)[[:space:]]*$'
+part='(0|[1-9][0-9]*)'
+pattern="^[[:space:]]*-[[:space:]]+uses:[[:space:]]+nicodes/akros/actions/app@([0-9a-f]{40})[[:space:]]+#[[:space:]]+(v$part\.$part\.$part)[[:space:]]*$"
 if [[ "$pin" == *$'\n'* || ! "$pin" =~ $pattern ]]; then
   printf 'Expected one pinned Akros action in %s\n' "$pin_file" >&2
   exit 78

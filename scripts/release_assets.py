@@ -1,7 +1,6 @@
-"""Prepare Akros release candidate archives and verify their complete checksum set."""
+"""Prepare Akros release archives and verify their complete checksum set."""
 
 import argparse
-from datetime import datetime, timezone
 import gzip
 import hashlib
 from io import BytesIO
@@ -20,23 +19,22 @@ TARGETS = (
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
 )
-TAG = re.compile(r"v[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}(?:\.[1-9][0-9]*)?-rc\.[1-9][0-9]*")
+TAG = re.compile(r"v0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
 
-def candidate_tag(date, tags):
-    prefix = f"v{date.year}.{date.month}.{date.day}"
-    stable = re.compile(re.escape(prefix) + r"(?:\.([1-9][0-9]*))?")
-    revisions = [int(match[1] or 0) for tag in tags if (match := stable.fullmatch(tag))]
-    if revisions:
-        prefix += f".{max(revisions) + 1}"
-    release = re.compile(re.escape(prefix) + r"-rc\.([1-9][0-9]*)")
-    candidates = [int(match[1]) for tag in tags if (match := release.fullmatch(tag))]
-    return f"{prefix}-rc.{max(candidates, default=0) + 1}"
+def next_tag(tags, bump):
+    versions = [(int(match[1]), int(match[2])) for tag in tags if (match := TAG.fullmatch(tag))]
+    if not versions:
+        return "v0.0.1"
+    minor, patch = max(versions)
+    if bump == "minor":
+        return f"v0.{minor + 1}.0"
+    return f"v0.{minor}.{patch + 1}"
 
 
 def archive_name(tag, target):
     if not TAG.fullmatch(tag):
-        raise ValueError(f"Invalid candidate tag {tag!r}")
+        raise ValueError(f"Expected a v0.y.z release tag, got {tag!r}")
     extension = ".zip" if "-windows-" in target else ".tar.gz"
     return f"akros-{tag}-{target}{extension}"
 
@@ -86,7 +84,8 @@ def checksums(tag, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("tag")
+    tag = commands.add_parser("tag")
+    tag.add_argument("--bump", choices=("patch", "minor"), default="patch")
     build = commands.add_parser("package")
     build.add_argument("--tag", required=True)
     build.add_argument("--target", required=True, choices=TARGETS)
@@ -99,7 +98,7 @@ def main():
     options = parser.parse_args()
     if options.command == "tag":
         tags = subprocess.check_output(["git", "tag", "--list"], text=True).splitlines()
-        print(candidate_tag(datetime.now(timezone.utc).date(), tags))
+        print(next_tag(tags, options.bump))
     elif options.command == "package":
         print(package(options.tag, options.target, options.binary, options.output))
     else:

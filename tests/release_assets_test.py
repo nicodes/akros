@@ -1,4 +1,3 @@
-from datetime import date
 import hashlib
 from pathlib import Path
 import tarfile
@@ -6,18 +5,23 @@ import tempfile
 import unittest
 import zipfile
 
-from scripts.release_assets import TARGETS, archive_name, candidate_tag, checksums, package
+from scripts.release_assets import TARGETS, archive_name, checksums, next_tag, package
 
 
-TAG = "v2026.12.5-rc.1"
+TAG = "v0.0.1"
 
 
 class ReleaseAssets(unittest.TestCase):
-    def test_r_release_version_candidates_ignore_other_dates_and_increment(self):
-        day = date(2026, 12, 5)
-        self.assertEqual(candidate_tag(day, ["v2026.12.4-rc.2"]), TAG)
-        self.assertEqual(candidate_tag(day, [TAG, "v2026.12.5-rc.5"]), "v2026.12.5-rc.6")
-        self.assertEqual(candidate_tag(day, ["v2026.12.5", "v2026.12.5.2", "v2026.12.5.3-rc.7"]), "v2026.12.5.3-rc.8")
+    def test_r_release_version_starts_at_0_0_1_and_bumps_in_numeric_order(self):
+        invalid = ["v0.01.8", "v0.1.2-rc.1", "v1.0.0", "0.99.0"]
+        self.assertEqual(next_tag(invalid, "patch"), TAG)
+        self.assertEqual(next_tag(invalid, "minor"), TAG)
+        self.assertEqual(next_tag([TAG], "patch"), "v0.0.2")
+        existing = [TAG, "v0.9.9", "v0.10.2", *invalid]
+        self.assertEqual(next_tag(existing, "patch"), "v0.10.3")
+        self.assertEqual(next_tag(existing, "minor"), "v0.11.0")
+        with self.assertRaisesRegex(ValueError, "v0.y.z"):
+            archive_name("v1.0.0", TARGETS[0])
 
     def test_r_package_deterministic_archives_and_complete_checksum_set(self):
         with tempfile.TemporaryDirectory() as work:

@@ -325,7 +325,7 @@ mod tests {
     fn r_setup_delegate_modified_cache_is_refused() {
         let root = tempfile::tempdir().unwrap();
         let sha = "1".repeat(40);
-        let tag = "v2026.12.5";
+        let tag = "v0.0.1";
         let pin = Pin::from_release(&sha, ReleaseTag::parse(tag).unwrap()).unwrap();
         let cache = root.path().join("cache");
         let entry = cache.join("bin").join(&sha);

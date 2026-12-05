@@ -88,19 +88,19 @@ fn r_check_config_exemptions_require_known_rule_path_and_reason() {
 
 #[test]
 fn r_check_pin_accepts_one_exact_action_with_a_release_tag() {
-    let line = format!("    - uses: nicodes/akros/actions/app@{COMMIT}  # v2026.12.5-rc.2");
+    let line = format!("    - uses: nicodes/akros/actions/app@{COMMIT}  # v0.0.2");
     let valid = format!("name: example\r\nruns:\r\n  steps:\r\n{line}\r\n");
     let pin = Pin::parse(&valid).unwrap();
     assert_eq!(pin.sha(), COMMIT);
-    assert_eq!(pin.tag().as_str(), "v2026.12.5-rc.2");
+    assert_eq!(pin.tag().as_str(), "v0.0.2");
 
     for invalid in [
         String::from("name: example"),
         format!("{line}\n{line}"),
         line.replace(COMMIT, "1234567"),
-        line.replace(" # v2026.12.5-rc.2", ""),
+        line.replace(" # v0.0.2", ""),
         line.replace("/actions/app", "/actions/other"),
-        line.replace("v2026.12.5-rc.2", "v2026.13.5"),
+        line.replace("v0.0.2", "v0.01.2"),
         format!("description: |\n{line}\nruns:\n  steps: []"),
     ] {
         assert!(Pin::parse(&invalid).is_err(), "accepted {invalid:?}");
@@ -125,22 +125,17 @@ fn r_check_struct_workflow_yaml_keeps_on_and_refuses_duplicate_keys() {
 
 #[test]
 fn r_setup_verify_release_tags_accept_only_supported_versions() {
-    for tag in [
-        "v2026.12.5",
-        "v2024.2.29.2",
-        "v2026.12.5-rc.1",
-        "v2026.12.5.2-rc.1",
-    ] {
+    for tag in ["v0.0.1", "v0.10.0", "v0.12.34", "v1.0.0"] {
         assert_eq!(ReleaseTag::parse(tag).unwrap().as_str(), tag);
     }
     for tag in [
-        "v2026.2.29",
-        "v2026.4.31",
-        "v2026.00.1",
-        "v2026.12.5.0",
-        "2026.12.5",
-        "v2026.1.1-rc.0",
-        "v2026.1.1+other",
+        "v0.1",
+        "v0.1.",
+        "v0.00.1",
+        "v0.1.2.0",
+        "0.1.2",
+        "v0.1.2-rc.1",
+        "v0.1.2+other",
     ] {
         assert!(ReleaseTag::parse(tag).is_err(), "accepted {tag:?}");
     }

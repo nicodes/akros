@@ -220,7 +220,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: nicodes/akros/actions/app@0123456789abcdef0123456789abcdef01234567  # v2026.12.5
+    - uses: nicodes/akros/actions/app@0123456789abcdef0123456789abcdef01234567  # v0.0.1
       with:
         task: ${{ inputs.task }}
         cache: ${{ inputs.cache }}
@@ -228,7 +228,7 @@ runs:
 "#;
 
 const MISE: &str = r#"[tools]
-"github:nicodes/akros" = "2026.12.5"
+"github:nicodes/akros" = "0.0.1"
 gh = "2.83.0"
 [settings]
 task.run_auto_install = false
@@ -256,7 +256,7 @@ run = "cargo audit"
 "#;
 
 const LOCK: &str = r#"[[tools."github:nicodes/akros"]]
-version = "2026.12.5"
+version = "0.0.1"
 [[tools.gh]]
 version = "2.83.0"
 "#;

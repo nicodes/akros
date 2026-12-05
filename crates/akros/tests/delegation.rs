@@ -9,7 +9,7 @@ fn r_setup_delegate_refuses_download_outside_setup() {
     let root = app.path();
     fs::create_dir(root.join(".akros")).unwrap();
     fs::write(root.join("akros.toml"), "version = 1\nstack = 'rust-cli'\n").unwrap();
-    fs::write(root.join(".akros/action.yml"), format!("runs:\n  using: composite\n  steps:\n    - uses: nicodes/akros/actions/app@{COMMIT}  # v2026.12.5\n")).unwrap();
+    fs::write(root.join(".akros/action.yml"), format!("runs:\n  using: composite\n  steps:\n    - uses: nicodes/akros/actions/app@{COMMIT}  # v0.0.1\n")).unwrap();
 
     let cache = root.join("cache");
     let command = |argument| {
