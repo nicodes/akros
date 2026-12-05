@@ -1,0 +1,135 @@
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version increment
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  identity:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.identity.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.akros
+        with:
+          task: binary-only
+      - id: identity
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: akros release plan --tag-prefix '@PREFIX@' --first 0.0.1 --bump "$BUMP"
+
+  native:
+    needs: identity
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+@MATRIX@
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    permissions:
+      contents: read
+    env:
+      AKROS_RUST_TARGET: ${{ matrix.target }}
+      AKROS_RUST_ARCH: ${{ matrix.arch }}
+      AKROS_RELEASE_TAG: ${{ needs.identity.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+        with:
+          cache: cargo
+      - name: Prepare native toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add "$AKROS_RUST_TARGET"
+      - run: mise run setup
+      - run: mise run build:native
+      - run: mise run test:native
+      - run: mise run test:integration
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-${{ matrix.target }}
+          path: 'dist/@BINARY@_Linux_${{ matrix.arch }}.tar.gz'
+          if-no-files-found: error
+
+  accept:
+    needs: [identity, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: @ACCEPTANCE_TIMEOUT@
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          path: release-dist
+          merge-multiple: true
+      - name: Confirm the exact archive set
+        working-directory: release-dist
+        run: |
+          set -euo pipefail
+          expected=(@ARCHIVE_NAMES@)
+          diff <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort) <(printf '%s\n' * | LC_ALL=C sort)
+          sha256sum -- "${expected[@]}" > checksums.txt
+      - uses: ./.akros
+        with:
+          task: attest
+          subject-path: release-dist/*
+      - env:
+          TAG: ${{ needs.identity.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: akros release accept --tag "$TAG" --assets release-dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: accepted-release
+          path: release-dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [identity, accept]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+        with:
+          task: binary-only
+      - uses: actions/download-artifact@v8
+        with:
+          name: accepted-release
+          path: release-dist
+      - env:
+          TAG: ${{ needs.identity.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: akros release publish --tag "$TAG" --assets release-dist
