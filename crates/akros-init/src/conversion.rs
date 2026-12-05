@@ -102,9 +102,26 @@ pub fn inspect_conversion(root: &Path) -> Result<Json> {
                 .any(|prefix| name.starts_with(prefix))
         })
         .collect();
+    let node = source
+        .get("node")
+        .and_then(|component| component.get("packages"));
+    let node_commands = if let Some(node) = node {
+        node.as_array()
+            .ok_or("node.packages must be an array")?
+            .iter()
+            .enumerate()
+            .map(|(index, package)| {
+                let package = package.as_table().ok_or("Expected a Node package table")?;
+                npm_commands(root, package)
+                    .map_err(|error| format!("node.packages[{index}]: {error}").into())
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     Ok(json!({
         "stack": stack, "generated_workflows": generated, "app_workflows": owned,
-        "dependabot": ecosystems, "cargo_argv": cargo,
+        "dependabot": ecosystems, "cargo_argv": cargo, "node_commands": node_commands,
         "merge": {
             "mode": mode, "required_checks": required,
             "max_group_size": policy.get("max_group_size").and_then(Value::as_integer).unwrap_or(10),
@@ -112,6 +129,80 @@ pub fn inspect_conversion(root: &Path) -> Result<Json> {
             "managed": strings(policy, "managed_dependencies")?,
         },
     }))
+}
+
+fn npm_commands(root: &Path, package: &Table) -> Result<Json> {
+    const SCRIPTS: &[(&str, &str)] = &[
+        ("build", "build"),
+        ("typecheck", "lint"),
+        ("lint", "lint"),
+        ("format_check", "lint"),
+        ("test", "unit"),
+        ("format", "fmt"),
+    ];
+    if let Some(key) = package.keys().find(|key| {
+        !matches!(
+            key.as_str(),
+            "directory" | "manager" | "ignore_scripts" | "test_arguments"
+        ) && !SCRIPTS.iter().any(|(field, _)| key == field)
+    }) {
+        return Err(format!("unsupported Node package key {key}").into());
+    }
+    if text(package, "manager")?.unwrap_or("npm") != "npm" {
+        return Err("manager needs a mapping for its install and audit operations".into());
+    }
+    let directory = text(package, "directory")?.ok_or("Expected a package directory")?;
+    if directory != "." && !relative(directory) {
+        return Err("Node package directory must stay inside the checkout".into());
+    }
+    let source = root.join(directory).canonicalize()?;
+    if !source.starts_with(root.canonicalize()?) {
+        return Err("Node package directory must stay inside the checkout".into());
+    }
+    let mut manifest = String::new();
+    File::open(source.join("package.json"))?
+        .take(1024 * 1024 + 1)
+        .read_to_string(&mut manifest)?;
+    if manifest.len() > 1024 * 1024 {
+        return Err("Node package.json exceeds 1 MiB".into());
+    }
+    let manifest: Json = serde_json::from_str(&manifest)?;
+    let mut install = vec!["npm", "ci", "--no-audit", "--no-fund"];
+    if boolean(package, "ignore_scripts")?.unwrap_or(false) {
+        install.push("--ignore-scripts");
+    }
+    let test_arguments = strings(package, "test_arguments")?;
+    if test_arguments
+        .iter()
+        .any(|argument| argument.contains('\0'))
+        || (!test_arguments.is_empty() && !package.contains_key("test"))
+    {
+        return Err("test_arguments must be literal values for a defined test script".into());
+    }
+    let mut commands = BTreeMap::from([
+        ("setup", vec![install]),
+        ("security", vec![vec!["npm", "audit", "--audit-level=high"]]),
+    ]);
+    for (field, task) in SCRIPTS {
+        let Some(script) = text(package, field)? else {
+            continue;
+        };
+        if !literal(script)
+            || script.contains(['+', '/'])
+            || manifest["scripts"][script]
+                .as_str()
+                .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err(format!("{field} must select an existing package script").into());
+        }
+        let mut argv = vec!["npm", "run", script];
+        if *field == "test" && !test_arguments.is_empty() {
+            argv.push("--");
+            argv.extend(&test_arguments);
+        }
+        commands.entry(task).or_default().push(argv);
+    }
+    Ok(json!({"cwd": directory, "commands": commands}))
 }
 
 fn cargo_command(root: &Path, component: &Table, operation: &str) -> Result<Option<Vec<String>>> {
@@ -392,6 +483,40 @@ fn push_repeated(argv: &mut Vec<String>, flag: &str, values: Vec<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r_stack_rust_conversion_keeps_npm_working_directory_and_arguments() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        fs::create_dir(root.join("app")).unwrap();
+        fs::write(
+            root.join("app/package.json"),
+            br#"{"scripts":{"build":"node build.mjs","test:unit":"node --test"}}"#,
+        )
+        .unwrap();
+        let package: Table = toml::from_str(
+            r#"
+            directory = "app"
+            ignore_scripts = true
+            build = "build"
+            test = "test:unit"
+            test_arguments = ["--test-name-pattern=sample"]
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            npm_commands(root, &package).unwrap(),
+            json!({
+                "cwd": "app",
+                "commands": {
+                    "setup": [["npm", "ci", "--no-audit", "--no-fund", "--ignore-scripts"]],
+                    "build": [["npm", "run", "build"]],
+                    "unit": [["npm", "run", "test:unit", "--", "--test-name-pattern=sample"]],
+                    "security": [["npm", "audit", "--audit-level=high"]],
+                },
+            })
+        );
+    }
 
     #[test]
     fn r_stack_rust_conversion_preserves_cargo_operations() {
