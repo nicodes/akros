@@ -6,6 +6,11 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
+    if matches!(arguments, [flag] if flag == "--from-cookbook") {
+        let plan = akros_init::inspect_conversion(&env::current_dir()?)?;
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+        return Ok(());
+    }
     let mut stack = None;
     let mut version = None;
     let mut force = false;

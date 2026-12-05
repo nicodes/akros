@@ -65,6 +65,7 @@ dependencies = [
  "akros-config",
  "serde_json",
  "tempfile",
+ "toml",
  "toml_edit",
 ]
 

@@ -10,6 +10,7 @@ publish = false
 akros-config = { version = "0.0.0", path = "../akros-config" }
 serde_json = "1"
 tempfile = "3"
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 toml_edit = "0.25"
 
 [dev-dependencies]

@@ -1,0 +1,447 @@
+use crate::Result;
+use akros_config::{read_toml, read_yaml};
+use serde_json::{Value as Json, json};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path};
+use toml::{Table, Value};
+
+const OLD_SOURCE: &str = "cookbook.toml";
+const OLD_POLICY: &str = ".github/dependency-policy.toml";
+const DEPENDABOT: &str = ".github/dependabot.yml";
+
+pub fn inspect_conversion(root: &Path) -> Result<Json> {
+    let source = read_toml(root, OLD_SOURCE)?;
+    if source.get("version").and_then(Value::as_integer) != Some(1) {
+        return Err("cookbook.toml.version must be 1".into());
+    }
+    let stack = match source.get("recipe").and_then(Value::as_str) {
+        Some(name @ ("rust-cli" | "react-native" | "godot-game" | "godot-addon")) => name,
+        _ => return Err("cookbook.toml.recipe has no Akros stack mapping".into()),
+    };
+    let policy = read_toml(root, OLD_POLICY)?;
+    let policy = policy
+        .as_table()
+        .ok_or("dependency-policy.toml must contain a table")?;
+    let dependency = read_yaml(root, DEPENDABOT)?;
+    let updates = dependency["updates"]
+        .as_array()
+        .ok_or("dependabot.yml.updates must be an array")?;
+    let mut generated = Vec::new();
+    let mut owned = Vec::new();
+    for path in fs::read_dir(root.join(".github/workflows"))? {
+        let entry = path?;
+        let filename = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "Workflow file name must use UTF-8")?;
+        if !filename.ends_with(".yml") && !filename.ends_with(".yaml") {
+            continue;
+        }
+        if !entry.file_type()?.is_file() {
+            return Err(format!("Workflow {filename} must be a regular file").into());
+        }
+        let relative = format!(".github/workflows/{filename}");
+        read_yaml(root, &relative)?;
+        let mut header = Vec::new();
+        File::open(entry.path())?
+            .take(64)
+            .read_to_end(&mut header)?;
+        if header.starts_with(b"# Generated cookbook caller.") {
+            generated.push(relative);
+        } else {
+            owned.push(relative);
+        }
+    }
+    generated.sort();
+    owned.sort();
+
+    let rust = source
+        .get("components")
+        .and_then(|component| component.get("rust"));
+    let mut cargo = BTreeMap::new();
+    if let Some(rust) = rust {
+        for (index, item) in rust
+            .as_array()
+            .ok_or("components.rust must be an array")?
+            .iter()
+            .enumerate()
+        {
+            let location = format!("components.rust[{index}]");
+            let item = item
+                .as_table()
+                .ok_or_else(|| format!("{location} must be a table"))?;
+            for operation in ["fetch", "fmt", "fmt-check", "lint", "unit", "build"] {
+                if let Some(command) = cargo_command(root, item, operation)
+                    .map_err(|error| format!("{location}: {error}"))?
+                {
+                    cargo
+                        .entry(operation)
+                        .or_insert_with(Vec::new)
+                        .push(command);
+                }
+            }
+        }
+    }
+    let ecosystems = updates.iter().map(|entry| {
+        let ecosystem = entry["package-ecosystem"].as_str().ok_or("Dependabot update has no ecosystem")?;
+        Ok(json!({"ecosystem": ecosystem, "directory": entry.get("directory"), "directories": entry.get("directories")}))
+    }).collect::<Result<Vec<_>>>()?;
+    let mode = match policy.get("mode").and_then(Value::as_str) {
+        Some("merge-on-green") => "auto",
+        Some("review") => "review",
+        _ => return Err("dependency-policy.toml.mode has no Akros mapping".into()),
+    };
+    let checks = strings(policy, "required_checks")?;
+    let required: Vec<_> = checks
+        .into_iter()
+        .filter(|name| {
+            !["validate /", "complete /", "Full validation"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        })
+        .collect();
+    Ok(json!({
+        "stack": stack, "generated_workflows": generated, "app_workflows": owned,
+        "dependabot": ecosystems, "cargo_argv": cargo,
+        "merge": {
+            "mode": mode, "required_checks": required,
+            "max_group_size": policy.get("max_group_size").and_then(Value::as_integer).unwrap_or(10),
+            "sensitive": strings(policy, "sensitive_dependencies")?,
+            "managed": strings(policy, "managed_dependencies")?,
+        },
+    }))
+}
+
+fn cargo_command(root: &Path, component: &Table, operation: &str) -> Result<Option<Vec<String>>> {
+    const BASE_FIELDS: &[&str] = &[
+        "name",
+        "manifest",
+        "binaries",
+        "packages",
+        "features",
+        "all_features",
+        "no_default_features",
+        "workspace",
+        "all_targets",
+        "release",
+        "targets",
+        "target",
+        "target_directory",
+        "profile",
+        "test",
+        "build",
+        "lint",
+        "environment",
+        "toolchain_environment",
+        "build_std",
+        "cwd",
+        "timeout",
+    ];
+    const OVERRIDES: &[&str] = &[
+        "binaries",
+        "packages",
+        "features",
+        "all_features",
+        "no_default_features",
+        "workspace",
+        "all_targets",
+        "release",
+        "profile",
+        "lib",
+        "tests",
+        "enabled",
+        "test_targets",
+        "test_filter",
+        "test_arguments",
+        "native_host",
+    ];
+    if let Some(key) = component
+        .keys()
+        .find(|key| !BASE_FIELDS.contains(&key.as_str()))
+    {
+        return Err(format!("unsupported Cargo component key {key}").into());
+    }
+    let selector = match operation {
+        "unit" => "test",
+        "fmt-check" => "lint",
+        operation => operation,
+    };
+    let overrides = component
+        .get(selector)
+        .map(|value| {
+            value
+                .as_table()
+                .ok_or_else(|| format!("{selector} must be a table"))
+        })
+        .transpose()?;
+    if let Some(overrides) = overrides {
+        if let Some(key) = overrides
+            .keys()
+            .find(|key| !OVERRIDES.contains(&key.as_str()))
+        {
+            return Err(format!("unsupported Cargo selector {selector}.{key}").into());
+        }
+        if boolean(overrides, "enabled")? == Some(false) {
+            return Ok(None);
+        }
+    }
+    for key in [
+        "cwd",
+        "environment",
+        "timeout",
+        "toolchain_environment",
+        "build_std",
+    ] {
+        if component.contains_key(key) {
+            return Err(format!("{key} requires explicit operation mapping").into());
+        }
+    }
+    let mut values = component.clone();
+    if let Some(overrides) = overrides {
+        values.extend(overrides.clone());
+    }
+    if matches!(operation, "unit" | "lint")
+        && overrides.is_none_or(|table| !table.contains_key("binaries"))
+    {
+        values.remove("binaries");
+    }
+    let flag = |name| -> Result<bool> { Ok(boolean(&values, name)?.unwrap_or(false)) };
+    let command = match operation {
+        "fmt" | "fmt-check" => "fmt",
+        "lint" => "clippy",
+        "unit" => "test",
+        operation => operation,
+    };
+    let manifest = text(component, "manifest")?.unwrap_or("Cargo.toml");
+    if !relative(manifest)
+        || Path::new(manifest)
+            .file_name()
+            .is_none_or(|name| name != "Cargo.toml")
+        || !root.join(manifest).is_file()
+    {
+        return Err("manifest must name a Cargo.toml inside the checkout".into());
+    }
+    let mut argv = vec!["cargo".to_owned(), command.to_owned()];
+    if command != "fmt" {
+        argv.push("--locked".to_owned());
+        if operation != "fetch" {
+            argv.push("--offline".to_owned());
+        }
+    }
+    argv.extend(["--manifest-path".to_owned(), manifest.to_owned()]);
+    if command == "fmt" {
+        if flag("workspace")? {
+            argv.push("--all".to_owned());
+        }
+        push_repeated(&mut argv, "--package", identifiers(&values, "packages")?);
+        if operation == "fmt-check" {
+            argv.extend(["--".to_owned(), "--check".to_owned()]);
+        }
+        return Ok(Some(argv));
+    }
+    if let Some(target) = text(component, "target")?
+        && !(matches!(operation, "lint" | "unit") && flag("native_host")?)
+    {
+        if !literal(target) || !target.contains('-') {
+            return Err("target must be a native Rust target name".into());
+        }
+        argv.extend(["--target".to_owned(), target.to_owned()]);
+    }
+    if operation == "fetch" {
+        return Ok(Some(argv));
+    }
+    if let Some(directory) = text(component, "target_directory")? {
+        if !relative(directory) {
+            return Err("target_directory must stay inside the checkout".into());
+        }
+        argv.extend(["--target-dir".to_owned(), directory.to_owned()]);
+    }
+    if flag("workspace")? {
+        argv.push("--workspace".to_owned());
+    }
+    if boolean(&values, "all_targets")?.unwrap_or(operation == "lint") {
+        argv.push("--all-targets".to_owned());
+    }
+    push_repeated(&mut argv, "--package", identifiers(&values, "packages")?);
+    push_repeated(&mut argv, "--bin", identifiers(&values, "binaries")?);
+    let features = identifiers(&values, "features")?;
+    if flag("all_features")? {
+        if !features.is_empty() {
+            return Err("all_features conflicts with explicit features".into());
+        }
+        argv.push("--all-features".to_owned());
+    } else if !features.is_empty() {
+        argv.extend(["--features".to_owned(), features.join(",")]);
+    }
+    if flag("no_default_features")? {
+        argv.push("--no-default-features".to_owned());
+    }
+    let empty = Table::new();
+    let settings = if operation == "build" {
+        &values
+    } else {
+        overrides.unwrap_or(&empty)
+    };
+    match text(settings, "profile")? {
+        Some("release") => argv.push("--release".to_owned()),
+        Some("dev" | "debug") => {}
+        Some(_) => return Err("unsupported Cargo profile".into()),
+        None if boolean(settings, "release")?.unwrap_or(operation == "build") => {
+            argv.push("--release".to_owned())
+        }
+        None => {}
+    }
+    if matches!(operation, "unit" | "lint") && flag("lib")? {
+        argv.push("--lib".to_owned());
+    }
+    if operation == "unit" {
+        if flag("tests")? {
+            argv.push("--tests".to_owned());
+        }
+        push_repeated(&mut argv, "--test", identifiers(&values, "test_targets")?);
+        if let Some(filter) = text(&values, "test_filter")? {
+            if !literal(filter) {
+                return Err("test_filter must be a literal native test name".into());
+            }
+            argv.push(filter.to_owned());
+        }
+        let arguments = strings(&values, "test_arguments")?;
+        if !arguments.is_empty() {
+            argv.push("--".to_owned());
+            argv.extend(arguments.into_iter().map(str::to_owned));
+        }
+    }
+    if operation == "lint" {
+        argv.extend(["--".to_owned(), "-D".to_owned(), "warnings".to_owned()]);
+    }
+    Ok(Some(argv))
+}
+
+fn relative(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains('\\')
+        && Path::new(path)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+}
+
+fn literal(value: &str) -> bool {
+    value
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.+/-:".contains(&byte))
+}
+
+fn boolean(table: &Table, key: &str) -> Result<Option<bool>> {
+    table
+        .get(key)
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| format!("{key} must be a boolean").into())
+        })
+        .transpose()
+}
+
+fn text<'a>(table: &'a Table, key: &str) -> Result<Option<&'a str>> {
+    table
+        .get(key)
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| format!("{key} must be a string").into())
+        })
+        .transpose()
+}
+
+fn strings<'a>(table: &'a Table, key: &str) -> Result<Vec<&'a str>> {
+    let Some(value) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    value
+        .as_array()
+        .ok_or_else(|| format!("{key} must be an array"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| format!("{key} items must be strings").into())
+        })
+        .collect()
+}
+
+fn identifiers<'a>(table: &'a Table, key: &str) -> Result<Vec<&'a str>> {
+    let values = strings(table, key)?;
+    if values.iter().any(|value| !literal(value)) {
+        return Err(format!("{key} requires literal Cargo identifiers").into());
+    }
+    Ok(values)
+}
+
+fn push_repeated(argv: &mut Vec<String>, flag: &str, values: Vec<&str>) {
+    for value in values {
+        argv.extend([flag.to_owned(), value.to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r_stack_rust_conversion_preserves_cargo_operations() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        fs::create_dir_all(root.join("components/service")).unwrap();
+        fs::write(root.join("components/service/Cargo.toml"), "[workspace]\n").unwrap();
+        let component: Table = toml::from_str(
+            r#"
+            manifest = "components/service/Cargo.toml"
+            binaries = ["fixture"]
+            target = "x86_64-unknown-linux-musl"
+            profile = "release"
+            [test]
+            native_host = true
+            features = ["test-mode"]
+            [lint]
+            enabled = false
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cargo_command(root, &component, "build").unwrap().unwrap(),
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "--offline",
+                "--manifest-path",
+                "components/service/Cargo.toml",
+                "--target",
+                "x86_64-unknown-linux-musl",
+                "--bin",
+                "fixture",
+                "--release",
+            ]
+        );
+        assert_eq!(
+            cargo_command(root, &component, "unit").unwrap().unwrap(),
+            [
+                "cargo",
+                "test",
+                "--locked",
+                "--offline",
+                "--manifest-path",
+                "components/service/Cargo.toml",
+                "--features",
+                "test-mode",
+            ]
+        );
+        assert!(cargo_command(root, &component, "lint").unwrap().is_none());
+    }
+}

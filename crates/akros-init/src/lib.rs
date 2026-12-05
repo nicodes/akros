@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod conversion;
 mod release;
 
 use akros_config::{Pin, Stack};
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Item, Table};
 
+pub use conversion::inspect_conversion;
 pub use release::resolve;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
