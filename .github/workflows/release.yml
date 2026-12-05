@@ -7,8 +7,8 @@ on:
         type: choice
         options: [patch, minor]
         default: patch
-      publish:
-        description: Publish the verified assets to GitHub Releases
+      stage:
+        description: Upload the verified assets to a GitHub Release draft
         type: boolean
         default: false
 
@@ -137,8 +137,8 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    if: github.ref == 'refs/heads/main' && inputs.publish
+  stage:
+    if: github.ref == 'refs/heads/main' && inputs.stage
     needs: [plan, attest]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -155,9 +155,7 @@ jobs:
         with:
           name: verified-release
           path: release-dist
-      - name: Verify and publish the draft candidate
+      - name: Verify and stage the release draft
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          bash scripts/verify_release.sh
-          bash scripts/publish_release.sh
+        run: bash scripts/publish_release.sh --stage
