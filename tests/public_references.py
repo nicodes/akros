@@ -21,6 +21,7 @@ PUBLIC = {
     b"koalaman/shellcheck",
     b"nicodes/akros",
     b"rhysd/actionlint",
+    b"rust-lang/crates.io-index",
     b"rustsec/rustsec",
 }
 

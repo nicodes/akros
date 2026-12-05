@@ -1,0 +1,7 @@
+version = 1
+stack = "rust-cli"
+
+[[check.allow]]
+rule = "C-RUNNERS"
+path = ".github/workflows/ci.yml"
+reason = "Missing path fixture"

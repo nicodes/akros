@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-binary=target/release/akros
+binary="${CARGO_TARGET_DIR:-target}/release/akros"
+if [[ -x "$binary.exe" ]]; then binary="$binary.exe"; fi
 if [[ ! -x "$binary" ]]; then
   printf 'Missing %s. Run mise run build first.\n' "$binary" >&2
   exit 1
