@@ -147,6 +147,7 @@ fn render_mise(
     let mut setup = vec![
         "mise install --locked".to_owned(),
         "mise exec -- akros --fetch".to_owned(),
+        "mise exec -- rustup component add rustfmt clippy".to_owned(),
     ];
     setup.extend(
         cargo(plan, "fetch")?
