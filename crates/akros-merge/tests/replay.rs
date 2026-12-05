@@ -18,6 +18,7 @@ struct Replay {
     main_failure: bool,
     behind: bool,
     rebase_comment_hours: Option<i64>,
+    proposed_validation: Option<&'static str>,
     wrong_tree: bool,
     writes: Vec<(String, Value)>,
 }
@@ -43,7 +44,16 @@ impl GitHub for Replay {
                     Ok(json!({"merged": true, "sha": MERGE}))
                 }
                 ("POST", "/actions/workflows/17/dispatches") => {
-                    assert_eq!(body, json!({"ref": "main", "inputs": {"source": MERGE}}));
+                    if self.merged {
+                        assert_eq!(body, json!({"ref": "main", "inputs": {"source": MERGE}}));
+                    } else {
+                        assert_eq!(
+                            body,
+                            json!({"ref": "main", "inputs": {
+                            "source": BASE, "pr": "7", "head": HEAD,
+                            }})
+                        );
+                    }
                     Ok(Value::Null)
                 }
                 ("POST", "/issues") => Ok(Value::Null),
@@ -77,10 +87,22 @@ impl GitHub for Replay {
             }
             "/actions/workflows/17/runs" => {
                 let pr = endpoint.contains("event=pull_request");
-                json!({"workflow_runs": [{"id": 33, "workflow_id": 17, "run_attempt": 1,
+                let mut runs = vec![json!({"id": 33, "workflow_id": 17, "run_attempt": 1,
                     "event": if pr { "pull_request" } else { "push" }, "path": ".github/workflows/ci.yml",
                     "head_sha": if pr { HEAD } else { BASE }, "head_repository": repository, "repository": repository,
-                    "status": "completed", "conclusion": if self.main_failure && !pr { "failure" } else { "success" }}]})
+                    "status": "completed", "conclusion": if self.main_failure && !pr { "failure" } else { "success" }})];
+                if !pr && let Some(proof) = self.proposed_validation {
+                    let base = if proof == "wrong-base" { HEAD } else { BASE };
+                    runs.push(json!({"id": 34, "workflow_id": 17, "run_attempt": 1,
+                        "event": "workflow_dispatch", "path": ".github/workflows/ci.yml",
+                        "head_sha": BASE, "head_repository": repository, "repository": repository,
+                        "display_title": format!("validate #7 {HEAD} {base}"),
+                        "actor": {"login": if proof == "wrong-actor" { "user" } else { "github-actions[bot]" }},
+                        "status": if proof == "pending" { "in_progress" } else { "completed" },
+                        "conclusion": if proof == "failed" { "failure" } else { "success" }
+                    }));
+                }
+                json!({"workflow_runs": runs})
             }
             "/issues" => json!([]),
             "/issues/7/comments" => json!(self.rebase_comment_hours.map(|hours| json!({
@@ -91,6 +113,14 @@ impl GitHub for Replay {
             "/actions/runs/33/attempts/1/jobs" => {
                 json!({"jobs": [{"name": "Validate", "head_sha": HEAD,"run_attempt": 1, "status": "completed", "conclusion": if self.skipped { "skipped" } else { "success" }}]})
             }
+            "/actions/runs/34/attempts/1/jobs" => json!({"jobs": [{
+                "name": "Validate dependency merge", "head_sha": BASE, "run_attempt": 1, "status": "completed",
+                "conclusion": if self.proposed_validation == Some("skipped-job") { "skipped" } else { "success" },
+                "steps": [{
+                    "name": format!("Validated tree {TREE}"), "status": "completed",
+                    "conclusion": if self.proposed_validation == Some("skipped-step") { "skipped" } else { "success" }
+                }]
+            }]}),
             path if path == format!("/commits/{HEAD}/check-runs") && self.running_check => {
                 json!({"check_runs": [{"id": 88, "name": "Validate", "head_sha": HEAD,
                     "status": "in_progress", "details_url": format!("https://github.com/{REPO}/actions/runs/99/job/88"),
@@ -134,6 +164,34 @@ fn r_merge_rebase_requests_once_and_releases_a_stuck_pr() {
             .apply(7, BASE, false)
             .unwrap();
         assert_eq!(report.state, expected);
+        assert_eq!(replay.writes.len(), writes);
+    }
+}
+
+#[test]
+fn r_merge_stale_proof_requires_an_exact_successful_bot_dispatch() {
+    let policy = MergePolicy {
+        validate_stale: true,
+        ..MergePolicy::default()
+    };
+    for (proof, expected, writes) in [
+        (None, State::ValidationRequested, 1),
+        (Some("wrong-base"), State::ValidationRequested, 1),
+        (Some("wrong-actor"), State::ValidationRequested, 1),
+        (Some("pending"), State::Waiting, 0),
+        (Some("failed"), State::Blocked, 0),
+        (Some("skipped-job"), State::Blocked, 0),
+        (Some("skipped-step"), State::Blocked, 0),
+        (Some("valid"), State::Merged, 2),
+    ] {
+        let mut replay = Replay {
+            behind: true,
+            proposed_validation: proof,
+            ..Replay::default()
+        };
+        let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+        assert!(engine.reconcile_main(BASE).unwrap());
+        assert_eq!(engine.apply(7, BASE, false).unwrap().state, expected);
         assert_eq!(replay.writes.len(), writes);
     }
 }
