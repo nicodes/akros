@@ -1,4 +1,4 @@
-use super::{Result, hash, token, write_checksums};
+use super::{CHECKSUMS, Result, hash, hash_reader, token, write_checksums};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -24,21 +24,7 @@ pub(super) fn validate_name(name: &str) -> Result<()> {
 pub(super) fn package(root: &Path, name: &str, output: &Path, uids: bool) -> Result<PathBuf> {
     validate_name(name)?;
     let source = root.join("addon");
-    let names = read_manifest(&root.join("package.files"))?;
-    let mut files = BTreeSet::new();
-    if !source.symlink_metadata()?.is_dir() {
-        return Err("Addon source must be a regular directory".into());
-    }
-    list_files(&source, &source, &mut files)?;
-    if files != names {
-        return Err("Addon files differ from package.files".into());
-    }
-    if files.contains("gdam.json") {
-        return Err("Addon source must use gdam.toml for its dependency manifest".into());
-    }
-    if uids {
-        verify_script_uids(&source, &names)?;
-    }
+    let names = source_files(root, &source, uids)?;
 
     fs::create_dir_all(output)?;
     if output.canonicalize()?.starts_with(source.canonicalize()?) {
@@ -66,6 +52,81 @@ pub(super) fn package(root: &Path, name: &str, output: &Path, uids: bool) -> Res
     staged.persist(&destination).map_err(|error| error.error)?;
     write_checksums(output, BTreeMap::from([(filename, digest)]))?;
     Ok(destination)
+}
+
+pub(super) fn verify(root: &Path, archive: &Path, uids: bool) -> Result<()> {
+    let file = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Expected a UTF-8 addon archive name")?;
+    validate_name(
+        file.strip_suffix(".zip")
+            .ok_or("Expected an addon ZIP archive")?,
+    )?;
+    let checksum_path = archive.with_file_name(CHECKSUMS);
+    let checksum_info = checksum_path.symlink_metadata()?;
+    if !checksum_info.is_file() || checksum_info.len() > 64 * 1024 {
+        return Err("Expected a regular addon checksum manifest of at most 64 KiB".into());
+    }
+    let checksum = fs::read_to_string(checksum_path)?;
+    if checksum != format!("{}  {file}\n", hash(archive)?) {
+        return Err("Addon checksum differs from the archive".into());
+    }
+
+    let source = root.join("addon");
+    let names = source_files(root, &source, uids)?;
+    let mut zip = zip::ZipArchive::new(File::open(archive)?)?;
+    if zip.len() != names.len() {
+        return Err("Addon archive entries differ from the closed manifest".into());
+    }
+    for (index, name) in names.iter().enumerate() {
+        let entry = zip.by_index(index)?;
+        let expected = if name == "gdam.toml" {
+            "gdam.json"
+        } else {
+            name
+        };
+        if entry.name()? != expected
+            || entry
+                .unix_mode()
+                .is_none_or(|mode| mode & 0o170000 != 0o100000)
+        {
+            return Err(format!("Invalid addon archive entry for {expected}").into());
+        }
+        let (size, digest) = if name == "gdam.toml" {
+            let data = gdam_json(&source)?;
+            (
+                data.len() as u64,
+                hash_reader(data.as_slice(), MAX_MANIFEST)?,
+            )
+        } else {
+            let path = source.join(name);
+            (path.metadata()?.len(), hash(&path)?)
+        };
+        if entry.size() != size || hash_reader(entry, size)? != digest {
+            return Err(format!("Addon archive payload differs for {expected}").into());
+        }
+    }
+    Ok(())
+}
+
+fn source_files(root: &Path, source: &Path, uids: bool) -> Result<BTreeSet<String>> {
+    let names = read_manifest(&root.join("package.files"))?;
+    let mut files = BTreeSet::new();
+    if !source.symlink_metadata()?.is_dir() {
+        return Err("Addon source must be a regular directory".into());
+    }
+    list_files(source, source, &mut files)?;
+    if files != names {
+        return Err("Addon files differ from package.files".into());
+    }
+    if files.contains("gdam.json") {
+        return Err("Addon source must use gdam.toml for its dependency manifest".into());
+    }
+    if uids {
+        verify_script_uids(source, &names)?;
+    }
+    Ok(names)
 }
 
 fn read_manifest(path: &Path) -> Result<BTreeSet<String>> {
@@ -215,7 +276,8 @@ mod tests {
         let first = package(root, "@owner_fixture", &root.join("first"), true).unwrap();
         let second = package(root, "@owner_fixture", &root.join("second"), true).unwrap();
         assert_eq!(hash(&first).unwrap(), hash(&second).unwrap());
-        let mut archive = zip::ZipArchive::new(File::open(first).unwrap()).unwrap();
+        assert!(verify(root, &first, true).is_ok());
+        let mut archive = zip::ZipArchive::new(File::open(&first).unwrap()).unwrap();
         assert_eq!(
             archive
                 .file_names()
@@ -232,6 +294,8 @@ mod tests {
         assert_eq!(contents, "extends EditorPlugin\n");
         assert!(super::super::checked_assets(&root.join("first")).is_ok());
 
+        fs::write(root.join("addon/plugin.gd"), "extends EditorScript\n").unwrap();
+        assert!(verify(root, &first, true).is_err());
         fs::write(root.join("addon/plugin.gd.uid"), "invalid").unwrap();
         assert!(package(root, "@owner_fixture", &root.join("third"), true).is_err());
         fs::write(root.join("addon/unlisted.txt"), "unlisted").unwrap();

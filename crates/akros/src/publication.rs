@@ -16,6 +16,19 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CHECKSUMS: &str = "checksums.txt";
 
 pub(super) fn package(arguments: &[OsString]) -> Result<()> {
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "--verify-addon")
+    {
+        let flags = options(arguments, &["--verify-addon", "--script-uids"])?;
+        let archive = Path::new(required(&flags, "--verify-addon")?);
+        let uids = flags
+            .get("--script-uids")
+            .map_or(Ok(false), |value| value.parse())?;
+        addon::verify(&env::current_dir()?, archive, uids)?;
+        println!("Verified {}", archive.display());
+        return Ok(());
+    }
     let options = options(
         arguments,
         &[
@@ -543,9 +556,13 @@ fn hash(path: &Path) -> Result<String> {
     if !metadata.is_file() || metadata.len() > LIMIT {
         return Err("Expected a regular release file no larger than 1 GiB".into());
     }
+    hash_reader(File::open(path)?, LIMIT)
+}
+
+fn hash_reader(input: impl Read, limit: u64) -> Result<String> {
     let mut digest = Sha256::new();
-    if io::copy(&mut File::open(path)?.take(LIMIT + 1), &mut digest)? > LIMIT {
-        return Err("Release file exceeds 1 GiB".into());
+    if io::copy(&mut input.take(limit + 1), &mut digest)? > limit {
+        return Err("Release file exceeds its permitted size".into());
     }
     Ok(format!("{:x}", digest.finalize()))
 }

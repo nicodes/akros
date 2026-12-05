@@ -9,7 +9,7 @@ mod runtime;
 use std::env;
 use std::process::ExitCode;
 
-const HELP: &str = "Usage: akros <command>\n\nCommands:\n  check     Check the current repository\n  init      Scaffold an app with --stack rust-cli\n  template  Display a current stack template\n  merge     Check or reconcile dependency updates\n  package   Archive a built application\n  release   Plan, verify, or publish an application release\n  godot     Select Godot test suites for a shard\n  help      Show available commands\n  version   Show the installed version";
+const HELP: &str = "Usage: akros <command>\n\nCommands:\n  check     Check the current repository\n  init      Scaffold an app with --stack rust-cli\n  template  Display a current stack template\n  merge     Check or reconcile dependency updates\n  package   Archive a built application\n  release   Plan, verify, or publish an application release\n  godot     Validate native Godot tests and select suites for a shard\n  help      Show available commands\n  version   Show the installed version";
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
