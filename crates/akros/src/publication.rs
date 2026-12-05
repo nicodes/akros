@@ -141,18 +141,40 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
     match verb.to_str() {
         Some("plan") => plan(arguments),
         Some("accept" | "publish") => {
-            let options = options(arguments, &["--tag", "--assets"])?;
+            let options = options(arguments, &["--tag", "--assets", "--addon"])?;
             let tag = token(required(&options, "--tag")?)?;
             let directory = Path::new(required(&options, "--assets")?);
             let identity = ReleaseIdentity::from_workflow()?;
-            let verified = verified_assets(directory, tag, &identity)?;
+            let mut verified = verified_assets(directory, tag, &identity)?;
+            let addon_asset = options
+                .get("--addon")
+                .map(|name| addon_asset(name, &verified))
+                .transpose()?;
+            if let Some(asset) = &addon_asset {
+                addon::verify(&env::current_dir()?, &directory.join(asset), false)?;
+                verified.remove(CHECKSUMS);
+            }
             if verb == "publish" {
                 publish(tag, directory, &verified, &identity)?;
+                if let Some(asset) = addon_asset
+                    && let Some(path) = env::var_os("GITHUB_OUTPUT")
+                {
+                    writeln!(OpenOptions::new().append(true).open(path)?, "asset={asset}")?;
+                }
             }
             Ok(())
         }
         _ => Err("Expected release plan, accept, or publish".into()),
     }
+}
+
+fn addon_asset(name: &str, assets: &BTreeMap<String, String>) -> Result<String> {
+    addon::validate_name(name)?;
+    let filename = format!("{name}.zip");
+    if assets.len() != 2 || !assets.contains_key(&filename) || !assets.contains_key(CHECKSUMS) {
+        return Err("Expected one verified add-on archive and its checksum manifest".into());
+    }
+    Ok(filename)
 }
 
 fn options(arguments: &[OsString], allowed: &[&str]) -> Result<BTreeMap<String, String>> {
@@ -276,7 +298,10 @@ fn archive(output: File, binary: &Path, executable: &str, windows: bool) -> Resu
 }
 
 fn plan(arguments: &[OsString]) -> Result<()> {
-    let options = options(arguments, &["--tag-prefix", "--bump", "--first"])?;
+    let options = options(
+        arguments,
+        &["--tag-prefix", "--bump", "--first", "--version-file"],
+    )?;
     let prefix = token(options.get("--tag-prefix").map_or("v", String::as_str))?;
     let bump = options.get("--bump").map_or("patch", String::as_str);
     if !matches!(bump, "major" | "minor" | "patch") {
@@ -291,6 +316,12 @@ fn plan(arguments: &[OsString]) -> Result<()> {
     ]))?;
     let first = Version::parse(options.get("--first").map_or("0.1.0", String::as_str))?;
     let version = next_version(&tags, prefix, bump, first)?;
+    if let Some(path) = options.get("--version-file") {
+        if path != "addon/plugin.cfg" {
+            return Err("Expected addon/plugin.cfg for add-on release version verification".into());
+        }
+        addon::check_version(&env::current_dir()?, &version)?;
+    }
     let tag = format!("{prefix}{version}");
     token(&tag)?;
     if let Some(path) = env::var_os("GITHUB_OUTPUT") {

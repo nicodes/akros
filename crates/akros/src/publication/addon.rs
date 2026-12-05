@@ -1,10 +1,28 @@
 use super::{CHECKSUMS, Result, hash, hash_reader, token, write_checksums};
+use semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_MANIFEST: u64 = 1024 * 1024;
+
+pub(super) fn check_version(root: &Path, expected: &Version) -> Result<()> {
+    let plugin = akros_config::read_toml(root, "addon/plugin.cfg")?;
+    let declared = plugin
+        .get("plugin")
+        .and_then(|section| section.get("version"))
+        .and_then(|version| version.as_str())
+        .ok_or("Expected a version in addon/plugin.cfg")?;
+    let declared = Version::parse(declared)?;
+    if !declared.pre.is_empty() || !declared.build.is_empty() || &declared != expected {
+        return Err(format!(
+            "Addon plugin version {declared} must match planned release {expected}"
+        )
+        .into());
+    }
+    Ok(())
+}
 
 pub(super) fn validate_name(name: &str) -> Result<()> {
     let item = name
@@ -263,6 +281,21 @@ fn file_mode(path: &Path) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r_release_addon_plan_requires_the_pinned_plugin_version() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        fs::create_dir(root.join("addon")).unwrap();
+        let version = Version::new(0, 0, 1);
+        let plugin = root.join("addon/plugin.cfg");
+        fs::write(&plugin, "[plugin]\nversion=\"0.0.1\"\n").unwrap();
+        assert!(check_version(root, &version).is_ok());
+        fs::write(&plugin, "[plugin]\nversion=\"0.0.1+local\"\n").unwrap();
+        assert!(check_version(root, &version).is_err());
+        fs::write(&plugin, "[plugin]\nversion=\"0.0.0\"\n").unwrap();
+        assert!(check_version(root, &version).is_err());
+    }
 
     #[test]
     fn r_package_addon_preserves_archive_layout_and_refuses_incomplete_sources() {
