@@ -1,0 +1,288 @@
+#![forbid(unsafe_code)]
+
+mod document;
+mod pin;
+
+pub use document::{read_toml, read_yaml};
+pub use pin::{ACTION, PIN_PATH, Pin, ReleaseTag};
+
+use serde::Deserialize;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Component, Path};
+
+pub const CONFIG_PATH: &str = "akros.toml";
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Error {
+    location: String,
+    message: String,
+}
+
+impl Error {
+    fn new(location: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            location: location.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.location, self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub version: u32,
+    pub stack: Stack,
+    #[serde(default)]
+    pub merge: MergePolicy,
+    #[serde(default)]
+    pub check: CheckPolicy,
+}
+
+impl Config {
+    pub fn parse(source: &str) -> Result<Self, Error> {
+        let decoder = toml::de::Deserializer::parse(source)
+            .map_err(|error| Error::new(CONFIG_PATH, error.message()))?;
+        let config: Self = serde_path_to_error::deserialize(decoder).map_err(|error| {
+            let location = format!("{CONFIG_PATH}:{}", error.path());
+            Error::new(location, error.into_inner().message())
+        })?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn load(root: &Path) -> Result<Self, Error> {
+        let config = Self::parse(&read_text(root, CONFIG_PATH)?)?;
+        for (index, exemption) in config.check.allow.iter().enumerate() {
+            let location = format!("{CONFIG_PATH}:check.allow[{index}].path");
+            let exists = root.join(&exemption.path).try_exists().map_err(|error| {
+                Error::new(
+                    &location,
+                    format!("could not check {}: {error}", exemption.path),
+                )
+            })?;
+            if !exists {
+                return Err(Error::new(
+                    location,
+                    format!("{} does not exist", exemption.path),
+                ));
+            }
+        }
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        if self.version != 1 {
+            return Err(Error::new(
+                format!("{CONFIG_PATH}:version"),
+                "expected version 1",
+            ));
+        }
+        if !(1..=20).contains(&self.merge.max_group_size) {
+            return Err(Error::new(
+                format!("{CONFIG_PATH}:merge.max_group_size"),
+                "expected an integer between 1 and 20",
+            ));
+        }
+        for (key, values) in [
+            ("sensitive", &self.merge.sensitive),
+            ("managed", &self.merge.managed),
+            ("required_checks", &self.merge.required_checks),
+        ] {
+            let mut unique = BTreeSet::new();
+            for (index, value) in values.iter().enumerate() {
+                if value.trim().is_empty() || !unique.insert(value) {
+                    return Err(Error::new(
+                        format!("{CONFIG_PATH}:merge.{key}[{index}]"),
+                        "expected a nonempty, unique value",
+                    ));
+                }
+            }
+        }
+        let mut unique = BTreeSet::new();
+        for (index, exemption) in self.check.allow.iter().enumerate() {
+            exemption.validate(index)?;
+            if !unique.insert((exemption.rule, &exemption.path)) {
+                return Err(Error::new(
+                    format!("{CONFIG_PATH}:check.allow[{index}]"),
+                    "duplicate rule and path",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Stack {
+    RustCli,
+    ReactNative,
+    GodotGame,
+    GodotAddon,
+}
+
+impl Stack {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RustCli => "rust-cli",
+            Self::ReactNative => "react-native",
+            Self::GodotGame => "godot-game",
+            Self::GodotAddon => "godot-addon",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MergePolicy {
+    pub mode: MergeMode,
+    pub max_group_size: u8,
+    pub sensitive: Vec<String>,
+    pub managed: Vec<String>,
+    pub required_checks: Vec<String>,
+}
+
+impl Default for MergePolicy {
+    fn default() -> Self {
+        Self {
+            mode: MergeMode::Auto,
+            max_group_size: 10,
+            sensitive: Vec::new(),
+            managed: Vec::new(),
+            required_checks: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MergeMode {
+    Auto,
+    Review,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CheckPolicy {
+    pub blacksmith: bool,
+    pub allow: Vec<Exemption>,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Exemption {
+    pub rule: Rule,
+    pub path: String,
+    pub reason: String,
+}
+
+impl Exemption {
+    fn validate(&self, index: usize) -> Result<(), Error> {
+        let location = format!("{CONFIG_PATH}:check.allow[{index}]");
+        if !self.rule.exemptible() {
+            return Err(Error::new(
+                format!("{location}.rule"),
+                "rule cannot be exempted",
+            ));
+        }
+        if !is_relative_path(&self.path) {
+            return Err(Error::new(
+                format!("{location}.path"),
+                "expected a repository-relative path",
+            ));
+        }
+        if self.reason.trim().is_empty() {
+            return Err(Error::new(
+                format!("{location}.reason"),
+                "a written reason is required",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Ord, PartialOrd, PartialEq, Eq)]
+#[serde(rename = "rule ID")]
+pub enum Rule {
+    #[serde(rename = "C-TASKS")]
+    Tasks,
+    #[serde(rename = "C-HELP")]
+    Help,
+    #[serde(rename = "C-NOBUILD")]
+    NoBuild,
+    #[serde(rename = "C-NOEMPTY")]
+    NoEmpty,
+    #[serde(rename = "C-PIN")]
+    Pin,
+    #[serde(rename = "C-NOREUSE")]
+    NoReuse,
+    #[serde(rename = "C-SHA")]
+    Sha,
+    #[serde(rename = "C-PERMS")]
+    Permissions,
+    #[serde(rename = "C-SECRETS")]
+    Secrets,
+    #[serde(rename = "C-PRT")]
+    PullRequestTarget,
+    #[serde(rename = "C-REFS")]
+    Refs,
+    #[serde(rename = "C-CHECKOUT")]
+    Checkout,
+    #[serde(rename = "C-STRUCT")]
+    Structure,
+    #[serde(rename = "C-RUNNERS")]
+    Runners,
+    #[serde(rename = "C-DEPENDABOT")]
+    Dependabot,
+    #[serde(rename = "C-IMAGES")]
+    Images,
+    #[serde(rename = "C-ZERO")]
+    Zero,
+    #[serde(rename = "C-MISE")]
+    Mise,
+}
+
+impl Rule {
+    pub fn exemptible(self) -> bool {
+        matches!(
+            self,
+            Self::NoBuild | Self::Permissions | Self::Structure | Self::Runners | Self::Images
+        )
+    }
+}
+
+fn is_relative_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(['\\', ':'])
+        && path
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."))
+        && Path::new(path)
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+fn read_text(root: &Path, name: &str) -> Result<String, Error> {
+    let path = root.join(name);
+    let file = File::open(&path).map_err(|error| Error::new(name, error.to_string()))?;
+    let mut buffer = String::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut buffer)
+        .map_err(|error| Error::new(name, error.to_string()))?;
+    if buffer.len() as u64 > MAX_FILE_BYTES {
+        return Err(Error::new(name, "file exceeds 1 MiB"));
+    }
+    Ok(buffer)
+}

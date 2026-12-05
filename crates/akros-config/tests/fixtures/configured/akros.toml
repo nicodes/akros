@@ -1,0 +1,16 @@
+version = 1
+stack = "godot-addon"
+
+[merge]
+mode = "review"
+max_group_size = 20
+managed = ["example-addon"]
+required_checks = ["Format"]
+
+[check]
+blacksmith = true
+
+[[check.allow]]
+rule = "C-RUNNERS"
+path = "akros.toml"
+reason = "Check configuration fixture"
