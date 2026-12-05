@@ -1,15 +1,19 @@
+mod native_test;
+
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(super) fn run(arguments: &[OsString]) -> Result<()> {
-    let [verb, shard, names @ ..] = arguments else {
-        return Err("usage: akros godot shard INDEX/COUNT <suite>...".into());
-    };
-    if verb != "shard" {
-        return Err("Expected the godot shard command".into());
+    match arguments {
+        [verb, options @ ..] if verb == "test" => native_test::run(options),
+        [verb, shard, names @ ..] if verb == "shard" => print_shard(shard, names),
+        _ => Err("usage: akros godot shard INDEX/COUNT <suite>... or akros godot test".into()),
     }
+}
+
+fn print_shard(shard: &OsString, names: &[OsString]) -> Result<()> {
     let shard = shard.to_str().ok_or("Expected a UTF-8 shard")?;
     let names = names
         .iter()
