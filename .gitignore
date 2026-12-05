@@ -1,1 +1,3 @@
 /target/
+/release-dist/
+__pycache__/
