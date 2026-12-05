@@ -34,7 +34,9 @@ jobs:
       - id: identity
         env:
           BUMP: ${{ inputs.bump }}
-        run: akros release plan --tag-prefix '@PREFIX@' --first 0.0.1 --bump "$BUMP"
+        run: |
+          @FIRST_VERSION@
+          akros release plan --tag-prefix '@PREFIX@' --first "$FIRST_VERSION" --bump "$BUMP"
 
   native:
     needs: identity
@@ -49,6 +51,7 @@ jobs:
       contents: read
     env:
       AKROS_RUST_TARGET: ${{ matrix.target }}
+      AKROS_RUST_PLATFORM: ${{ matrix.platform }}
       AKROS_RUST_ARCH: ${{ matrix.arch }}
       AKROS_RELEASE_TAG: ${{ needs.identity.outputs.tag }}
     steps:
@@ -58,18 +61,19 @@ jobs:
       - uses: ./.akros
         with:
           cache: cargo
-      - name: Prepare native toolchain
+      - name: Prepare musl toolchain
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-          rustup target add "$AKROS_RUST_TARGET"
+      - run: rustup target add "$AKROS_RUST_TARGET"
       - run: mise run setup
       - run: mise run build:native
       - run: mise run test
       - uses: actions/upload-artifact@v7
         with:
           name: native-${{ matrix.target }}
-          path: 'dist/@BINARY@_Linux_${{ matrix.arch }}.tar.gz'
+          path: 'dist/@BINARY@_${{ matrix.platform }}_${{ matrix.arch }}.tar.gz'
           if-no-files-found: error
 
   accept:

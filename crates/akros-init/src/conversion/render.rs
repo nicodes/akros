@@ -40,6 +40,23 @@ pub(super) fn render_dependabot(root: &Path, pin: &Pin) -> Result<String> {
     let updates = dependabot["updates"]
         .as_array_mut()
         .ok_or("Missing Dependabot updates")?;
+    for update in updates.iter_mut() {
+        if let Some(ignored) = update.get_mut("ignore").and_then(Json::as_array_mut) {
+            ignored.retain(|entry| !entry["dependency-name"].as_str().is_some_and(legacy_glob));
+        }
+        if let Some(groups) = update.get_mut("groups").and_then(Json::as_object_mut) {
+            groups.retain(|_, settings| {
+                for field in ["patterns", "exclude-patterns"] {
+                    if let Some(patterns) = settings.get_mut(field).and_then(Json::as_array_mut) {
+                        patterns.retain(|pattern| !pattern.as_str().is_some_and(legacy_glob));
+                    }
+                }
+                settings["patterns"]
+                    .as_array()
+                    .is_none_or(|patterns| !patterns.is_empty())
+            });
+        }
+    }
     let replacement = crate::template(Stack::RustCli, DEPENDABOT, pin)?;
     let replacement: Json = serde_saphyr::from_str(&replacement)?;
     let mut action_updates = updates
@@ -62,21 +79,15 @@ pub(super) fn render_dependabot(root: &Path, pin: &Pin) -> Result<String> {
         .as_object_mut()
         .ok_or("Expected named Dependabot groups")?;
     for settings in groups.values_mut() {
-        if let Some(patterns) = settings["patterns"].as_array_mut() {
-            patterns.retain(|pattern| !pattern.as_str().is_some_and(legacy_glob));
-        }
-        if let Some(patterns) = settings["exclude-patterns"].as_array_mut() {
-            patterns.retain(|pattern| !pattern.as_str().is_some_and(legacy_glob));
+        if let Some(patterns) = settings
+            .get_mut("exclude-patterns")
+            .and_then(Json::as_array_mut)
+        {
             patterns.push(json!("nicodes/akros*"));
         } else {
             settings["exclude-patterns"] = json!(["nicodes/akros*"]);
         }
     }
-    groups.retain(|_, group| {
-        group["patterns"]
-            .as_array()
-            .is_none_or(|patterns| !patterns.is_empty())
-    });
     groups.insert(
         "akros".to_owned(),
         replacement["updates"][0]["groups"]["akros"].clone(),
@@ -85,9 +96,11 @@ pub(super) fn render_dependabot(root: &Path, pin: &Pin) -> Result<String> {
 }
 
 fn legacy_glob(value: &str) -> bool {
-    ["nicodes/tools/", "nicodes/cookbook/"]
-        .iter()
-        .any(|prefix| value.starts_with(prefix))
+    ["nicodes/tools", "nicodes/cookbook"].iter().any(|prefix| {
+        value
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+    })
 }
 
 pub(super) fn insert(table: &mut Item, key: &str, item: Item) -> Result<()> {

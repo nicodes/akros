@@ -1,6 +1,6 @@
 
   native:
-    name: ${{ github.event.pull_request.draft == true && 'Draft - Build and test' || 'Build and test' }} (Linux-${{ matrix.arch }})
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Build and test' || 'Build and test' }} (${{ matrix.platform }}-${{ matrix.arch }})
     if: github.event.pull_request.draft != true
     strategy:
       fail-fast: false
@@ -13,6 +13,7 @@
       contents: read
     env:
       AKROS_RUST_TARGET: ${{ matrix.target }}
+      AKROS_RUST_PLATFORM: ${{ matrix.platform }}
       AKROS_RUST_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v7
@@ -42,11 +43,12 @@
       - uses: ./.akros
         with:
           cache: cargo
-      - name: Prepare native toolchain
+      - name: Prepare musl toolchain
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-          rustup target add "$AKROS_RUST_TARGET"
+      - run: rustup target add "$AKROS_RUST_TARGET"
       - run: mise run setup
       - run: mise run build:native
       - run: mise run test
