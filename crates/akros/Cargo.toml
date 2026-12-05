@@ -12,3 +12,10 @@ publish = false
 akros-check = { version = "0.0.0", path = "../akros-check" }
 akros-config = { version = "0.0.0", path = "../akros-config" }
 akros-init = { version = "0.0.0", path = "../akros-init" }
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
