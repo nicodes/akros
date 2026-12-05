@@ -12,4 +12,4 @@ mise run build
 mise run test
 ```
 
-The bootstrap CLI exposes `akros help` and `akros version`.
+Run `akros check` from an app with `akros.toml` to validate its Mise configuration, action pin, and workflows. Use `akros check --format github` for GitHub Actions annotations.

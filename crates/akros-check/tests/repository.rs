@@ -1,0 +1,327 @@
+use akros_check::{Finding, check, find_root};
+use akros_config::Rule;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Repository(PathBuf);
+
+impl Repository {
+    fn new() -> Self {
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("akros-check-{}-{sequence}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let repository = Self(root);
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&repository.0)
+                .status()
+                .unwrap()
+                .success()
+        );
+        repository.write("akros.toml", "version = 1\nstack = \"rust-cli\"\n");
+        repository.write("tests/behavior.txt", "Example behavior fixture\n");
+        repository.write(".akros/action.yml", PIN);
+        repository.write("mise.toml", MISE);
+        repository.write("mise.lock", LOCK);
+        repository.write(".github/dependabot.yml", DEPENDABOT);
+        repository.write(".github/workflows/ci.yml", CI);
+        repository.write(".github/workflows/release.yml", RELEASE);
+        repository.write(".github/workflows/merge.yml", MERGE);
+        repository
+    }
+
+    fn write(&self, path: &str, content: impl AsRef<[u8]>) {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn findings(&self) -> Vec<Finding> {
+        check(&self.0).unwrap()
+    }
+}
+
+impl Drop for Repository {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn r_check_all_valid_rust_cli_configuration() {
+    let repo = Repository::new();
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:#?}");
+    assert_eq!(find_root(&repo.0.join("tests")), Some(repo.0.as_path()));
+    assert_eq!(find_root(Path::new("/")), None);
+}
+
+#[test]
+fn r_check_reports_independent_faults() {
+    let repo = Repository::new();
+    repo.write(
+        "mise.toml",
+        MISE.replace("echo 'mise run test'", "curl example.invalid")
+            .replace("cargo test --locked", "cargo build --locked"),
+    );
+    repo.write(
+        ".github/workflows/ci.yml",
+        CI.replace("persist-credentials: false", "persist-credentials: true")
+            .replace("contents: read", "contents: write")
+            .replace("ubuntu-24.04", "unknown-runner"),
+    );
+    repo.write(
+        ".github/dependabot.yml",
+        DEPENDABOT.replace("/.akros", "/actions"),
+    );
+    repo.write("Dockerfile", "FROM postgres:18\n");
+    repo.write(
+        "README.md",
+        format!("Former dependency {}/{}\n", "nicodes", "tools"),
+    );
+    let findings = repo.findings();
+    for rule in [
+        Rule::Help,
+        Rule::NoBuild,
+        Rule::Checkout,
+        Rule::Permissions,
+        Rule::Runners,
+        Rule::Dependabot,
+        Rule::Images,
+        Rule::Zero,
+    ] {
+        assert!(
+            findings.iter().any(|finding| finding.rule == rule),
+            "missing {rule:?} in {findings:#?}"
+        );
+    }
+}
+
+#[test]
+fn r_check_workflow_rejects_untrusted_triggers_and_refs() {
+    let repo = Repository::new();
+    repo.write(
+        ".github/workflows/merge.yml",
+        MERGE.replace(
+            "persist-credentials: false",
+            "persist-credentials: false\n          ref: ${{ github.event.workflow_run.head_sha }}",
+        ),
+    );
+    repo.write(
+        ".github/workflows/extra.yml",
+        r#"
+name: extra
+on: pull_request_target
+permissions: {}
+jobs:
+  reusable:
+    permissions: {}
+    uses: nicodes/akros/.github/workflows/ci.yml@main
+    secrets: inherit
+"#,
+    );
+    let findings = repo.findings();
+    for rule in [
+        Rule::Refs,
+        Rule::PullRequestTarget,
+        Rule::NoReuse,
+        Rule::Secrets,
+        Rule::Sha,
+    ] {
+        assert!(
+            findings.iter().any(|finding| finding.rule == rule),
+            "missing {rule:?} in {findings:#?}"
+        );
+    }
+}
+
+#[test]
+fn r_check_runner_exemption_applies_only_to_the_given_path() {
+    let repo = Repository::new();
+    repo.write(
+        "akros.toml",
+        r#"version = 1
+stack = "rust-cli"
+[[check.allow]]
+rule = "C-RUNNERS"
+path = ".github/workflows/ci.yml"
+reason = "Test the path scope"
+"#,
+    );
+    for (name, workflow) in [("ci", CI), ("release", RELEASE)] {
+        repo.write(
+            &format!(".github/workflows/{name}.yml"),
+            workflow.replace("ubuntu-24.04", "custom-runner"),
+        );
+    }
+    let findings = repo.findings();
+    let paths = findings
+        .iter()
+        .filter(|finding| finding.rule == Rule::Runners)
+        .map(|finding| finding.path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(paths, [".github/workflows/release.yml"]);
+}
+
+#[test]
+fn r_check_draft_guard_cannot_be_bypassed_by_an_always_true_condition() {
+    let repo = Repository::new();
+    repo.write(
+        ".github/workflows/ci.yml",
+        CI.replace("draft != true", "draft != true || true"),
+    );
+    assert!(
+        repo.findings()
+            .iter()
+            .any(|finding| finding.rule == Rule::Structure)
+    );
+}
+
+#[test]
+fn r_check_requires_real_tasks_pin_inputs_tools_and_workflows() {
+    let repo = Repository::new();
+    repo.write(
+        "mise.toml",
+        MISE.replace("description = \"Check code\"", "")
+            .replace("run = \"akros check\"", "run = \"true\""),
+    );
+    repo.write(
+        ".akros/action.yml",
+        PIN.replace("        subject-path: ${{ inputs.subject-path }}\n", ""),
+    );
+    repo.write("mise.lock", "[[tools.gh]]\nversion = '2.83.0'\n");
+    fs::remove_file(repo.0.join(".github/workflows/release.yml")).unwrap();
+    let findings = repo.findings();
+    for rule in [
+        Rule::Tasks,
+        Rule::NoEmpty,
+        Rule::Pin,
+        Rule::Mise,
+        Rule::Structure,
+    ] {
+        assert!(
+            findings.iter().any(|finding| finding.rule == rule),
+            "missing {rule:?} in {findings:#?}"
+        );
+    }
+}
+
+const PIN: &str = r#"name: example
+inputs:
+  task: {}
+  cache: {}
+  subject-path: {}
+runs:
+  using: composite
+  steps:
+    - uses: nicodes/akros/actions/app@0123456789abcdef0123456789abcdef01234567  # v2026.12.5
+      with:
+        task: ${{ inputs.task }}
+        cache: ${{ inputs.cache }}
+        subject-path: ${{ inputs.subject-path }}
+"#;
+
+const MISE: &str = r#"[tools]
+"github:nicodes/akros" = "2026.12.5"
+gh = "2.83.0"
+[settings]
+task.run_auto_install = false
+[tasks.help]
+description = "List implemented commands"
+run = "echo 'mise run test'"
+[tasks.setup]
+description = "Prepare dependencies"
+run = "mise install"
+[tasks.build]
+description = "Build product"
+run = "cargo build --locked"
+[tasks.test]
+description = "Run test groups"
+depends = ["test:lint", "test:unit", "test:security"]
+[tasks."test:lint"]
+description = "Check code"
+run = "akros check"
+[tasks."test:unit"]
+description = "Run isolated behavior tests"
+run = "cargo test --locked"
+[tasks."test:security"]
+description = "Run applicable security checks"
+run = "cargo audit"
+"#;
+
+const LOCK: &str = r#"[[tools."github:nicodes/akros"]]
+version = "2026.12.5"
+[[tools.gh]]
+version = "2.83.0"
+"#;
+
+const DEPENDABOT: &str = r#"version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: [/, /.akros]
+    schedule: {interval: daily}
+    cooldown: {exclude: ["nicodes/akros*"]}
+    groups:
+      akros: {patterns: ["nicodes/akros*"]}
+"#;
+
+const CI: &str = r#"name: ci
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push: {branches: [main]}
+  workflow_dispatch:
+permissions: {}
+jobs:
+  test:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Test' || 'Test' }}
+    if: github.event.pull_request.draft != true
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+      - run: mise run test
+"#;
+
+const RELEASE: &str = r#"name: release
+on: workflow_dispatch
+permissions: {}
+jobs:
+  release:
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+      - run: mise run build
+"#;
+
+const MERGE: &str = r#"name: merge
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+  schedule: [{cron: '17 6 * * *'}]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  merge:
+    permissions: {contents: write}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+"#;

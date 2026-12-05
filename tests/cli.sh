@@ -25,3 +25,5 @@ error_output=$("$binary" unknown 2>&1) || status=$?
 status=0
 "$binary" help extra >/dev/null 2>&1 || status=$?
 [[ "$status" == 64 ]]
+
+[[ $("$binary" check --explain C-HELP) == 'C-HELP: '* ]]

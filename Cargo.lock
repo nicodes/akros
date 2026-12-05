@@ -5,6 +5,18 @@ version = 4
 [[package]]
 name = "akros"
 version = "0.0.0"
+dependencies = [
+ "akros-check",
+]
+
+[[package]]
+name = "akros-check"
+version = "0.0.0"
+dependencies = [
+ "akros-config",
+ "serde_json",
+ "toml",
+]
 
 [[package]]
 name = "akros-config"

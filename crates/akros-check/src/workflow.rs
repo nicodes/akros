@@ -1,0 +1,434 @@
+use crate::{Check, Rule};
+use akros_config::read_yaml;
+use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+
+const ROOT: &str = ".github/workflows/";
+const PUBLIC_RUNNERS: &[&str] = &[
+    "ubuntu-22.04",
+    "ubuntu-24.04",
+    "ubuntu-24.04-arm",
+    "macos-15-intel",
+    "macos-15",
+    "macos-26",
+    "windows-2025",
+    "windows-11-arm",
+];
+const BLACKSMITH_RUNNERS: &[&str] = &[
+    "blacksmith-4vcpu-ubuntu-2204",
+    "blacksmith-4vcpu-ubuntu-2404",
+];
+
+pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
+    for required in check.required_workflows() {
+        let path = format!("{ROOT}{required}");
+        if !paths.contains(&path) {
+            check.report(
+                Rule::Structure,
+                &path,
+                "Add the required workflow for this stack",
+            );
+        }
+    }
+    for path in paths {
+        if let Some(name) = path.strip_prefix(ROOT)
+            && !name.contains('/')
+            && (name.ends_with(".yml") || name.ends_with(".yaml"))
+        {
+            check_workflow(check, path, name);
+        }
+    }
+}
+
+fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
+    let document = match read_yaml(check.root, path) {
+        Ok(document) => document,
+        Err(error) => {
+            check.report(Rule::Structure, path, error.to_string());
+            return;
+        }
+    };
+    let owned = matches!(
+        name,
+        "ci.yml" | "release.yml" | "deploy.yml" | "ops.yml" | "merge.yml" | "preview.yml"
+    );
+    let triggers = triggers(document.get("on"));
+    if triggers.contains("pull_request_target") {
+        check.report(
+            Rule::PullRequestTarget,
+            path,
+            "Use a read-only pull_request workflow",
+        );
+    }
+    if document
+        .get("permissions")
+        .and_then(Value::as_object)
+        .is_none_or(|permissions| !permissions.is_empty())
+    {
+        check.report(
+            Rule::Permissions,
+            path,
+            "Set workflow permissions to an empty mapping and declare permission per job",
+        );
+    }
+    if references_akros(&document) {
+        check.report(
+            Rule::NoReuse,
+            path,
+            "Reach Akros through the local ./.akros composite action",
+        );
+    }
+    if let Some(environment) = document.get("env")
+        && secret_reference(environment, false)
+    {
+        check.report(
+            Rule::Secrets,
+            path,
+            "Keep named secret expressions inside the job that needs them",
+        );
+    }
+    let Some(jobs) = document.get("jobs").and_then(Value::as_object) else {
+        check.report(Rule::Structure, path, "Declare workflow jobs as a mapping");
+        return;
+    };
+    if jobs.is_empty() {
+        check.report(Rule::Structure, path, "Declare at least one workflow job");
+    }
+    if owned {
+        check_triggers(check, path, name, &document, &triggers);
+    }
+    for (job_name, job) in jobs {
+        check_job(check, path, name, job_name, job, owned, &triggers);
+    }
+}
+
+fn triggers(value: Option<&Value>) -> BTreeSet<&str> {
+    match value {
+        Some(Value::String(event)) => [event.as_str()].into_iter().collect(),
+        Some(Value::Array(events)) => events.iter().filter_map(Value::as_str).collect(),
+        Some(Value::Object(events)) => events.keys().map(String::as_str).collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+fn check_triggers(
+    check: &mut Check<'_>,
+    path: &str,
+    name: &str,
+    document: &Value,
+    triggers: &BTreeSet<&str>,
+) {
+    let expected: &[&str] = match name {
+        "ci.yml" => &["pull_request", "push", "workflow_dispatch"],
+        "release.yml" => &["workflow_dispatch"],
+        "deploy.yml" => &["push", "workflow_dispatch"],
+        "ops.yml" => &["schedule"],
+        "merge.yml" => &["workflow_run", "schedule", "workflow_dispatch"],
+        "preview.yml" => &["issue_comment"],
+        _ => &[],
+    };
+    for event in expected {
+        if !triggers.contains(event) {
+            check.report(
+                Rule::Structure,
+                path,
+                format!("Include {event} in the workflow triggers"),
+            );
+        }
+    }
+    if name == "ci.yml" {
+        let ready = document
+            .pointer("/on/pull_request/types")
+            .and_then(Value::as_array)
+            .is_some_and(|events| {
+                ["opened", "synchronize", "reopened", "ready_for_review"]
+                    .into_iter()
+                    .all(|event| events.iter().any(|value| value.as_str() == Some(event)))
+            });
+        if !ready {
+            check.report(
+                Rule::Structure,
+                path,
+                "Run CI on opened, synchronize, reopened, and ready_for_review pull requests",
+            );
+        }
+    }
+    if name == "merge.yml"
+        && document
+            .pointer("/on/workflow_run/workflows")
+            .and_then(Value::as_array)
+            .is_none_or(|workflows| {
+                !workflows
+                    .iter()
+                    .any(|workflow| workflow.as_str() == Some("ci"))
+            })
+    {
+        check.report(Rule::Structure, path, "Watch ci completion in merge.yml");
+    }
+}
+
+fn check_job(
+    check: &mut Check<'_>,
+    path: &str,
+    workflow: &str,
+    name: &str,
+    job: &Value,
+    owned: bool,
+    triggers: &BTreeSet<&str>,
+) {
+    let permissions = job.get("permissions").and_then(Value::as_object);
+    if permissions.is_none_or(|permissions| !valid_permissions(workflow, permissions, triggers)) {
+        check.report(
+            Rule::Permissions,
+            path,
+            format!("Declare least-privilege permissions for {name}"),
+        );
+    }
+    let has_write = permissions.is_none_or(|permissions| {
+        permissions
+            .values()
+            .any(|scope| scope.as_str() == Some("write"))
+    });
+    check_secrets(check, path, workflow, name, job);
+    check_runners(check, path, name, job);
+    if let Some(action) = job.get("uses").and_then(Value::as_str) {
+        check_use(check, path, action);
+    }
+    let steps = job
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if owned {
+        if !steps.first().is_some_and(checkout_is_safe) {
+            check.report(
+                Rule::Checkout,
+                path,
+                format!("Start {name} with actions/checkout and persist-credentials: false"),
+            );
+        }
+        if !steps
+            .iter()
+            .any(|step| step["uses"].as_str() == Some("./.akros"))
+        {
+            check.report(
+                Rule::Structure,
+                path,
+                format!("Set up {name} with the local ./.akros action"),
+            );
+        }
+    }
+    if workflow == "ci.yml" {
+        let condition = job.get("if").and_then(Value::as_str).unwrap_or_default();
+        let draft_name = job.get("name").and_then(Value::as_str).unwrap_or_default();
+        let condition = condition
+            .trim()
+            .trim_start_matches("${{")
+            .trim_end_matches("}}")
+            .trim();
+        if condition != "github.event.pull_request.draft != true"
+            || !draft_name.contains("github.event.pull_request.draft")
+        {
+            check.report(Rule::Structure, path, format!("Skip {name} on drafts before runner allocation and give its draft skip a distinct name"));
+        }
+    }
+    for step in steps {
+        let Some(action) = step.get("uses").and_then(Value::as_str) else {
+            continue;
+        };
+        check_use(check, path, action);
+        if action.starts_with("actions/checkout@") {
+            let privileged_event = triggers
+                .iter()
+                .any(|event| matches!(*event, "workflow_run" | "schedule" | "issue_comment"));
+            let preview = workflow == "preview.yml" && !has_write;
+            let from_main = step
+                .pointer("/with/ref")
+                .and_then(Value::as_str)
+                .is_none_or(|reference| {
+                    matches!(
+                        reference.trim(),
+                        "main" | "refs/heads/main" | "${{ github.sha }}"
+                    )
+                });
+            let own_repository = step
+                .pointer("/with/repository")
+                .and_then(Value::as_str)
+                .is_none_or(|repository| repository.trim() == "${{ github.repository }}");
+            if (has_write || privileged_event && !preview) && (!from_main || !own_repository) {
+                check.report(
+                    Rule::Refs,
+                    path,
+                    format!("Make {name} check out trusted source from the current repository"),
+                );
+            }
+        }
+    }
+}
+
+fn checkout_is_safe(step: &Value) -> bool {
+    step.get("uses")
+        .and_then(Value::as_str)
+        .is_some_and(|action| action.starts_with("actions/checkout@"))
+        && step
+            .pointer("/with/persist-credentials")
+            .and_then(Value::as_bool)
+            == Some(false)
+}
+
+fn valid_permissions(
+    workflow: &str,
+    permissions: &Map<String, Value>,
+    triggers: &BTreeSet<&str>,
+) -> bool {
+    permissions.iter().all(|(key, value)| {
+        let Some(scope) = value.as_str() else {
+            return false;
+        };
+        if scope == "none" {
+            return true;
+        }
+        if triggers.contains("pull_request") && scope == "write" {
+            return false;
+        }
+        match workflow {
+            "ci.yml" => key == "contents" && scope == "read",
+            "merge.yml" => match key.as_str() {
+                "actions" | "contents" | "issues" | "pull-requests" => {
+                    matches!(scope, "read" | "write")
+                }
+                "checks" | "statuses" => scope == "read",
+                _ => false,
+            },
+            "release.yml" | "deploy.yml" | "ops.yml" | "preview.yml" => {
+                matches!(
+                    key.as_str(),
+                    "contents" | "actions" | "id-token" | "attestations" | "packages"
+                ) && matches!(scope, "read" | "write")
+            }
+            _ => matches!(scope, "read" | "write"),
+        }
+    })
+}
+
+fn check_use(check: &mut Check<'_>, path: &str, reference: &str) {
+    if reference.starts_with("./") {
+        return;
+    }
+    let valid = reference.rsplit_once('@').is_some_and(|(action, pin)| {
+        if action.starts_with("actions/") || action.starts_with("github/") {
+            pin.strip_prefix('v').is_some_and(|major| {
+                !major.is_empty() && major.bytes().all(|digit| digit.is_ascii_digit())
+            })
+        } else {
+            pin.len() == 40
+                && pin
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        }
+    });
+    if !valid {
+        check.report(
+            Rule::Sha,
+            path,
+            format!("Use a GitHub major tag or a full commit SHA for {reference}"),
+        );
+    }
+}
+
+fn references_akros(document: &Value) -> bool {
+    match document {
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            (key == "uses"
+                && value
+                    .as_str()
+                    .is_some_and(|reference| reference.starts_with("nicodes/akros/")))
+                || references_akros(value)
+        }),
+        Value::Array(values) => values.iter().any(references_akros),
+        _ => false,
+    }
+}
+
+fn check_secrets(check: &mut Check<'_>, path: &str, workflow: &str, name: &str, job: &Value) {
+    let named_allowed = matches!(
+        workflow,
+        "release.yml" | "deploy.yml" | "ops.yml" | "preview.yml"
+    );
+    if secret_reference(job, named_allowed) {
+        check.report(
+            Rule::Secrets,
+            path,
+            format!("Keep secrets scoped and explicitly named in {name}"),
+        );
+    }
+}
+
+fn secret_reference(node: &Value, named_allowed: bool) -> bool {
+    match node {
+        Value::Object(object) => object.iter().any(|(key, value)| {
+            (key == "secrets" && (!named_allowed || value.as_str() == Some("inherit")))
+                || secret_reference(value, named_allowed)
+        }),
+        Value::Array(values) => values
+            .iter()
+            .any(|value| secret_reference(value, named_allowed)),
+        Value::String(value) => {
+            let value = value.to_ascii_lowercase();
+            value.contains("secrets[") || !named_allowed && value.contains("secrets.")
+        }
+        _ => false,
+    }
+}
+
+fn check_runners(check: &mut Check<'_>, path: &str, name: &str, job: &Value) {
+    let Some(runner) = job.get("runs-on") else {
+        return;
+    };
+    let valid = match runner {
+        Value::String(runner) => {
+            allowed_runner(check, runner)
+                || runner
+                    .strip_prefix("${{ matrix.")
+                    .and_then(|field| field.strip_suffix(" }}"))
+                    .is_some_and(|field| {
+                        job.pointer("/strategy/matrix")
+                            .and_then(|matrix| matrix_values(matrix, field))
+                            .is_some_and(|labels| {
+                                !labels.is_empty()
+                                    && labels.iter().all(|label| allowed_runner(check, label))
+                            })
+                    })
+        }
+        _ => false,
+    };
+    if !valid {
+        check.report(
+            Rule::Runners,
+            path,
+            format!("Set {name} to an allowed runner and opt in to Blacksmith where installed"),
+        );
+    }
+}
+
+fn allowed_runner(check: &Check<'_>, runner: &str) -> bool {
+    PUBLIC_RUNNERS.contains(&runner)
+        || check.config.check.blacksmith && BLACKSMITH_RUNNERS.contains(&runner)
+}
+
+fn matrix_values<'a>(matrix: &'a Value, field: &str) -> Option<Vec<&'a str>> {
+    let mut labels = Vec::new();
+    if let Some(values) = matrix.get(field).and_then(Value::as_array) {
+        for value in values {
+            labels.push(value.as_str()?);
+        }
+    }
+    if let Some(include) = matrix.get("include").and_then(Value::as_array) {
+        for entry in include {
+            if let Some(value) = entry.get(field) {
+                labels.push(value.as_str()?);
+            }
+        }
+    }
+    Some(labels)
+}

@@ -255,6 +255,29 @@ pub enum Rule {
 }
 
 impl Rule {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Tasks => "C-TASKS",
+            Self::Help => "C-HELP",
+            Self::NoBuild => "C-NOBUILD",
+            Self::NoEmpty => "C-NOEMPTY",
+            Self::Pin => "C-PIN",
+            Self::NoReuse => "C-NOREUSE",
+            Self::Sha => "C-SHA",
+            Self::Permissions => "C-PERMS",
+            Self::Secrets => "C-SECRETS",
+            Self::PullRequestTarget => "C-PRT",
+            Self::Refs => "C-REFS",
+            Self::Checkout => "C-CHECKOUT",
+            Self::Structure => "C-STRUCT",
+            Self::Runners => "C-RUNNERS",
+            Self::Dependabot => "C-DEPENDABOT",
+            Self::Images => "C-IMAGES",
+            Self::Zero => "C-ZERO",
+            Self::Mise => "C-MISE",
+        }
+    }
+
     pub fn exemptible(self) -> bool {
         matches!(
             self,
