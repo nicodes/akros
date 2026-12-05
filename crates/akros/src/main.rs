@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod enrollment;
+mod reconciliation;
 mod runtime;
 
 use std::env;
@@ -14,6 +15,9 @@ fn main() -> ExitCode {
         return result;
     }
     match arguments.as_slice() {
+        [command, rest @ ..] if command == "merge" => {
+            return enrollment::finish(reconciliation::run(rest));
+        }
         [command, rest @ ..] if command == "init" => {
             return enrollment::finish(enrollment::initialize(rest));
         }
