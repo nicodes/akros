@@ -122,6 +122,15 @@ pub(super) fn install(cache: &Path, pin: &Pin) -> Result<()> {
     output.sync_all()?;
     executable(&output)?;
     drop(output);
+    let version = Command::new(&binary).arg("--self-version").output()?;
+    let expected = format!("akros {} ({})", pin.tag().as_str(), pin.sha());
+    if !version.status.success()
+        || !std::str::from_utf8(&version.stdout)?
+            .lines()
+            .eq([expected.as_str()])
+    {
+        return Err("The verified executable reports a different version or source commit".into());
+    }
     let receipt = Receipt {
         sha: pin.sha().to_owned(),
         tag: pin.tag().as_str().to_owned(),
