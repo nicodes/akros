@@ -242,11 +242,11 @@ mod tests {
     fn r_merge_files_akros_exception_is_the_one_pin_line_only() {
         let policy = MergePolicy::default();
         let mut file = change(PIN_PATH);
-        let updates = [update(ACTION, "2026.12.6", "version-update:semver-major")];
+        let updates = [update(ACTION, "0.0.2", "version-update:semver-major")];
         let previous = "1".repeat(40);
         let next = "2".repeat(40);
         let diff = format!(
-            "@@ -2 +2 @@\n-    - uses: {ACTION}@{previous}  # v2026.12.5\n+    - uses: {ACTION}@{next}  # v2026.12.6\n"
+            "@@ -2 +2 @@\n-    - uses: {ACTION}@{previous}  # v0.0.1\n+    - uses: {ACTION}@{next}  # v0.0.2\n"
         );
         file.patch = Some(diff.clone());
         assert_eq!(

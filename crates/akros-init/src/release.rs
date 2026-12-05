@@ -71,7 +71,7 @@ mod tests {
 
     #[test]
     fn r_setup_verify_resolve_annotated_release_to_exact_commit() {
-        let tag = "v2026.12.5-rc.2";
+        let tag = "v0.0.2";
         let annotation = "a".repeat(40);
         let commit = "b".repeat(40);
         let pin = resolve_with(Some(tag), |path| {
@@ -91,15 +91,10 @@ mod tests {
 
     #[test]
     fn r_setup_verify_refuse_draft_or_mismatched_release() {
+        assert!(resolve_with(None, |_| Ok(json!({"tag_name": "v0.0.1", "draft": true}))).is_err());
         assert!(
-            resolve_with(None, |_| Ok(
-                json!({"tag_name": "v2026.12.5", "draft": true})
-            ))
-            .is_err()
-        );
-        assert!(
-            resolve_with(Some("v2026.12.5"), |_| Ok(
-                json!({"tag_name": "v2026.12.4", "draft": false})
+            resolve_with(Some("v0.0.1"), |_| Ok(
+                json!({"tag_name": "v0.0.2", "draft": false})
             ))
             .is_err()
         );

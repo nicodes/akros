@@ -1,9 +1,14 @@
-name: release candidate
+name: release
 on:
   workflow_dispatch:
     inputs:
+      bump:
+        description: Version increment
+        type: choice
+        options: [patch, minor]
+        default: patch
       publish:
-        description: Publish the verified candidate to GitHub Releases
+        description: Publish the verified assets to GitHub Releases
         type: boolean
         default: false
 
@@ -29,8 +34,10 @@ jobs:
           fetch-depth: 0
       - id: version
         shell: bash
+        env:
+          BUMP: ${{ inputs.bump }}
         run: |
-          tag=$(python3 scripts/release_assets.py tag)
+          tag=$(python3 scripts/release_assets.py tag --bump "$BUMP")
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
 
   build:

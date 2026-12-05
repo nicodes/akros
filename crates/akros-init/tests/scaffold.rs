@@ -6,7 +6,7 @@ use tempfile::tempdir;
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn pin() -> Pin {
-    Pin::from_release(SHA, ReleaseTag::parse("v2026.12.5-rc.1").unwrap()).unwrap()
+    Pin::from_release(SHA, ReleaseTag::parse("v0.0.1").unwrap()).unwrap()
 }
 
 #[test]
@@ -28,7 +28,7 @@ fn r_stack_rust_cli_scaffold_matches_the_checker() {
     fs::write(
         root.join("mise.lock"),
         r#"[[tools."github:nicodes/akros"]]
-version = "2026.12.5-rc.1"
+version = "0.0.1"
 [[tools.gh]]
 version = "2.83.0"
 [[tools.rust]]
@@ -88,7 +88,7 @@ output = "prefix"
         "./build.sh",
         "output = \"prefix\"",
         "run_auto_install = false",
-        "2026.12.5-rc.1",
+        "0.0.1",
     ] {
         assert!(mise.contains(snippet), "missing {snippet} in {mise}");
     }
