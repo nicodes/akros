@@ -1,11 +1,13 @@
-use super::{
-    DEPENDABOT, Pin, Result, Stack, boolean, read_yaml, relative, remove_generated, strings, text,
+use super::render::{
+    insert, json_strings, paths, render_config, render_dependabot, section, set_task, shell,
+    supported, timeout, token,
 };
-use serde_json::{Value as Json, json};
+use super::{DEPENDABOT, Pin, Result, Stack, boolean, read_yaml, remove_generated, text};
+use serde_json::Value as Json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use toml::{Table, Value};
+use toml::Table;
 use toml_edit::{Array, DocumentMut, InlineTable, Item, value};
 
 const RELEASE: &str =
@@ -94,6 +96,8 @@ pub(super) fn render(
             "timeout-minutes: 45",
             &format!("timeout-minutes: {ci_timeout}"),
         )
+        .replace("'Draft - Test'", "'Draft - Build and test'")
+        .replace("|| 'Test'", "|| 'Build and test'")
         .replace(
             "      - uses: ./.akros\n        with:\n          cache: cargo\n",
             "      - uses: ./.akros\n",
@@ -120,7 +124,7 @@ pub(super) fn render(
         boolean(package, "script_uids")?.unwrap_or(false),
     )?;
     Ok(BTreeMap::from([
-        ("akros.toml", render_config(plan)?),
+        ("akros.toml", render_config(plan, Stack::GodotAddon)?),
         ("mise.toml", mise),
         (
             ".akros/action.yml",
@@ -149,91 +153,6 @@ fn check_registry_workflow(root: &Path) -> Result<()> {
         return Err("Could not preserve the add-on's registry publication authority".into());
     }
     Ok(())
-}
-
-fn render_config(plan: &Json) -> Result<String> {
-    let mut config: DocumentMut = "version = 1\nstack = \"godot-addon\"\n".parse()?;
-    config["merge"] = Item::Table(toml_edit::Table::new());
-    let merge = &plan["merge"];
-    config["merge"]["mode"] = value(merge["mode"].as_str().ok_or("Missing merge mode")?);
-    config["merge"]["max_group_size"] = value(
-        merge["max_group_size"]
-            .as_i64()
-            .ok_or("Missing group size")?,
-    );
-    config["merge"]["validate_stale"] = value(true);
-    for key in ["required_checks", "sensitive", "managed"] {
-        let values = json_strings(&merge[key])?;
-        let values: Array = values
-            .into_iter()
-            .filter(|value| match key {
-                "required_checks" => {
-                    *value != "Build and test" && !value.starts_with("Build and test (")
-                }
-                "managed" => !legacy_glob(value),
-                _ => true,
-            })
-            .collect();
-        config["merge"][key] = value(values);
-    }
-    let config = config.to_string();
-    akros_config::Config::parse(&config)?;
-    Ok(config)
-}
-
-fn render_dependabot(root: &Path, pin: &Pin) -> Result<String> {
-    let mut dependabot = read_yaml(root, DEPENDABOT)?;
-    let updates = dependabot["updates"]
-        .as_array_mut()
-        .ok_or("Missing Dependabot updates")?;
-    let replacement = crate::template(Stack::RustCli, DEPENDABOT, pin)?;
-    let replacement: Json = serde_saphyr::from_str(&replacement)?;
-    let mut action_updates = updates
-        .iter_mut()
-        .filter(|entry| entry["package-ecosystem"] == "github-actions");
-    let current = action_updates
-        .next()
-        .ok_or("Declare one GitHub Actions Dependabot entry before converting")?;
-    if action_updates.next().is_some() {
-        return Err("Expected one existing GitHub Actions Dependabot entry".into());
-    }
-    for field in ["directories", "schedule", "cooldown"] {
-        current[field] = replacement["updates"][0][field].clone();
-    }
-    current
-        .as_object_mut()
-        .ok_or("Expected a Dependabot update object")?
-        .remove("directory");
-    let groups = current["groups"]
-        .as_object_mut()
-        .ok_or("Expected named Dependabot groups")?;
-    for settings in groups.values_mut() {
-        if let Some(patterns) = settings["patterns"].as_array_mut() {
-            patterns.retain(|pattern| !pattern.as_str().is_some_and(legacy_glob));
-        }
-        if let Some(patterns) = settings["exclude-patterns"].as_array_mut() {
-            patterns.retain(|pattern| !pattern.as_str().is_some_and(legacy_glob));
-            patterns.push(json!("nicodes/akros*"));
-        } else {
-            settings["exclude-patterns"] = json!(["nicodes/akros*"]);
-        }
-    }
-    groups.retain(|_, group| {
-        group["patterns"]
-            .as_array()
-            .is_none_or(|patterns| !patterns.is_empty())
-    });
-    groups.insert(
-        "akros".to_owned(),
-        replacement["updates"][0]["groups"]["akros"].clone(),
-    );
-    Ok(serde_saphyr::to_string(&dependabot)?)
-}
-
-fn legacy_glob(value: &str) -> bool {
-    ["nicodes/tools/", "nicodes/cookbook/"]
-        .iter()
-        .any(|prefix| value.starts_with(prefix))
 }
 
 fn render_mise(
@@ -277,13 +196,13 @@ fn render_mise(
         ),
         ("gh", value("2.83.0")),
         ("gitleaks", value("8.30.1")),
+        ("shellcheck", value("0.11.0")),
     ] {
         insert(&mut mise["tools"], tool, item)?;
     }
     if mise["tools"].get("uv").is_none() {
         insert(&mut mise["tools"], "uv", value("0.12.10"))?;
     }
-    mise["env"]["XDG_DATA_HOME"] = value("{{ config_root ~ '/.artifacts/godot-data' }}");
     mise["env"]["GODOT_SILENCE_ROOT_WARNING"] = value("1");
     if !mise.contains_key("settings") {
         let mut settings = toml_edit::Table::new();
@@ -406,87 +325,6 @@ fn render_mise(
         )?;
     }
     Ok(format!("{}\n", mise.to_string().trim_end()))
-}
-
-fn insert(table: &mut Item, key: &str, item: Item) -> Result<()> {
-    if table.get(key).is_some() {
-        return Err(format!(
-            "Mise already declares {key}; preserve the repository-owned configuration"
-        )
-        .into());
-    }
-    table[key] = item;
-    Ok(())
-}
-
-fn set_task(tasks: &mut Item, name: &str, description: &str, commands: Vec<String>) -> Result<()> {
-    let mut task = toml_edit::Table::new();
-    task["description"] = value(description);
-    task["run"] = value(commands.into_iter().collect::<Array>());
-    insert(tasks, name, Item::Table(task))
-}
-
-fn section<'a>(table: &'a Table, key: &str) -> Result<&'a Table> {
-    table
-        .get(key)
-        .and_then(Value::as_table)
-        .ok_or_else(|| format!("Expected a {key} table").into())
-}
-
-fn supported(table: &Table, keys: &[&str], location: &str) -> Result<()> {
-    if let Some(key) = table.keys().find(|key| !keys.contains(&key.as_str())) {
-        return Err(format!("Unsupported add-on {location} setting {key}").into());
-    }
-    Ok(())
-}
-
-fn timeout(table: &Table, key: &str, default: i64) -> Result<i64> {
-    match table.get(key) {
-        Some(value) => value
-            .as_integer()
-            .filter(|value| (1..=180).contains(value))
-            .ok_or_else(|| format!("{key} must be between 1 and 180 minutes").into()),
-        None => Ok(default),
-    }
-}
-
-fn token(value: &str) -> bool {
-    value
-        .as_bytes()
-        .first()
-        .is_some_and(u8::is_ascii_alphanumeric)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-}
-
-fn paths(table: &Table, key: &str) -> Result<String> {
-    let values = strings(table, key)?;
-    if values.is_empty()
-        || values
-            .iter()
-            .any(|value| !relative(value) || value.starts_with('-'))
-    {
-        return Err(format!("Expected relative source or output paths for {key}").into());
-    }
-    Ok(values.into_iter().map(shell).collect::<Vec<_>>().join(" "))
-}
-
-fn shell(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\"'\"'"))
-}
-
-fn json_strings(values: &Json) -> Result<Vec<&str>> {
-    values
-        .as_array()
-        .ok_or("Expected a command list")?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or_else(|| "Expected a literal command argument".into())
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -1,0 +1,177 @@
+use super::{DEPENDABOT, Pin, Result, Stack, read_yaml, relative, strings};
+use serde_json::{Value as Json, json};
+use std::path::Path;
+use toml::{Table, Value};
+use toml_edit::{Array, DocumentMut, Item, value};
+
+pub(super) fn render_config(plan: &Json, stack: Stack) -> Result<String> {
+    let mut config: DocumentMut =
+        format!("version = 1\nstack = \"{}\"\n", stack.as_str()).parse()?;
+    config["merge"] = Item::Table(toml_edit::Table::new());
+    let merge = &plan["merge"];
+    config["merge"]["mode"] = value(merge["mode"].as_str().ok_or("Missing merge mode")?);
+    config["merge"]["max_group_size"] = value(
+        merge["max_group_size"]
+            .as_i64()
+            .ok_or("Missing group size")?,
+    );
+    config["merge"]["validate_stale"] = value(true);
+    for key in ["required_checks", "sensitive", "managed"] {
+        let values = json_strings(&merge[key])?;
+        let values: Array = values
+            .into_iter()
+            .filter(|value| match key {
+                "required_checks" => {
+                    *value != "Build and test" && !value.starts_with("Build and test (")
+                }
+                "managed" => !legacy_glob(value),
+                _ => true,
+            })
+            .collect();
+        config["merge"][key] = value(values);
+    }
+    let config = config.to_string();
+    akros_config::Config::parse(&config)?;
+    Ok(config)
+}
+
+pub(super) fn render_dependabot(root: &Path, pin: &Pin) -> Result<String> {
+    let mut dependabot = read_yaml(root, DEPENDABOT)?;
+    let updates = dependabot["updates"]
+        .as_array_mut()
+        .ok_or("Missing Dependabot updates")?;
+    let replacement = crate::template(Stack::RustCli, DEPENDABOT, pin)?;
+    let replacement: Json = serde_saphyr::from_str(&replacement)?;
+    let mut action_updates = updates
+        .iter_mut()
+        .filter(|entry| entry["package-ecosystem"] == "github-actions");
+    let current = action_updates
+        .next()
+        .ok_or("Declare one GitHub Actions Dependabot entry before converting")?;
+    if action_updates.next().is_some() {
+        return Err("Expected one existing GitHub Actions Dependabot entry".into());
+    }
+    for field in ["directories", "schedule", "cooldown"] {
+        current[field] = replacement["updates"][0][field].clone();
+    }
+    current
+        .as_object_mut()
+        .ok_or("Expected a Dependabot update object")?
+        .remove("directory");
+    let groups = current["groups"]
+        .as_object_mut()
+        .ok_or("Expected named Dependabot groups")?;
+    for settings in groups.values_mut() {
+        if let Some(patterns) = settings["patterns"].as_array_mut() {
+            patterns.retain(|pattern| !pattern.as_str().is_some_and(legacy_glob));
+        }
+        if let Some(patterns) = settings["exclude-patterns"].as_array_mut() {
+            patterns.retain(|pattern| !pattern.as_str().is_some_and(legacy_glob));
+            patterns.push(json!("nicodes/akros*"));
+        } else {
+            settings["exclude-patterns"] = json!(["nicodes/akros*"]);
+        }
+    }
+    groups.retain(|_, group| {
+        group["patterns"]
+            .as_array()
+            .is_none_or(|patterns| !patterns.is_empty())
+    });
+    groups.insert(
+        "akros".to_owned(),
+        replacement["updates"][0]["groups"]["akros"].clone(),
+    );
+    Ok(serde_saphyr::to_string(&dependabot)?)
+}
+
+fn legacy_glob(value: &str) -> bool {
+    ["nicodes/tools/", "nicodes/cookbook/"]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+}
+
+pub(super) fn insert(table: &mut Item, key: &str, item: Item) -> Result<()> {
+    if table.get(key).is_some() {
+        return Err(format!(
+            "Mise already declares {key}; preserve the repository-owned configuration"
+        )
+        .into());
+    }
+    table[key] = item;
+    Ok(())
+}
+
+pub(super) fn set_task(
+    tasks: &mut Item,
+    name: &str,
+    description: &str,
+    commands: Vec<String>,
+) -> Result<()> {
+    let mut task = toml_edit::Table::new();
+    task["description"] = value(description);
+    task["run"] = value(commands.into_iter().collect::<Array>());
+    insert(tasks, name, Item::Table(task))
+}
+
+pub(super) fn section<'a>(table: &'a Table, key: &str) -> Result<&'a Table> {
+    table
+        .get(key)
+        .and_then(Value::as_table)
+        .ok_or_else(|| format!("Expected a {key} table").into())
+}
+
+pub(super) fn supported(table: &Table, keys: &[&str], location: &str) -> Result<()> {
+    if let Some(key) = table.keys().find(|key| !keys.contains(&key.as_str())) {
+        return Err(format!("Unsupported {location} setting {key}").into());
+    }
+    Ok(())
+}
+
+pub(super) fn timeout(table: &Table, key: &str, default: i64) -> Result<i64> {
+    match table.get(key) {
+        Some(value) => value
+            .as_integer()
+            .filter(|value| (1..=180).contains(value))
+            .ok_or_else(|| format!("{key} must be between 1 and 180 minutes").into()),
+        None => Ok(default),
+    }
+}
+
+pub(super) fn token(value: &str) -> bool {
+    value
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+pub(super) fn paths(table: &Table, key: &str) -> Result<String> {
+    let values = strings(table, key)?;
+    if values.is_empty()
+        || values
+            .iter()
+            .any(|value| !relative(value) || value.starts_with('-'))
+    {
+        return Err(format!("Expected relative source or output paths for {key}").into());
+    }
+    Ok(values.into_iter().map(shell).collect::<Vec<_>>().join(" "))
+}
+
+pub(super) fn shell(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+pub(super) fn json_strings(values: &Json) -> Result<Vec<&str>> {
+    values
+        .as_array()
+        .ok_or("Expected a command list")?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| "Expected a literal command argument".into())
+        })
+        .collect()
+}

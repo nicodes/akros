@@ -1,5 +1,7 @@
 mod addon;
 mod native;
+mod render;
+mod rust_cli;
 
 use crate::Result;
 use akros_config::{Pin, Stack, read_toml, read_yaml};
@@ -16,9 +18,6 @@ const DEPENDABOT: &str = ".github/dependabot.yml";
 
 pub fn apply_conversion(root: &Path, pin: &Pin) -> Result<Vec<PathBuf>> {
     let plan = inspect_conversion(root)?;
-    if plan["stack"] != "godot-addon" {
-        return Err("Applying the conversion currently requires the Godot add-on stack".into());
-    }
     let source = read_toml(root, OLD_SOURCE)?;
     let source = source
         .as_table()
@@ -26,19 +25,25 @@ pub fn apply_conversion(root: &Path, pin: &Pin) -> Result<Vec<PathBuf>> {
     let generated = plan["generated_workflows"]
         .as_array()
         .ok_or("Missing generated workflow inventory")?;
+    let replacement =
+        match plan["stack"].as_str() {
+            Some("godot-addon") => addon::render(root, source, &plan, pin)?,
+            Some("rust-cli") => rust_cli::render(root, source, &plan, pin)?,
+            _ => return Err(
+                "Applying the conversion currently supports Rust CLI and Godot add-on repositories"
+                    .into(),
+            ),
+        };
     for path in generated {
+        let path = path.as_str().ok_or("Expected a generated workflow path")?;
         if !matches!(
-            path.as_str(),
-            Some(
-                ".github/workflows/build-and-test.yml"
-                    | ".github/workflows/dependency-policy.yml"
-                    | ".github/workflows/release.yml"
-            )
-        ) {
+            path,
+            ".github/workflows/build-and-test.yml" | ".github/workflows/dependency-policy.yml"
+        ) && !replacement.contains_key(path)
+        {
             return Err(format!("Conversion has no mapping for {path}").into());
         }
     }
-    let replacement = addon::render(root, source, &plan, pin)?;
     let mut changes = Vec::new();
     for (path, contents) in replacement {
         let previous = crate::read_existing(root, path)?;

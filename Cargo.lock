@@ -43,6 +43,7 @@ version = "0.0.0"
 dependencies = [
  "akros-config",
  "serde_json",
+ "sha2",
  "toml",
 ]
 
