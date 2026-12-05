@@ -96,6 +96,8 @@ pub(super) fn render(
             "timeout-minutes: 45",
             &format!("timeout-minutes: {ci_timeout}"),
         )
+        .replace("'Draft - Test'", "'Draft - Build and test'")
+        .replace("|| 'Test'", "|| 'Build and test'")
         .replace(
             "      - uses: ./.akros\n        with:\n          cache: cargo\n",
             "      - uses: ./.akros\n",
@@ -194,13 +196,13 @@ fn render_mise(
         ),
         ("gh", value("2.83.0")),
         ("gitleaks", value("8.30.1")),
+        ("shellcheck", value("0.11.0")),
     ] {
         insert(&mut mise["tools"], tool, item)?;
     }
     if mise["tools"].get("uv").is_none() {
         insert(&mut mise["tools"], "uv", value("0.12.10"))?;
     }
-    mise["env"]["XDG_DATA_HOME"] = value("{{ config_root ~ '/.artifacts/godot-data' }}");
     mise["env"]["GODOT_SILENCE_ROOT_WARNING"] = value("1");
     if !mise.contains_key("settings") {
         let mut settings = toml_edit::Table::new();

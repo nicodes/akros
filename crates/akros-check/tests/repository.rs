@@ -63,6 +63,49 @@ fn r_check_all_valid_rust_cli_configuration() {
 }
 
 #[test]
+fn r_check_requires_reviewed_readme_and_rejects_other_tracked_docs() {
+    use sha2::{Digest, Sha256};
+
+    let repo = Repository::new();
+    let body = b"<!-- Generated from private documentation source. -->\n\n# Product usage\n";
+    let digest = format!("{:x}", Sha256::digest(body));
+    repo.write("README.md", body);
+    repo.write(
+        ".github/readme-source.toml",
+        format!("version = 1\nsha256 = \"{digest}\"\n"),
+    );
+    repo.write("docs/untracked.mdown", "An untracked document\n");
+    assert!(
+        Command::new("git")
+            .args(["add", "README.md", ".github/readme-source.toml"])
+            .current_dir(&repo.0)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(repo.findings().is_empty());
+
+    repo.write("README.md", "# Edited public usage\n");
+    assert!(
+        Command::new("git")
+            .args(["add", "docs/untracked.mdown"])
+            .current_dir(&repo.0)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let findings = repo.findings();
+    for path in ["README.md", "docs/untracked.mdown"] {
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == Rule::Documentation && finding.path == path),
+            "{findings:#?}"
+        );
+    }
+}
+
+#[test]
 fn r_check_reports_independent_faults() {
     let repo = Repository::new();
     repo.write(

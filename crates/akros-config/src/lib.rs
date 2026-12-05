@@ -268,6 +268,8 @@ pub enum Rule {
     Zero,
     #[serde(rename = "C-MISE")]
     Mise,
+    #[serde(rename = "C-DOC")]
+    Documentation,
 }
 
 impl Rule {
@@ -291,6 +293,7 @@ impl Rule {
             Self::Images => "C-IMAGES",
             Self::Zero => "C-ZERO",
             Self::Mise => "C-MISE",
+            Self::Documentation => "C-DOC",
         }
     }
 

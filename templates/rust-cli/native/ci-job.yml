@@ -1,6 +1,6 @@
 
   native:
-    name: ${{ github.event.pull_request.draft == true && 'Draft - Native' || 'Native' }} (${{ matrix.target }})
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Build and test' || 'Build and test' }} (Linux-${{ matrix.arch }})
     if: github.event.pull_request.draft != true
     strategy:
       fail-fast: false
@@ -49,5 +49,4 @@
           rustup target add "$AKROS_RUST_TARGET"
       - run: mise run setup
       - run: mise run build:native
-      - run: mise run test:native
-      - run: mise run test:integration
+      - run: mise run test

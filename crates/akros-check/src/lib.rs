@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod documentation;
 mod source;
 mod tasks;
 mod workflow;
@@ -127,6 +128,10 @@ pub fn explain(id: &str) -> Option<&'static str> {
             Rule::Mise,
             "Declare the Akros binary and GitHub CLI in Mise and lock the configured tools.",
         ),
+        (
+            Rule::Documentation,
+            "Keep the reviewed README projection and its digest, and maintain other documentation in the private source repository.",
+        ),
     ];
     rules
         .into_iter()
@@ -146,6 +151,7 @@ pub fn check(root: &Path) -> Result<Vec<Finding>, Box<dyn std::error::Error>> {
     let paths = source::paths(root)?;
     workflow::check(&mut check, &paths);
     source::check(&mut check, &paths);
+    documentation::check(&mut check);
 
     Ok(check.findings)
 }
