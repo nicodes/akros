@@ -10,3 +10,5 @@ publish = false
 
 [dependencies]
 akros-check = { version = "0.0.0", path = "../akros-check" }
+akros-config = { version = "0.0.0", path = "../akros-config" }
+akros-init = { version = "0.0.0", path = "../akros-init" }

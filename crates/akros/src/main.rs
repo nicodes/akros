@@ -1,13 +1,21 @@
 #![forbid(unsafe_code)]
 
+mod enrollment;
+
 use std::env;
 use std::process::ExitCode;
 
-const HELP: &str = "Usage: akros <command>\n\nCommands:\n  check    Check the current repository\n  help     Show available commands\n  version  Show the installed version";
+const HELP: &str = "Usage: akros <command>\n\nCommands:\n  check     Check the current repository\n  init      Scaffold an app with --stack rust-cli\n  template  Display a current stack template\n  help      Show available commands\n  version   Show the installed version";
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
     match arguments.as_slice() {
+        [command, rest @ ..] if command == "init" => {
+            return enrollment::finish(enrollment::initialize(rest));
+        }
+        [command, path] if command == "template" => {
+            return enrollment::finish(enrollment::template(path));
+        }
         [command] if command == "check" => return check(false),
         [command, flag, value] if command == "check" && flag == "--format" && value == "github" => {
             return check(true);
