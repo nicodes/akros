@@ -4,7 +4,7 @@ mod source;
 mod tasks;
 mod workflow;
 
-use akros_config::{CONFIG_PATH, Config, PIN_PATH, Pin, Rule, Stack, read_yaml};
+use akros_config::{CONFIG_PATH, Config, PIN_PATH, Pin, Rule, read_yaml};
 use std::fmt;
 use std::path::Path;
 
@@ -207,15 +207,6 @@ impl Check<'_> {
                 PIN_PATH,
                 "Use one composite step that forwards task, cache, and subject-path inputs",
             );
-        }
-    }
-
-    fn required_workflows(&self) -> &'static [&'static str] {
-        match self.config.stack {
-            Stack::RustCli | Stack::GodotAddon => &["ci.yml", "release.yml", "merge.yml"],
-            Stack::GodotGame | Stack::ReactNative => {
-                &["ci.yml", "deploy.yml", "ops.yml", "merge.yml"]
-            }
         }
     }
 }

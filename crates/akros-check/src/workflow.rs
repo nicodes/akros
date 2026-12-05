@@ -20,7 +20,7 @@ const BLACKSMITH_RUNNERS: &[&str] = &[
 ];
 
 pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
-    for required in check.required_workflows() {
+    for required in check.config.stack.required_workflows() {
         let path = format!("{ROOT}{required}");
         if !paths.contains(&path) {
             check.report(

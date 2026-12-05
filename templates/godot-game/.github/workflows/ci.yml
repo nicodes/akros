@@ -1,0 +1,80 @@
+name: ci
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Expected main commit for dependency reconciliation
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  host:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Host' || 'Host' }}
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+      - name: Verify the requested source
+        run: test -z "$EXPECTED_SOURCE" || test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+        env:
+          EXPECTED_SOURCE: ${{ inputs.source }}
+      - run: mise run setup
+      - run: mise run build
+      - run: mise run test
+
+  unit:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Godot unit' || format('Godot unit ({0}/2)', matrix.shard) }}
+    if: github.event.pull_request.draft != true
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+      - run: mise run setup
+      - run: mise run build
+      - run: mise run test:godot
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: '2'
+          GODOT_TEST_WORKERS: '4'
+
+  gate:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Godot gate' || 'Godot gate' }}
+    if: github.event.pull_request.draft != true
+    needs: [host, unit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+      - run: mise run setup
+      - run: mise run build
+      - run: mise run test:integration
