@@ -1,3 +1,5 @@
+mod addon;
+
 use flate2::{Compression, GzBuilder};
 use semver::Version;
 use serde_json::{Value, json};
@@ -14,9 +16,33 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CHECKSUMS: &str = "checksums.txt";
 
 pub(super) fn package(arguments: &[OsString]) -> Result<()> {
-    let options = options(arguments, &["--tag", "--output", "--binary", "--target"])?;
+    let options = options(
+        arguments,
+        &[
+            "--tag",
+            "--output",
+            "--binary",
+            "--target",
+            "--addon",
+            "--script-uids",
+        ],
+    )?;
     token(required(&options, "--tag")?)?;
     let output = PathBuf::from(required(&options, "--output")?);
+    if let Some(name) = options.get("--addon") {
+        if options.contains_key("--binary") || options.contains_key("--target") {
+            return Err("An addon archive cannot select a Rust binary or target".into());
+        }
+        let uids = options
+            .get("--script-uids")
+            .map_or(Ok(false), |value| value.parse())?;
+        let archive = addon::package(&env::current_dir()?, name, &output, uids)?;
+        println!("{}", archive.display());
+        return Ok(());
+    }
+    if options.contains_key("--script-uids") {
+        return Err("--script-uids requires --addon".into());
+    }
     let target = options.get("--target").map(String::as_str);
     let metadata = cargo_metadata()?;
     let names = workspace_binaries(&metadata);
@@ -79,14 +105,19 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
     staged
         .persist(output.join(&filename))
         .map_err(|error| error.error)?;
-    let manifest = tempfile::NamedTempFile::new_in(&output)?;
+    write_checksums(&output, assets)?;
+    println!("{}", output.join(filename).display());
+    Ok(())
+}
+
+fn write_checksums(output: &Path, assets: BTreeMap<String, String>) -> Result<()> {
+    let manifest = tempfile::NamedTempFile::new_in(output)?;
     for (name, digest) in assets {
         writeln!(manifest.as_file(), "{digest}  {name}")?;
     }
     manifest
         .persist(output.join(CHECKSUMS))
         .map_err(|error| error.error)?;
-    println!("{}", output.join(filename).display());
     Ok(())
 }
 
@@ -358,7 +389,14 @@ fn checked_assets(directory: &Path) -> Result<BTreeMap<String, String>> {
     let mut archive_count = 0;
     for line in manifest.lines() {
         let (digest, name) = line.split_once("  ").ok_or("Malformed checksum line")?;
-        token(name)?;
+        if let Some(stem) = name
+            .strip_suffix(".zip")
+            .filter(|name| name.starts_with('@'))
+        {
+            addon::validate_name(stem)?;
+        } else {
+            token(name)?;
+        }
         let archive = name.ends_with(".tar.gz") || name.ends_with(".zip");
         if (!archive && name != "install.sh")
             || assets.insert(name.to_owned(), digest.to_owned()).is_some()
