@@ -2,8 +2,8 @@ use akros_config::Config;
 use akros_merge::{Engine, Evaluation, Gh, State};
 use std::env;
 use std::ffi::OsString;
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -23,15 +23,68 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     };
     let config = Config::load(root)?;
     let deploy = root.join(".github/workflows/deploy.yml").is_file();
+    let report_path = options.output.or_else(|| {
+        options
+            .apply
+            .then(|| {
+                env::var_os("RUNNER_TEMP")
+                    .map(|directory| PathBuf::from(directory).join("akros-merge.json"))
+            })
+            .flatten()
+    });
+    let report = report_path.as_deref().map(open_report).transpose()?;
     let mut github = Gh;
     let mut engine = Engine::new(&mut github, &repository, &config.merge)?;
-    let candidates = if let Some(number) = options.number {
-        vec![number]
+    if options.apply {
+        engine = engine.with_current_run(env::var("GITHUB_RUN_ID")?.parse()?);
+    }
+    let event = if options.apply && options.number.is_none() {
+        workflow_pull_request(&repository)?
     } else {
-        engine.candidates()?
+        WorkflowTrigger::Sweep
+    };
+    if let Some(authority) = &authority
+        && !matches!(&event, WorkflowTrigger::Ignore)
+        && !engine.reconcile_main(authority)?
+    {
+        println!("Akros paused because current main needs successful final-source CI");
+        return write_results(&[], report);
+    }
+    let (priority, sweep) = match (options.number, event) {
+        (Some(number), _) => (Some(number), false),
+        (None, WorkflowTrigger::Sweep) => (None, true),
+        (None, WorkflowTrigger::Ignore) => (None, false),
+        (None, WorkflowTrigger::PullRequest { head, hint }) => {
+            let number = match hint {
+                Some(number) => Some(number),
+                None => engine.candidate_for_head(&head)?,
+            };
+            if number.is_none() {
+                println!("No open Dependabot PR for workflow run on {head}");
+            }
+            (number, number.is_some())
+        }
     };
     let mut results = Vec::new();
-    for candidate in candidates {
+    let mut remaining = Vec::new().into_iter();
+    let mut candidate = priority;
+    let mut load_sweep = sweep;
+    loop {
+        let candidate = match candidate.take().or_else(|| remaining.next()) {
+            Some(candidate) => candidate,
+            None if load_sweep => {
+                remaining = engine.candidates()?.into_iter();
+                load_sweep = false;
+                continue;
+            }
+            None => break,
+        };
+        if results
+            .iter()
+            .any(|entry: &Evaluation| entry.number == candidate)
+        {
+            continue;
+        }
         let evaluation = if let Some(authority) = &authority {
             engine.apply(candidate, authority, deploy)?
         } else {
@@ -39,14 +92,14 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
         };
         let terminal = matches!(
             evaluation.state,
-            State::Merged | State::DeliveryError | State::RebaseRequested
+            State::Merged | State::DeliveryError | State::Paused | State::RebaseRequested
         );
         results.push(evaluation);
         if terminal {
             break;
         }
     }
-    write_results(&results, options.output.as_deref())?;
+    write_results(&results, report)?;
     if results
         .iter()
         .any(|entry| entry.state == State::DeliveryError)
@@ -54,6 +107,57 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
         return Err("The PR merged but its final-source delivery did not complete".into());
     }
     Ok(())
+}
+
+enum WorkflowTrigger {
+    Sweep,
+    Ignore,
+    PullRequest { head: String, hint: Option<u64> },
+}
+
+fn workflow_pull_request(repository: &str) -> Result<WorkflowTrigger> {
+    if env::var("GITHUB_EVENT_NAME").as_deref() != Ok("workflow_run") {
+        return Ok(WorkflowTrigger::Sweep);
+    }
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    File::open(env::var_os("GITHUB_EVENT_PATH").ok_or("Missing workflow event payload")?)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("Workflow event payload exceeds 8 MiB".into());
+    }
+    let event: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let run = &event["workflow_run"];
+    if run["repository"]["full_name"].as_str() != Some(repository) {
+        return Ok(WorkflowTrigger::Ignore);
+    }
+    match run["event"].as_str() {
+        Some("push" | "workflow_dispatch") if run["head_branch"].as_str() == Some("main") => {
+            return Ok(WorkflowTrigger::Sweep);
+        }
+        Some("pull_request") => {}
+        _ => return Ok(WorkflowTrigger::Ignore),
+    }
+    let head = run["head_sha"]
+        .as_str()
+        .ok_or("Missing workflow head SHA")?;
+    let pull = &run["pull_requests"][0];
+    let repo_id = event["repository"]["id"].as_u64();
+    let hint = if repo_id.is_some()
+        && pull["base"]["repo"]["id"].as_u64() == repo_id
+        && pull["head"]["repo"]["id"].as_u64() == repo_id
+        && pull["base"]["ref"].as_str() == Some("main")
+        && pull["head"]["sha"].as_str() == Some(head)
+    {
+        pull["number"].as_u64()
+    } else {
+        None
+    };
+    Ok(WorkflowTrigger::PullRequest {
+        head: head.to_owned(),
+        hint,
+    })
 }
 
 struct Options {
@@ -128,15 +232,29 @@ fn authorize(root: &Path, repository: &str) -> Result<String> {
     Ok(sha)
 }
 
-fn write_results(results: &[Evaluation], output: Option<&Path>) -> Result<()> {
+fn open_report(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    Ok(options.open(path)?)
+}
+
+fn write_results(results: &[Evaluation], output: Option<File>) -> Result<()> {
     let report = serde_json::to_string_pretty(results)?;
-    if let Some(path) = output {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(path)?;
+    if let Some(mut file) = output {
         writeln!(file, "{report}")?;
+    }
+    if let Some(path) = env::var_os("GITHUB_STEP_SUMMARY") {
+        let mut summary = OpenOptions::new().append(true).open(path)?;
+        writeln!(summary, "## Akros dependency reconciliation\n")?;
+        for result in results {
+            writeln!(
+                summary,
+                "- PR #{} · {:?} · {}",
+                result.number, result.state, result.reason
+            )?;
+        }
     }
     println!("{report}");
     Ok(())

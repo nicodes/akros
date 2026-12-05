@@ -5,9 +5,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const BOT: &str = "dependabot[bot]";
 const BASE: &str = "main";
+const PAUSE_TITLE: &str = "akros: main is red — merges paused";
+const PAUSE_MARKER: &str = "<!-- akros:main-paused -->";
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -19,6 +22,7 @@ pub enum State {
     NeedsRebase,
     RebaseRequested,
     Ready,
+    Paused,
     Merged,
     DeliveryError,
 }
@@ -39,6 +43,7 @@ pub struct Engine<'a, G> {
     repository: &'a str,
     policy: &'a MergePolicy,
     sleep: fn(Duration),
+    current_run: Option<u64>,
 }
 
 impl<'a, G: GitHub> Engine<'a, G> {
@@ -57,7 +62,28 @@ impl<'a, G: GitHub> Engine<'a, G> {
             repository,
             policy,
             sleep: std::thread::sleep,
+            current_run: None,
         })
+    }
+
+    pub fn with_current_run(mut self, run: u64) -> Self {
+        self.current_run = Some(run);
+        self
+    }
+
+    pub fn candidate_for_head(&mut self, head: &str) -> Result<Option<u64>> {
+        if !valid_sha(head) {
+            return Err("Expected an exact workflow head SHA".into());
+        }
+        let pulls: Vec<Pull> = pages(
+            self.github,
+            &format!("repos/{}/commits/{head}/pulls", self.repository),
+            None,
+        )?;
+        Ok(pulls
+            .into_iter()
+            .find(|pull| pull.eligible(self.repository) && pull.head.sha == head)
+            .map(|pull| pull.number))
     }
 
     pub fn main(&mut self) -> Result<String> {
@@ -87,6 +113,108 @@ impl<'a, G: GitHub> Engine<'a, G> {
             .filter(|pull| pull.eligible(self.repository))
             .map(|pull| pull.number)
             .collect())
+    }
+
+    pub fn reconcile_main(&mut self, authority: &str) -> Result<bool> {
+        if self.main()? != authority {
+            return Ok(false);
+        }
+        let workflow: Workflow = get(
+            self.github,
+            &format!("repos/{}/actions/workflows/ci.yml", self.repository),
+        )?;
+        if workflow.path != ".github/workflows/ci.yml" || workflow.state != "active" {
+            return Ok(false);
+        }
+        let result: RunList = get(
+            self.github,
+            &format!(
+                "repos/{}/actions/workflows/{}/runs?branch=main&status=completed&per_page=100",
+                self.repository, workflow.id
+            ),
+        )?;
+        let Some(run) = result
+            .workflow_runs
+            .iter()
+            .filter(|run| {
+                run.status == "completed"
+                    && matches!(run.event.as_str(), "push" | "workflow_dispatch")
+                    && matches!(run.conclusion.as_deref(), Some("success" | "failure"))
+                    && run.workflow_id == workflow.id
+                    && run.path == workflow.path
+                    && valid_sha(&run.head_sha)
+                    && run.repository.matches(self.repository)
+            })
+            .max_by_key(|run| (run.id, run.run_attempt))
+        else {
+            return Ok(false);
+        };
+        let failure = run.conclusion.as_deref() == Some("failure");
+        if failure || run.head_sha == authority {
+            self.pause_issue(run, failure)?;
+        }
+        Ok(!failure && run.head_sha == authority)
+    }
+
+    fn pause_issue(&mut self, run: &Run, failure: bool) -> Result<()> {
+        let issues_path = format!("repos/{}/issues", self.repository);
+        let issues: Vec<Value> = pages(
+            self.github,
+            &format!("{issues_path}?state=open&creator=github-actions%5Bbot%5D"),
+            None,
+        )?;
+        let issue = issues.iter().find(|issue| {
+            issue["pull_request"].is_null()
+                && issue["title"].as_str() == Some(PAUSE_TITLE)
+                && issue["user"]["login"].as_str() == Some("github-actions[bot]")
+                && issue["body"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(PAUSE_MARKER))
+        });
+        let run_url = format!(
+            "https://github.com/{}/actions/runs/{}",
+            self.repository, run.id
+        );
+        let run_marker = format!("<!-- akros:main-run:{}:{} -->", run.id, run.run_attempt);
+        match (failure, issue) {
+            (true, None) => {
+                self.github.request("POST", &issues_path, Some(&json!({
+                    "title": PAUSE_TITLE,
+                    "body": format!("Final-source CI failed for `{}`. [See the run]({run_url}).\n\n{PAUSE_MARKER}\n{run_marker}", run.head_sha)
+                })))?;
+            }
+            (_, Some(issue)) => {
+                let number = issue["number"]
+                    .as_u64()
+                    .ok_or("Akros pause issue has no number")?;
+                let path = format!("{issues_path}/{number}");
+                let comments_path = format!("{path}/comments");
+                let comments: Vec<Value> = pages(self.github, &comments_path, None)?;
+                let already_reported = std::iter::once(issue).chain(&comments).any(|entry| {
+                    entry["user"]["login"].as_str() == Some("github-actions[bot]")
+                        && entry["body"]
+                            .as_str()
+                            .is_some_and(|body| body.contains(&run_marker))
+                });
+                if !already_reported {
+                    let result = if failure {
+                        "failed"
+                    } else {
+                        "passed; merges resumed"
+                    };
+                    self.write_comment(&comments_path, &format!("Final-source CI {result} for `{}`. [See the run]({run_url}).\n\n{run_marker}", run.head_sha))?;
+                }
+                if !failure {
+                    self.github.request(
+                        "PATCH",
+                        &path,
+                        Some(&json!({"state": "closed", "state_reason": "completed"})),
+                    )?;
+                }
+            }
+            (false, None) => {}
+        }
+        Ok(())
     }
 
     pub fn inspect(&mut self, number: u64) -> Result<Evaluation> {
@@ -184,25 +312,61 @@ impl<'a, G: GitHub> Engine<'a, G> {
             return Ok(evaluation);
         }
         if !self.main_passed(&evaluation.base)? {
-            evaluation.state = State::Waiting;
+            evaluation.state = State::Paused;
             evaluation.reason = "Current main has no successful final-source validation";
             return Ok(evaluation);
         }
         match evaluation.state {
             State::Review => self.review(&evaluation)?,
             State::NeedsRebase => {
-                if self.comment_once(&evaluation, "rebase", "@dependabot rebase")? {
-                    evaluation.state = State::RebaseRequested;
-                    evaluation.reason = "Requested a Dependabot rebase for this exact head";
-                } else {
-                    evaluation.state = State::Waiting;
-                    evaluation.reason = "Dependabot was already asked to rebase this head";
-                }
+                self.request_rebase(&mut evaluation)?;
             }
             State::Ready => self.merge_ready(&mut evaluation, deploy)?,
             _ => {}
         }
         Ok(evaluation)
+    }
+
+    fn request_rebase(&mut self, evaluation: &mut Evaluation) -> Result<()> {
+        let endpoint = format!("repos/{}/pulls/{}", self.repository, evaluation.number);
+        let pull: Pull = get(self.github, &endpoint)?;
+        if !pull.eligible(self.repository)
+            || pull.head.sha != evaluation.head
+            || self.main()? != evaluation.base
+        {
+            evaluation.state = State::Waiting;
+            evaluation.reason = "Pull request head or main changed before rebase";
+            return Ok(());
+        }
+        let created = pull
+            .created_at
+            .as_deref()
+            .ok_or("Pull request has no creation time")?;
+        let now = OffsetDateTime::now_utc();
+        if now - OffsetDateTime::parse(created, &Rfc3339)? >= time::Duration::days(30) {
+            evaluation.state = State::Review;
+            evaluation.reason = "Dependabot no longer rebases pull requests over 30 days old";
+            return self.review(evaluation);
+        }
+        let (path, marker, comment) = self.marked_comment(evaluation, "rebase")?;
+        if let Some(comment) = comment {
+            let created = comment["created_at"]
+                .as_str()
+                .ok_or("Rebase comment has no creation time")?;
+            if now - OffsetDateTime::parse(created, &Rfc3339)? >= time::Duration::hours(6) {
+                evaluation.state = State::Blocked;
+                evaluation.reason =
+                    "Dependabot has not honoured the rebase request within six hours";
+            } else {
+                evaluation.state = State::Waiting;
+                evaluation.reason = "Dependabot was already asked to rebase this head";
+            }
+        } else {
+            self.write_comment(&path, &format!("@dependabot rebase\n\n{marker}"))?;
+            evaluation.state = State::RebaseRequested;
+            evaluation.reason = "Requested a Dependabot rebase for this exact head";
+        }
+        Ok(())
     }
 
     fn main_passed(&mut self, base: &str) -> Result<bool> {
@@ -229,6 +393,7 @@ impl<'a, G: GitHub> Engine<'a, G> {
                     && run.path == workflow.path
                     && run.repository.matches(self.repository)
                     && matches!(run.event.as_str(), "push" | "workflow_dispatch")
+                    && run.conclusion.as_deref() != Some("cancelled")
             })
             .max_by_key(|run| run.id);
         Ok(run.is_some_and(|run| {
@@ -281,11 +446,22 @@ impl<'a, G: GitHub> Engine<'a, G> {
             evaluation.reason = "Pull request head or main changed before merge";
             return Ok(());
         }
-        let merge = self.github.request(
+        let merge = match self.github.request(
             "PUT",
             &format!("repos/{repository}/pulls/{number}/merge"),
             Some(&json!({"sha": evaluation.head, "merge_method": "merge"})),
-        )?;
+        ) {
+            Ok(merge) => merge,
+            Err(error) => {
+                let message = error.to_string().to_ascii_lowercase();
+                if message.contains("workflow") && message.contains("permission") {
+                    evaluation.state = State::Review;
+                    evaluation.reason = "GitHub denied workflow permission for an eligible diff. Check Akros policy";
+                    return self.review(evaluation);
+                }
+                return Err(error);
+            }
+        };
         if merge.get("merged").and_then(Value::as_bool) != Some(true) {
             evaluation.state = State::Blocked;
             evaluation.reason = "GitHub refused the exact-head merge";
@@ -393,26 +569,38 @@ impl<'a, G: GitHub> Engine<'a, G> {
     }
 
     fn comment_once(&mut self, evaluation: &Evaluation, kind: &str, content: &str) -> Result<bool> {
+        let (path, marker, comment) = self.marked_comment(evaluation, kind)?;
+        if comment.is_some() {
+            return Ok(false);
+        }
+        self.write_comment(&path, &format!("{content}\n\n{marker}"))?;
+        Ok(true)
+    }
+
+    fn marked_comment(
+        &mut self,
+        evaluation: &Evaluation,
+        kind: &str,
+    ) -> Result<(String, String, Option<Value>)> {
         let path = format!(
             "repos/{}/issues/{}/comments",
             self.repository, evaluation.number
         );
         let marker = format!("<!-- akros:{kind}:{} -->", evaluation.head);
         let comments: Vec<Value> = pages(self.github, &path, None)?;
-        if comments.iter().any(|comment| {
+        let comment = comments.into_iter().find(|comment| {
             comment["user"]["login"].as_str() == Some("github-actions[bot]")
                 && comment["body"]
                     .as_str()
                     .is_some_and(|body| body.contains(&marker))
-        }) {
-            return Ok(false);
-        }
-        self.github.request(
-            "POST",
-            &path,
-            Some(&json!({"body": format!("{content}\n\n{marker}")})),
-        )?;
-        Ok(true)
+        });
+        Ok((path, marker, comment))
+    }
+
+    fn write_comment(&mut self, path: &str, body: &str) -> Result<()> {
+        self.github
+            .request("POST", path, Some(&json!({"body": body})))?;
+        Ok(())
     }
 
     fn validation(&mut self, head: &str) -> Result<Option<(State, &'static str)>> {
@@ -495,12 +683,30 @@ impl<'a, G: GitHub> Engine<'a, G> {
             Some("check_runs"),
         )?;
         let mut successful: BTreeSet<&str> = actual.iter().map(|job| job.name.as_str()).collect();
+        let current_run = self.current_run.map(|run| {
+            format!(
+                "https://github.com/{}/actions/runs/{run}/job/",
+                self.repository
+            )
+        });
         for check in &checks {
             if check.head_sha != head {
                 return Ok(Some((
                     State::Blocked,
                     "A check belongs to a different commit",
                 )));
+            }
+            if current_run.as_ref().is_some_and(|run| {
+                check
+                    .app
+                    .as_ref()
+                    .is_some_and(|app| app.slug == "github-actions")
+                    && check.details_url.as_ref().is_some_and(|url| {
+                        url.strip_prefix(run)
+                            .is_some_and(|id| id.parse::<u64>() == Ok(check.id))
+                    })
+            }) {
+                continue;
             }
             if check.status != "completed" {
                 return Ok(Some((
@@ -515,17 +721,6 @@ impl<'a, G: GitHub> Engine<'a, G> {
                 Some("skipped") => {}
                 _ => return Ok(Some((State::Blocked, "An additional check did not pass"))),
             }
-        }
-        if self
-            .policy
-            .required_checks
-            .iter()
-            .any(|name| !successful.contains(name.as_str()))
-        {
-            return Ok(Some((
-                State::Blocked,
-                "A required check is missing, skipped, or unsuccessful",
-            )));
         }
         let statuses: Vec<CommitStatus> = pages(
             self.github,
@@ -549,6 +744,15 @@ impl<'a, G: GitHub> Engine<'a, G> {
             return Ok(Some((
                 State::Waiting,
                 "An external commit status is pending",
+            )));
+        }
+        if self.policy.required_checks.iter().any(|name| {
+            !successful.contains(name.as_str())
+                && latest.get(name).is_none_or(|status| status != "success")
+        }) {
+            return Ok(Some((
+                State::Blocked,
+                "A required check or status is missing, skipped, or unsuccessful",
             )));
         }
         Ok(None)
@@ -596,6 +800,7 @@ struct Pull {
     head: Branch,
     mergeable: Option<bool>,
     mergeable_state: Option<String>,
+    created_at: Option<String>,
 }
 
 impl Pull {
@@ -640,6 +845,11 @@ struct Run {
 }
 
 #[derive(Deserialize)]
+struct RunList {
+    workflow_runs: Vec<Run>,
+}
+
+#[derive(Deserialize)]
 struct Job {
     name: String,
     head_sha: String,
@@ -650,10 +860,18 @@ struct Job {
 
 #[derive(Deserialize)]
 struct CheckRun {
+    id: u64,
     name: String,
     head_sha: String,
     status: String,
     conclusion: Option<String>,
+    details_url: Option<String>,
+    app: Option<CheckApp>,
+}
+
+#[derive(Deserialize)]
+struct CheckApp {
+    slug: String,
 }
 
 #[derive(Deserialize)]

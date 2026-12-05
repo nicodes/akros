@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod enrollment;
-mod runtime;
 mod reconciliation;
+mod runtime;
 
 use std::env;
 use std::process::ExitCode;

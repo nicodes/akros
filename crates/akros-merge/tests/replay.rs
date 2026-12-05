@@ -1,6 +1,7 @@
 use akros_config::MergePolicy;
 use akros_merge::{Engine, GitHub, State};
 use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const REPO: &str = "owner/app";
 const BASE: &str = "1111111111111111111111111111111111111111";
@@ -13,6 +14,10 @@ struct Replay {
     merged: bool,
     draft: bool,
     skipped: bool,
+    running_check: bool,
+    main_failure: bool,
+    behind: bool,
+    rebase_comment_hours: Option<i64>,
     wrong_tree: bool,
     writes: Vec<(String, Value)>,
 }
@@ -42,6 +47,7 @@ impl GitHub for Replay {
                     Ok(Value::Null)
                 }
                 ("POST", "/issues") => Ok(Value::Null),
+                ("POST", "/issues/7/comments") => Ok(Value::Null),
                 _ => Err(format!("unexpected write {method} {route}").into()),
             };
         }
@@ -55,7 +61,8 @@ impl GitHub for Replay {
                 "number": 7, "state": "open", "draft": self.draft, "user": {"login": "dependabot[bot]"},
                 "base": {"ref": "main", "sha": BASE, "repo": repository},
                 "head": {"ref": "dependabot/cargo/example", "sha": HEAD, "repo": repository},
-                "mergeable": true, "mergeable_state": "clean"
+                "mergeable": true, "mergeable_state": "clean",
+                "created_at": (OffsetDateTime::now_utc() - time::Duration::days(1)).format(&Rfc3339).unwrap()
             }),
             "/pulls/7/commits" => json!([{
                 "sha": HEAD, "author": {"login": "dependabot[bot]"},
@@ -73,15 +80,31 @@ impl GitHub for Replay {
                 json!({"workflow_runs": [{"id": 33, "workflow_id": 17, "run_attempt": 1,
                     "event": if pr { "pull_request" } else { "push" }, "path": ".github/workflows/ci.yml",
                     "head_sha": if pr { HEAD } else { BASE }, "head_repository": repository, "repository": repository,
-                    "status": "completed", "conclusion": "success"}]})
+                    "status": "completed", "conclusion": if self.main_failure && !pr { "failure" } else { "success" }}]})
             }
+            "/issues" => json!([]),
+            "/issues/7/comments" => json!(self.rebase_comment_hours.map(|hours| json!({
+                "body": format!("@dependabot rebase\n\n<!-- akros:rebase:{HEAD} -->"),
+                "user": {"login": "github-actions[bot]"},
+                "created_at": (OffsetDateTime::now_utc() - time::Duration::hours(hours)).format(&Rfc3339).unwrap()
+            })).into_iter().collect::<Vec<_>>()),
             "/actions/runs/33/attempts/1/jobs" => {
                 json!({"jobs": [{"name": "Validate", "head_sha": HEAD,"run_attempt": 1, "status": "completed", "conclusion": if self.skipped { "skipped" } else { "success" }}]})
             }
+            path if path == format!("/commits/{HEAD}/check-runs") && self.running_check => {
+                json!({"check_runs": [{"id": 88, "name": "Validate", "head_sha": HEAD,
+                    "status": "in_progress", "details_url": format!("https://github.com/{REPO}/actions/runs/99/job/88"),
+                    "app": {"slug": "github-actions"}}]})
+            }
             path if path == format!("/commits/{HEAD}/check-runs") => json!({"check_runs": []}),
             path if path == format!("/commits/{HEAD}/statuses") => json!([]),
+            path if path == format!("/commits/{HEAD}/pulls") => json!([{
+                "number": 7, "state": "open", "draft": self.draft, "user": {"login": "dependabot[bot]"},
+                "base": {"ref": "main", "sha": BASE, "repo": repository},
+                "head": {"ref": "dependabot/cargo/example", "sha": HEAD, "repo": repository}
+            }]),
             path if path == format!("/compare/{BASE}...{HEAD}") => {
-                json!({"behind_by": 0, "merge_base_commit": {"sha": BASE}})
+                json!({"behind_by": u8::from(self.behind), "merge_base_commit": {"sha": BASE}})
             }
             path if path == format!("/git/commits/{HEAD}") => json!({"tree": {"sha": TREE}}),
             path if path == format!("/git/commits/{MERGE}") => {
@@ -90,6 +113,78 @@ impl GitHub for Replay {
             _ => return Err(format!("unexpected read {route}").into()),
         };
         Ok(value)
+    }
+}
+
+#[test]
+fn r_merge_rebase_requests_once_and_releases_a_stuck_pr() {
+    let policy = MergePolicy::default();
+    for (hours, expected, writes) in [
+        (None, State::RebaseRequested, 1),
+        (Some(1), State::Waiting, 0),
+        (Some(7), State::Blocked, 0),
+    ] {
+        let mut replay = Replay {
+            behind: true,
+            rebase_comment_hours: hours,
+            ..Replay::default()
+        };
+        let report = Engine::new(&mut replay, REPO, &policy)
+            .unwrap()
+            .apply(7, BASE, false)
+            .unwrap();
+        assert_eq!(report.state, expected);
+        assert_eq!(replay.writes.len(), writes);
+    }
+}
+
+#[test]
+fn r_merge_pause_uses_latest_main_result_and_opens_one_issue() {
+    let policy = MergePolicy::default();
+    let mut replay = Replay {
+        main_failure: true,
+        ..Replay::default()
+    };
+    let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+    assert!(!engine.reconcile_main(BASE).unwrap());
+    assert_eq!(replay.writes.len(), 1);
+    assert_eq!(replay.writes[0].0, "/issues");
+    assert!(replay.writes[0].1["body"].as_str().unwrap().contains(BASE));
+
+    let mut replay = Replay::default();
+    let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+    assert!(engine.reconcile_main(BASE).unwrap());
+    assert!(replay.writes.is_empty());
+}
+
+#[test]
+fn r_merge_checks_exclude_only_the_current_run_by_id() {
+    let policy = MergePolicy::default();
+    for (run, state) in [(99, State::Ready), (98, State::Waiting)] {
+        let mut replay = Replay {
+            running_check: true,
+            ..Replay::default()
+        };
+        let report = Engine::new(&mut replay, REPO, &policy)
+            .unwrap()
+            .with_current_run(run)
+            .inspect(7)
+            .unwrap();
+        assert_eq!(report.state, state);
+    }
+}
+
+#[test]
+fn r_merge_lookup_finds_only_eligible_prs_for_exact_workflow_head() {
+    let policy = MergePolicy::default();
+    for (draft, expected) in [(false, Some(7)), (true, None)] {
+        let mut replay = Replay {
+            draft,
+            ..Replay::default()
+        };
+        let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+        assert_eq!(engine.candidate_for_head(HEAD).unwrap(), expected);
+        assert!(engine.candidate_for_head("main").is_err());
     }
 }
 
