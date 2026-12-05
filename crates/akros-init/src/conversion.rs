@@ -1,3 +1,5 @@
+mod native;
+
 use crate::Result;
 use akros_config::{read_toml, read_yaml};
 use serde_json::{Value as Json, json};
@@ -119,9 +121,11 @@ pub fn inspect_conversion(root: &Path) -> Result<Json> {
     } else {
         Vec::new()
     };
+    let test_commands = native::test_commands(root, source.get("tests"))?;
     Ok(json!({
         "stack": stack, "generated_workflows": generated, "app_workflows": owned,
         "dependabot": ecosystems, "cargo_argv": cargo, "node_commands": node_commands,
+        "test_commands": test_commands,
         "merge": {
             "mode": mode, "required_checks": required,
             "max_group_size": policy.get("max_group_size").and_then(Value::as_integer).unwrap_or(10),
