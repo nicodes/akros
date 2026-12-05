@@ -41,7 +41,10 @@ version = "0.23.0"
     let findings = akros_check::check(root).unwrap();
     assert!(findings.is_empty(), "{findings:#?}");
     assert_eq!(Pin::load(root).unwrap(), pin());
-    let command = Command::new("actionlint").current_dir(root).status();
+    let command = Command::new("actionlint")
+        .current_dir(root)
+        .env("MISE_TRUSTED_CONFIG_PATHS", root)
+        .status();
     if std::env::var_os("CI").is_some() {
         assert!(command.unwrap().success());
     } else if let Ok(status) = command {

@@ -2,6 +2,7 @@
 
 mod enrollment;
 mod runtime;
+mod reconciliation;
 
 use std::env;
 use std::process::ExitCode;
@@ -14,6 +15,9 @@ fn main() -> ExitCode {
         return result;
     }
     match arguments.as_slice() {
+        [command, rest @ ..] if command == "merge" => {
+            return enrollment::finish(reconciliation::run(rest));
+        }
         [command, rest @ ..] if command == "init" => {
             return enrollment::finish(enrollment::initialize(rest));
         }

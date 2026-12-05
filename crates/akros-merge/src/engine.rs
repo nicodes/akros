@@ -1,0 +1,663 @@
+use crate::api::{get, pages};
+use crate::{BotCommit, Change, GitHub, Result, Tier, classify, verified_updates};
+use akros_config::MergePolicy;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+const BOT: &str = "dependabot[bot]";
+const BASE: &str = "main";
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum State {
+    Excluded,
+    Review,
+    Blocked,
+    Waiting,
+    NeedsRebase,
+    RebaseRequested,
+    Ready,
+    Merged,
+    DeliveryError,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Evaluation {
+    pub number: u64,
+    pub head: String,
+    pub base: String,
+    pub state: State,
+    pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_commit: Option<String>,
+}
+
+pub struct Engine<'a, G> {
+    github: &'a mut G,
+    repository: &'a str,
+    policy: &'a MergePolicy,
+    sleep: fn(Duration),
+}
+
+impl<'a, G: GitHub> Engine<'a, G> {
+    pub fn new(github: &'a mut G, repository: &'a str, policy: &'a MergePolicy) -> Result<Self> {
+        let valid = |component: &str| {
+            !component.is_empty() && component.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_' | b'-')) && !matches!(component, "." | "..")
+        };
+        if repository
+            .split_once('/')
+            .is_none_or(|(owner, name)| !valid(owner) || !valid(name))
+        {
+            return Err("Expected a GitHub repository in owner/name format".into());
+        }
+        Ok(Self {
+            github,
+            repository,
+            policy,
+            sleep: std::thread::sleep,
+        })
+    }
+
+    pub fn main(&mut self) -> Result<String> {
+        let reference: Value = get(
+            self.github,
+            &format!("repos/{}/git/ref/heads/{BASE}", self.repository),
+        )?;
+        reference
+            .pointer("/object/sha")
+            .and_then(Value::as_str)
+            .filter(|sha| valid_sha(sha))
+            .map(str::to_owned)
+            .ok_or_else(|| "GitHub main ref has no valid commit SHA".into())
+    }
+
+    pub fn candidates(&mut self) -> Result<Vec<u64>> {
+        let pulls: Vec<Pull> = pages(
+            self.github,
+            &format!(
+                "repos/{}/pulls?state=open&base={BASE}&sort=created&direction=asc",
+                self.repository
+            ),
+            None,
+        )?;
+        Ok(pulls
+            .into_iter()
+            .filter(|pull| pull.eligible(self.repository))
+            .map(|pull| pull.number)
+            .collect())
+    }
+
+    pub fn inspect(&mut self, number: u64) -> Result<Evaluation> {
+        let base = self.main()?;
+        let endpoint = format!("repos/{}/pulls/{number}", self.repository);
+        let mut pull: Pull = get(self.github, &endpoint)?;
+        let head = pull.head.sha.clone();
+        let report = |state, reason| Evaluation {
+            number,
+            head: head.clone(),
+            base: base.clone(),
+            state,
+            reason,
+            merge_commit: None,
+        };
+        if pull.number != number || !pull.eligible(self.repository) {
+            return Ok(report(
+                State::Excluded,
+                "Expected an open, ready Dependabot pull request to main from the same repo",
+            ));
+        }
+        let commits: Vec<BotCommit> = pages(self.github, &format!("{endpoint}/commits"), None)?;
+        let updates = match verified_updates(&commits, &head) {
+            Ok(updates) => updates,
+            Err(reason) => return Ok(report(State::Excluded, reason)),
+        };
+        let changes: Vec<Change> = pages(self.github, &format!("{endpoint}/files"), None)?;
+        if let Tier::Review(reason) = classify(self.policy, &updates, &changes) {
+            return Ok(report(State::Review, reason));
+        }
+
+        for delay in [2, 4, 8] {
+            if pull.mergeable.is_some() {
+                break;
+            }
+            (self.sleep)(Duration::from_secs(delay));
+            pull = get(self.github, &endpoint)?;
+            if pull.head.sha != head || !pull.eligible(self.repository) {
+                return Ok(report(
+                    State::Waiting,
+                    "Pull request moved while GitHub computed mergeability",
+                ));
+            }
+        }
+        if pull.mergeable == Some(false) || pull.mergeable_state.as_deref() == Some("dirty") {
+            return Ok(report(State::Blocked, "GitHub reports a merge conflict"));
+        }
+        if pull.mergeable.is_none() {
+            return Ok(report(
+                State::Waiting,
+                "GitHub is still computing mergeability",
+            ));
+        }
+        if let Some((state, reason)) = self.validation(&head)? {
+            return Ok(report(state, reason));
+        }
+
+        let comparison: Value = get(
+            self.github,
+            &format!("repos/{}/compare/{base}...{head}", self.repository),
+        )?;
+        if comparison.get("behind_by").and_then(Value::as_u64) != Some(0)
+            || comparison
+                .pointer("/merge_base_commit/sha")
+                .and_then(Value::as_str)
+                != Some(base.as_str())
+        {
+            return Ok(report(
+                State::NeedsRebase,
+                "Pull request must be rebased onto the current main",
+            ));
+        }
+        let fresh: Pull = get(self.github, &endpoint)?;
+        if !fresh.eligible(self.repository)
+            || fresh.head.sha != head
+            || fresh.base.sha != base
+            || self.main()? != base
+        {
+            return Ok(report(
+                State::Waiting,
+                "Pull request head or main changed during verification",
+            ));
+        }
+        Ok(report(
+            State::Ready,
+            "Current head and base passed dependency validation",
+        ))
+    }
+
+    pub fn apply(&mut self, number: u64, authority: &str, deploy: bool) -> Result<Evaluation> {
+        let mut evaluation = self.inspect(number)?;
+        if evaluation.base != authority {
+            evaluation.state = State::Waiting;
+            evaluation.reason = "Merge workflow revision differs from current main";
+            return Ok(evaluation);
+        }
+        if !self.main_passed(&evaluation.base)? {
+            evaluation.state = State::Waiting;
+            evaluation.reason = "Current main has no successful final-source validation";
+            return Ok(evaluation);
+        }
+        match evaluation.state {
+            State::Review => self.review(&evaluation)?,
+            State::NeedsRebase => {
+                if self.comment_once(&evaluation, "rebase", "@dependabot rebase")? {
+                    evaluation.state = State::RebaseRequested;
+                    evaluation.reason = "Requested a Dependabot rebase for this exact head";
+                } else {
+                    evaluation.state = State::Waiting;
+                    evaluation.reason = "Dependabot was already asked to rebase this head";
+                }
+            }
+            State::Ready => self.merge_ready(&mut evaluation, deploy)?,
+            _ => {}
+        }
+        Ok(evaluation)
+    }
+
+    fn main_passed(&mut self, base: &str) -> Result<bool> {
+        let workflow: Workflow = get(
+            self.github,
+            &format!("repos/{}/actions/workflows/ci.yml", self.repository),
+        )?;
+        if workflow.path != ".github/workflows/ci.yml" || workflow.state != "active" {
+            return Ok(false);
+        }
+        let runs: Vec<Run> = pages(
+            self.github,
+            &format!(
+                "repos/{}/actions/workflows/{}/runs?branch=main&head_sha={base}",
+                self.repository, workflow.id
+            ),
+            Some("workflow_runs"),
+        )?;
+        let run = runs
+            .iter()
+            .filter(|run| {
+                run.head_sha == base
+                    && run.workflow_id == workflow.id
+                    && run.path == workflow.path
+                    && run.repository.matches(self.repository)
+                    && matches!(run.event.as_str(), "push" | "workflow_dispatch")
+            })
+            .max_by_key(|run| run.id);
+        Ok(run.is_some_and(|run| {
+            run.status == "completed" && run.conclusion.as_deref() == Some("success")
+        }))
+    }
+
+    fn merge_ready(&mut self, evaluation: &mut Evaluation, deploy: bool) -> Result<()> {
+        let repository = self.repository;
+        let number = evaluation.number;
+        let settings: Value = get(self.github, &format!("repos/{repository}"))?;
+        if settings.get("allow_merge_commit").and_then(Value::as_bool) != Some(true) {
+            evaluation.state = State::Blocked;
+            evaluation.reason = "Enable Allow merge commits before using Akros auto-merge";
+            return Ok(());
+        }
+        let head_commit: Value = get(
+            self.github,
+            &format!("repos/{repository}/git/commits/{}", evaluation.head),
+        )?;
+        let head_tree = head_commit
+            .pointer("/tree/sha")
+            .and_then(Value::as_str)
+            .filter(|sha| valid_sha(sha))
+            .ok_or("Pull request head has no valid tree SHA")?;
+        let mut destinations = vec!["ci.yml"];
+        if deploy {
+            destinations.push("deploy.yml");
+        }
+        let mut workflows = Vec::new();
+        for name in destinations {
+            let workflow: Workflow = get(
+                self.github,
+                &format!("repos/{repository}/actions/workflows/{name}"),
+            )?;
+            if workflow.state != "active" || workflow.path != format!(".github/workflows/{name}") {
+                evaluation.state = State::Blocked;
+                evaluation.reason = "A required final-source workflow is inactive or mismatched";
+                return Ok(());
+            }
+            workflows.push(workflow.id);
+        }
+        let fresh: Pull = get(self.github, &format!("repos/{repository}/pulls/{number}"))?;
+        if !fresh.eligible(repository)
+            || fresh.head.sha != evaluation.head
+            || fresh.base.sha != evaluation.base
+            || self.main()? != evaluation.base
+        {
+            evaluation.state = State::Waiting;
+            evaluation.reason = "Pull request head or main changed before merge";
+            return Ok(());
+        }
+        let merge = self.github.request(
+            "PUT",
+            &format!("repos/{repository}/pulls/{number}/merge"),
+            Some(&json!({"sha": evaluation.head, "merge_method": "merge"})),
+        )?;
+        if merge.get("merged").and_then(Value::as_bool) != Some(true) {
+            evaluation.state = State::Blocked;
+            evaluation.reason = "GitHub refused the exact-head merge";
+            return Ok(());
+        }
+        let sha = merge
+            .get("sha")
+            .and_then(Value::as_str)
+            .filter(|sha| valid_sha(sha))
+            .ok_or("GitHub merged the PR but supplied no valid merge commit SHA")?;
+        evaluation.merge_commit = Some(sha.to_owned());
+
+        let delivery = self.verify_and_dispatch(evaluation, sha, head_tree, &workflows);
+        match delivery {
+            Ok(()) => {
+                evaluation.state = State::Merged;
+                evaluation.reason =
+                    "Exact tested tree merged and final-source workflows dispatched";
+            }
+            Err(error) => {
+                evaluation.state = State::DeliveryError;
+                evaluation.reason =
+                    "PR merged but final-source verification or dispatch could not complete";
+                self.github.request("POST", &format!("repos/{repository}/issues"), Some(&json!({
+                    "title": format!("Akros could not deliver merged PR #{number}"),
+                    "body": format!("Akros merged `{sha}` and stopped before dispatch completed. Inspect final-source validation.\n\n{error}")
+                })))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_and_dispatch(
+        &mut self,
+        evaluation: &Evaluation,
+        sha: &str,
+        tree: &str,
+        workflows: &[u64],
+    ) -> Result<()> {
+        let repository = self.repository;
+        let commit: Value = get(
+            self.github,
+            &format!("repos/{repository}/git/commits/{sha}"),
+        )?;
+        let parents = commit
+            .get("parents")
+            .and_then(Value::as_array)
+            .ok_or("Merge commit has no parents")?;
+        if parents.len() != 2
+            || parents[0]["sha"].as_str() != Some(&evaluation.base)
+            || parents[1]["sha"].as_str() != Some(&evaluation.head)
+            || commit["tree"]["sha"].as_str() != Some(tree)
+        {
+            return Err(
+                "Merged commit parents or tree differ from the tested head and base".into(),
+            );
+        }
+        for workflow in workflows {
+            let path = format!("repos/{repository}/actions/workflows/{workflow}/dispatches");
+            let body = json!({"ref": BASE, "inputs": {"source": sha}});
+            let mut last_error = None;
+            for _ in 0..3 {
+                if self.main()? != sha {
+                    return Err("Main moved after the verified merge".into());
+                }
+                match self.github.request("POST", &path, Some(&body)) {
+                    Ok(_) => {
+                        last_error = None;
+                        break;
+                    }
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            if let Some(error) = last_error {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn review(&mut self, evaluation: &Evaluation) -> Result<()> {
+        let path = format!(
+            "repos/{}/issues/{}/labels",
+            self.repository, evaluation.number
+        );
+        let label = "akros:review";
+        let labels: Vec<Value> = pages(self.github, &path, None)?;
+        if !labels
+            .iter()
+            .any(|entry| entry["name"].as_str() == Some(label))
+        {
+            let repository_labels = format!("repos/{}/labels", self.repository);
+            let exists: Vec<Value> = pages(self.github, &repository_labels, None)?;
+            if !exists
+                .iter()
+                .any(|entry| entry["name"].as_str() == Some(label))
+            {
+                self.github.request("POST", &repository_labels, Some(&json!({"name": label, "color": "ededed", "description": "Dependency update requires review"})))?;
+            }
+            self.github
+                .request("POST", &path, Some(&json!({"labels": [label]})))?;
+        }
+        self.comment_once(evaluation, "review", evaluation.reason)
+            .map(|_| ())
+    }
+
+    fn comment_once(&mut self, evaluation: &Evaluation, kind: &str, content: &str) -> Result<bool> {
+        let path = format!(
+            "repos/{}/issues/{}/comments",
+            self.repository, evaluation.number
+        );
+        let marker = format!("<!-- akros:{kind}:{} -->", evaluation.head);
+        let comments: Vec<Value> = pages(self.github, &path, None)?;
+        if comments.iter().any(|comment| {
+            comment["user"]["login"].as_str() == Some("github-actions[bot]")
+                && comment["body"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(&marker))
+        }) {
+            return Ok(false);
+        }
+        self.github.request(
+            "POST",
+            &path,
+            Some(&json!({"body": format!("{content}\n\n{marker}")})),
+        )?;
+        Ok(true)
+    }
+
+    fn validation(&mut self, head: &str) -> Result<Option<(State, &'static str)>> {
+        let workflow: Workflow = get(
+            self.github,
+            &format!("repos/{}/actions/workflows/ci.yml", self.repository),
+        )?;
+        if workflow.path != ".github/workflows/ci.yml" || workflow.state != "active" {
+            return Ok(Some((
+                State::Blocked,
+                "Required ci.yml workflow is inactive or mismatched",
+            )));
+        }
+        let runs: Vec<Run> = pages(
+            self.github,
+            &format!(
+                "repos/{}/actions/workflows/{}/runs?event=pull_request&head_sha={head}",
+                self.repository, workflow.id
+            ),
+            Some("workflow_runs"),
+        )?;
+        let Some(run) = runs
+            .iter()
+            .filter(|run| {
+                run.workflow_id == workflow.id
+                    && run.path == workflow.path
+                    && run.event == "pull_request"
+                    && run.head_sha == head
+                    && run.repository.matches(self.repository)
+                    && run
+                        .head_repository
+                        .as_ref()
+                        .is_some_and(|repository| repository.matches(self.repository))
+            })
+            .max_by_key(|run| run.id)
+        else {
+            return Ok(Some((
+                State::Waiting,
+                "Required pull request CI has not run on this head",
+            )));
+        };
+        if run.status != "completed" {
+            return Ok(Some((
+                State::Waiting,
+                "Required pull request CI is still running",
+            )));
+        }
+        if run.conclusion.as_deref() != Some("success") {
+            return Ok(Some((State::Blocked, "Required pull request CI failed")));
+        }
+        let jobs: Vec<Job> = pages(
+            self.github,
+            &format!(
+                "repos/{}/actions/runs/{}/attempts/{}/jobs",
+                self.repository, run.id, run.run_attempt
+            ),
+            Some("jobs"),
+        )?;
+        let actual: Vec<_> = jobs
+            .iter()
+            .filter(|job| {
+                job.head_sha == head
+                    && job.run_attempt == run.run_attempt
+                    && job.status == "completed"
+                    && job.conclusion.as_deref() == Some("success")
+            })
+            .collect();
+        if actual.is_empty() {
+            return Ok(Some((
+                State::Blocked,
+                "CI has no successful job on the current head and attempt",
+            )));
+        }
+        let checks: Vec<CheckRun> = pages(
+            self.github,
+            &format!(
+                "repos/{}/commits/{head}/check-runs?filter=latest",
+                self.repository
+            ),
+            Some("check_runs"),
+        )?;
+        let mut successful: BTreeSet<&str> = actual.iter().map(|job| job.name.as_str()).collect();
+        for check in &checks {
+            if check.head_sha != head {
+                return Ok(Some((
+                    State::Blocked,
+                    "A check belongs to a different commit",
+                )));
+            }
+            if check.status != "completed" {
+                return Ok(Some((
+                    State::Waiting,
+                    "An additional check is still running",
+                )));
+            }
+            match check.conclusion.as_deref() {
+                Some("success") => {
+                    successful.insert(&check.name);
+                }
+                Some("skipped") => {}
+                _ => return Ok(Some((State::Blocked, "An additional check did not pass"))),
+            }
+        }
+        if self
+            .policy
+            .required_checks
+            .iter()
+            .any(|name| !successful.contains(name.as_str()))
+        {
+            return Ok(Some((
+                State::Blocked,
+                "A required check is missing, skipped, or unsuccessful",
+            )));
+        }
+        let statuses: Vec<CommitStatus> = pages(
+            self.github,
+            &format!("repos/{}/commits/{head}/statuses", self.repository),
+            None,
+        )?;
+        let mut latest = BTreeMap::new();
+        for status in statuses {
+            latest.entry(status.context).or_insert(status.state);
+        }
+        if latest
+            .values()
+            .any(|status| status != "success" && status != "pending")
+        {
+            return Ok(Some((
+                State::Blocked,
+                "An external commit status did not pass",
+            )));
+        }
+        if latest.values().any(|status| status == "pending") {
+            return Ok(Some((
+                State::Waiting,
+                "An external commit status is pending",
+            )));
+        }
+        Ok(None)
+    }
+}
+
+fn valid_sha(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Deserialize)]
+struct Actor {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct Repository {
+    full_name: String,
+}
+
+impl Repository {
+    fn matches(&self, repository: &str) -> bool {
+        self.full_name.eq_ignore_ascii_case(repository)
+    }
+}
+
+#[derive(Deserialize)]
+struct Branch {
+    #[serde(rename = "ref")]
+    name: String,
+    sha: String,
+    repo: Option<Repository>,
+}
+
+#[derive(Deserialize)]
+struct Pull {
+    number: u64,
+    state: String,
+    draft: bool,
+    user: Actor,
+    base: Branch,
+    head: Branch,
+    mergeable: Option<bool>,
+    mergeable_state: Option<String>,
+}
+
+impl Pull {
+    fn eligible(&self, repository: &str) -> bool {
+        self.state == "open"
+            && !self.draft
+            && self.user.login == BOT
+            && self.base.name == BASE
+            && self
+                .head
+                .repo
+                .as_ref()
+                .is_some_and(|head| head.matches(repository))
+            && self
+                .base
+                .repo
+                .as_ref()
+                .is_some_and(|base| base.matches(repository))
+            && valid_sha(&self.head.sha)
+    }
+}
+
+#[derive(Deserialize)]
+struct Workflow {
+    id: u64,
+    path: String,
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct Run {
+    id: u64,
+    workflow_id: u64,
+    run_attempt: u64,
+    event: String,
+    path: String,
+    head_sha: String,
+    head_repository: Option<Repository>,
+    repository: Repository,
+    status: String,
+    conclusion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Job {
+    name: String,
+    head_sha: String,
+    run_attempt: u64,
+    status: String,
+    conclusion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CheckRun {
+    name: String,
+    head_sha: String,
+    status: String,
+    conclusion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CommitStatus {
+    context: String,
+    state: String,
+}
