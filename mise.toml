@@ -35,13 +35,13 @@ run = [
   "cargo fmt --all --check",
   "cargo clippy --locked --release --workspace --all-targets -- -D warnings",
   "actionlint",
-  "shellcheck tests/cli.sh",
+  "shellcheck tests/cli.sh scripts/publish_release.sh scripts/verify_release.sh",
   "python3 tests/public_references.py",
 ]
 
 [tasks."test:unit"]
 description = "Run isolated behavior tests"
-run = ["bash tests/cli.sh", "python3 tests/cargo_artifacts.py test"]
+run = ["bash tests/cli.sh", "python3 tests/cargo_artifacts.py test", "python3 -m unittest discover -s tests -p '*_test.py'"]
 
 [tasks."test:security"]
 description = "Run applicable security checks"

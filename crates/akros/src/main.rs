@@ -31,7 +31,12 @@ fn main() -> ExitCode {
     match command {
         Some("help" | "--help" | "-h") => println!("{HELP}"),
         Some("version" | "--version" | "-V") => {
-            println!("akros {}", env!("CARGO_PKG_VERSION"));
+            let version = option_env!("AKROS_RELEASE_TAG").unwrap_or(env!("CARGO_PKG_VERSION"));
+            if let Some(commit) = option_env!("AKROS_BUILD_SHA") {
+                println!("akros {version} ({commit})");
+            } else {
+                println!("akros {version}");
+            }
         }
         _ => {
             eprintln!("error: expected one command\n\n{HELP}");

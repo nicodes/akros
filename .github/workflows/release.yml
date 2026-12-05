@@ -1,0 +1,154 @@
+name: release candidate
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified candidate to GitHub Releases
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: akros-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: version
+        shell: bash
+        run: |
+          tag=$(python3 scripts/release_assets.py tag)
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-musl}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
+          - {runner: macos-15-intel, target: x86_64-apple-darwin}
+          - {runner: macos-15, target: aarch64-apple-darwin}
+          - {runner: windows-2025, target: x86_64-pc-windows-msvc}
+          - {runner: windows-11-arm, target: aarch64-pc-windows-msvc}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      AKROS_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+      AKROS_BUILD_SHA: ${{ github.sha }}
+      AKROS_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db
+        with:
+          version: '2026.9.12'
+          install: false
+          cache: false
+      - if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Build, smoke test, and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mise install rust
+          mise exec -- rustup target add "$AKROS_TARGET"
+          mise exec -- cargo build --locked --release --target "$AKROS_TARGET" --package akros
+          binary="target/$AKROS_TARGET/release/akros"
+          if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
+          version=$("$binary" version)
+          [[ "$version" == "akros $AKROS_RELEASE_TAG ($AKROS_BUILD_SHA)" ]]
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            programs=$(readelf --program-headers "$binary")
+            [[ "$programs" != *INTERP* ]]
+          fi
+          python scripts/release_assets.py package --tag "$AKROS_RELEASE_TAG" --target "$AKROS_TARGET" --binary "$binary" --output release-dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: akros-${{ matrix.target }}
+          path: release-dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      AKROS_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: akros-*
+          merge-multiple: true
+          path: release-dist
+      - run: python3 scripts/release_assets.py checksums --tag "$AKROS_RELEASE_TAG" --directory release-dist
+      - uses: actions/attest@v4
+        with:
+          subject-path: release-dist/*
+      - name: Verify provenance against the candidate source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/verify_release.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verified-release
+          path: release-dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.ref == 'refs/heads/main' && inputs.publish
+    needs: [plan, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      attestations: read
+    env:
+      AKROS_RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: verified-release
+          path: release-dist
+      - name: Verify and publish the draft candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/verify_release.sh
+          bash scripts/publish_release.sh

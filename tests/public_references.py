@@ -15,6 +15,10 @@ REFERENCES = (
 )
 PUBLIC = {
     b"actions/checkout",
+    b"actions/attest",
+    b"actions/download-artifact",
+    b"actions/setup-python",
+    b"actions/upload-artifact",
     b"embarkstudios/cargo-deny",
     b"gitleaks/gitleaks",
     b"jdx/mise-action",
