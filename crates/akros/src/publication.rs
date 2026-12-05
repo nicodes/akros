@@ -1,0 +1,595 @@
+use flate2::{Compression, GzBuilder};
+use semver::Version;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const CHECKSUMS: &str = "checksums.txt";
+
+pub(super) fn package(arguments: &[OsString]) -> Result<()> {
+    let options = options(arguments, &["--tag", "--output", "--binary", "--target"])?;
+    token(required(&options, "--tag")?)?;
+    let output = PathBuf::from(required(&options, "--output")?);
+    let target = options.get("--target").map(String::as_str);
+    let metadata = cargo_metadata()?;
+    let names = workspace_binaries(&metadata);
+    let name = match options.get("--binary") {
+        Some(name) if names.contains(name.as_str()) => token(name)?,
+        Some(_) => return Err("The selected binary is not in this Cargo workspace".into()),
+        None if names.len() == 1 => token(names.iter().next().unwrap())?,
+        None => return Err("Specify --binary for a workspace with multiple binaries".into()),
+    };
+    let mut directory = PathBuf::from(
+        metadata["target_directory"]
+            .as_str()
+            .ok_or("Cargo metadata has no target directory")?,
+    );
+    let platform = if let Some(target) = target {
+        let target = token(target)?;
+        directory.push(target);
+        target.to_owned()
+    } else {
+        let version = command_output(Command::new("rustc").arg("-vV"))?;
+        version
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .ok_or("Rust compiler reported no host target")?
+            .to_owned()
+    };
+    let (platform, arch, windows) = release_platform(&platform)?;
+    let executable = if windows {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    let source = directory.join("release").join(&executable);
+    if !source.symlink_metadata()?.is_file() {
+        return Err(format!(
+            "Expected a regular built executable at {}",
+            source.display()
+        )
+        .into());
+    }
+    fs::create_dir_all(&output)?;
+    let filename = format!(
+        "{name}_{platform}_{arch}.{}",
+        if windows { "zip" } else { "tar.gz" }
+    );
+    let staged = tempfile::NamedTempFile::new_in(&output)?;
+    archive(staged.reopen()?, &source, &executable, windows)?;
+    let digest = hash(staged.path())?;
+    let mut assets = BTreeMap::from([(filename.clone(), digest)]);
+    let installer = Path::new("install.sh");
+    if installer.try_exists()? {
+        let checksum = hash(installer)?;
+        let mut copy = tempfile::NamedTempFile::new_in(&output)?;
+        io::copy(&mut File::open(installer)?, &mut copy)?;
+        copy.as_file().sync_all()?;
+        copy.persist(output.join(installer))
+            .map_err(|error| error.error)?;
+        assets.insert("install.sh".to_owned(), checksum);
+    }
+    staged
+        .persist(output.join(&filename))
+        .map_err(|error| error.error)?;
+    let manifest = tempfile::NamedTempFile::new_in(&output)?;
+    for (name, digest) in assets {
+        writeln!(manifest.as_file(), "{digest}  {name}")?;
+    }
+    manifest
+        .persist(output.join(CHECKSUMS))
+        .map_err(|error| error.error)?;
+    println!("{}", output.join(filename).display());
+    Ok(())
+}
+
+pub(super) fn release(arguments: &[OsString]) -> Result<()> {
+    let (verb, arguments) = arguments
+        .split_first()
+        .ok_or("Expected release plan, accept, or publish")?;
+    match verb.to_str() {
+        Some("plan") => plan(arguments),
+        Some("accept" | "publish") => {
+            let options = options(arguments, &["--tag", "--assets"])?;
+            let tag = token(required(&options, "--tag")?)?;
+            let directory = Path::new(required(&options, "--assets")?);
+            let identity = ReleaseIdentity::from_workflow()?;
+            let verified = verified_assets(directory, tag, &identity)?;
+            if verb == "publish" {
+                publish(tag, directory, &verified, &identity)?;
+            }
+            Ok(())
+        }
+        _ => Err("Expected release plan, accept, or publish".into()),
+    }
+}
+
+fn options(arguments: &[OsString], allowed: &[&str]) -> Result<BTreeMap<String, String>> {
+    let mut result = BTreeMap::new();
+    let mut arguments = arguments.chunks_exact(2);
+    for pair in &mut arguments {
+        let flag = pair[0]
+            .to_str()
+            .filter(|flag| allowed.contains(flag))
+            .ok_or("Unexpected option")?;
+        let value = pair[1]
+            .to_str()
+            .filter(|value| !value.is_empty() && !value.starts_with("--"))
+            .ok_or("Expected an option value")?;
+        if result.insert(flag.to_owned(), value.to_owned()).is_some() {
+            return Err(format!("Repeated option {flag}").into());
+        }
+    }
+    if !arguments.remainder().is_empty() {
+        return Err("Expected a value for the last option".into());
+    }
+    Ok(result)
+}
+
+fn required<'a>(options: &'a BTreeMap<String, String>, name: &str) -> Result<&'a str> {
+    options
+        .get(name)
+        .map(String::as_str)
+        .ok_or_else(|| format!("Expected {name}").into())
+}
+
+fn token(value: &str) -> Result<&str> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value.as_bytes()[0].is_ascii_alphanumeric()
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        return Err("Release names must contain only ASCII letters, numbers, dots, hyphens, and underscores".into());
+    }
+    Ok(value)
+}
+
+fn cargo_metadata() -> Result<Value> {
+    let mut command = Command::new("cargo");
+    command.args(["metadata", "--locked", "--no-deps", "--format-version", "1"]);
+    Ok(serde_json::from_str(&command_output(&mut command)?)?)
+}
+
+fn workspace_binaries(metadata: &Value) -> BTreeSet<&str> {
+    metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|package| package["targets"].as_array().into_iter().flatten())
+        .filter(|target| {
+            target["kind"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("bin")))
+        })
+        .filter_map(|target| target["name"].as_str())
+        .collect()
+}
+
+fn release_platform(target: &str) -> Result<(&'static str, &'static str, bool)> {
+    let arch = match target.split('-').next() {
+        Some("x86_64") => "x86_64",
+        Some("aarch64") => "arm64",
+        _ => return Err("Unsupported release CPU architecture".into()),
+    };
+    if target.contains("-linux-") {
+        Ok(("Linux", arch, false))
+    } else if target.ends_with("-apple-darwin") {
+        Ok(("Darwin", arch, false))
+    } else if target.contains("-windows-") {
+        Ok(("Windows", arch, true))
+    } else {
+        Err("Unsupported release operating system".into())
+    }
+}
+
+fn archive(output: File, binary: &Path, executable: &str, windows: bool) -> Result<()> {
+    let mut files = vec![(binary, executable, 0o755)];
+    for name in ["LICENSE", "README.md"] {
+        let path = Path::new(name);
+        if path.is_file() {
+            if !path.symlink_metadata()?.is_file() {
+                return Err(format!("Expected a regular release file at {name}").into());
+            }
+            files.push((path, name, 0o644));
+        }
+    }
+    if windows {
+        let mut archive = zip::ZipWriter::new(output);
+        for (path, name, permissions) in files {
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .unix_permissions(permissions);
+            archive.start_file(name, options)?;
+            io::copy(&mut File::open(path)?, &mut archive)?;
+        }
+        archive.finish()?.sync_all()?;
+    } else {
+        let compressed = GzBuilder::new()
+            .mtime(0)
+            .write(output, Compression::default());
+        let mut archive = tar::Builder::new(compressed);
+        for (path, name, permissions) in files {
+            let mut file = File::open(path)?;
+            let mut header = tar::Header::new_gnu();
+            header.set_size(file.metadata()?.len());
+            header.set_mode(permissions);
+            header.set_mtime(0);
+            header.set_cksum();
+            archive.append_data(&mut header, name, &mut file)?;
+        }
+        archive.into_inner()?.finish()?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn plan(arguments: &[OsString]) -> Result<()> {
+    let options = options(arguments, &["--tag-prefix", "--bump", "--first"])?;
+    let prefix = token(options.get("--tag-prefix").map_or("v", String::as_str))?;
+    let bump = options.get("--bump").map_or("patch", String::as_str);
+    if !matches!(bump, "major" | "minor" | "patch") {
+        return Err("Expected a major, minor, or patch release bump".into());
+    }
+    let tags = command_output(Command::new("git").args([
+        "tag",
+        "--merged",
+        "HEAD",
+        "--list",
+        &format!("{prefix}*"),
+    ]))?;
+    let first = Version::parse(options.get("--first").map_or("0.1.0", String::as_str))?;
+    let version = next_version(&tags, prefix, bump, first)?;
+    let tag = format!("{prefix}{version}");
+    token(&tag)?;
+    if let Some(path) = env::var_os("GITHUB_OUTPUT") {
+        let mut output = OpenOptions::new().append(true).open(path)?;
+        writeln!(output, "version={version}\ntag={tag}")?;
+    }
+    println!("{}", json!({"version": version.to_string(), "tag": tag}));
+    Ok(())
+}
+
+fn next_version(tags: &str, prefix: &str, bump: &str, initial: Version) -> Result<Version> {
+    let latest = tags
+        .lines()
+        .filter_map(|tag| tag.strip_prefix(prefix))
+        .filter_map(|tag| Version::parse(tag).ok())
+        .filter(|version| version.pre.is_empty() && version.build.is_empty())
+        .max();
+    let Some(latest) = latest else {
+        return Ok(initial);
+    };
+    let increment = |part: u64| part.checked_add(1).ok_or("Release version overflow");
+    Ok(match bump {
+        "major" => Version::new(increment(latest.major)?, 0, 0),
+        "minor" => Version::new(latest.major, increment(latest.minor)?, 0),
+        "patch" => Version::new(latest.major, latest.minor, increment(latest.patch)?),
+        _ => return Err("Unknown version bump".into()),
+    })
+}
+
+struct ReleaseIdentity {
+    repository: String,
+    workflow: String,
+    sha: String,
+}
+
+impl ReleaseIdentity {
+    fn from_workflow() -> Result<Self> {
+        let repository = env::var("GITHUB_REPOSITORY")?;
+        let (owner, name) = repository
+            .split_once('/')
+            .ok_or("Expected a GitHub owner/name")?;
+        token(owner)?;
+        token(name)?;
+        let workflow = format!("{repository}/.github/workflows/release.yml");
+        if env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || env::var("GITHUB_REF").as_deref() != Ok("refs/heads/main")
+            || env::var("GITHUB_WORKFLOW_REF")? != format!("{workflow}@refs/heads/main")
+        {
+            return Err(
+                "Release acceptance and publication require the app's release.yml on main".into(),
+            );
+        }
+        let sha = env::var("GITHUB_SHA")?;
+        if sha.len() != 40
+            || !sha
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err("Expected an exact GitHub source commit SHA".into());
+        }
+        let checkout = command_output(Command::new("git").args(["rev-parse", "HEAD"]))?;
+        if checkout.trim() != sha {
+            return Err("Release checkout differs from the attested workflow revision".into());
+        }
+        Ok(Self {
+            repository,
+            workflow,
+            sha,
+        })
+    }
+}
+
+fn verified_assets(
+    directory: &Path,
+    tag: &str,
+    identity: &ReleaseIdentity,
+) -> Result<BTreeMap<String, String>> {
+    token(tag)?;
+    let assets = checked_assets(directory)?;
+    for asset in assets.keys() {
+        let mut command = Command::new("gh");
+        command
+            .args(["attestation", "verify"])
+            .arg(directory.join(asset))
+            .args([
+                "--repo",
+                &identity.repository,
+                "--signer-workflow",
+                &identity.workflow,
+                "--source-ref",
+                "refs/heads/main",
+                "--source-digest",
+                &identity.sha,
+                "--deny-self-hosted-runners",
+            ]);
+        command_output(&mut command)?;
+    }
+    Ok(assets)
+}
+
+fn checked_assets(directory: &Path) -> Result<BTreeMap<String, String>> {
+    let manifest_path = directory.join(CHECKSUMS);
+    let manifest_info = manifest_path.symlink_metadata()?;
+    if !manifest_info.is_file() || manifest_info.len() > 64 * 1024 {
+        return Err("Expected a regular checksum manifest of at most 64 KiB".into());
+    }
+    let manifest = fs::read_to_string(&manifest_path)?;
+    let mut assets = BTreeMap::new();
+    let mut archive_count = 0;
+    for line in manifest.lines() {
+        let (digest, name) = line.split_once("  ").ok_or("Malformed checksum line")?;
+        token(name)?;
+        let archive = name.ends_with(".tar.gz") || name.ends_with(".zip");
+        if (!archive && name != "install.sh")
+            || assets.insert(name.to_owned(), digest.to_owned()).is_some()
+            || hash(&directory.join(name))? != digest
+        {
+            return Err(format!(
+                "Release checksum is duplicate, unexpected, or mismatched for {name}"
+            )
+            .into());
+        }
+        archive_count += usize::from(archive);
+    }
+    if archive_count == 0 {
+        return Err("Release checksum manifest has no native archive".into());
+    }
+    assets.insert(CHECKSUMS.to_owned(), hash(&manifest_path)?);
+    if fs::read_dir(directory)?.count() != assets.len() {
+        return Err("Release directory has files outside its verified asset set".into());
+    }
+    Ok(assets)
+}
+
+fn publish(
+    tag: &str,
+    directory: &Path,
+    assets: &BTreeMap<String, String>,
+    identity: &ReleaseIdentity,
+) -> Result<()> {
+    let ref_path = format!("repos/{}/git/matching-refs/tags/{tag}", identity.repository);
+    let tag_ref = format!("refs/tags/{tag}");
+    let read_tag = || -> Result<Option<Value>> {
+        let output = command_output(Command::new("gh").args(["api", &ref_path]))?;
+        let refs: Vec<Value> = serde_json::from_str(&output)?;
+        Ok(refs
+            .into_iter()
+            .find(|reference| reference["ref"].as_str() == Some(&tag_ref)))
+    };
+    if read_tag()?.is_some() {
+        return Err("The requested release tag already exists".into());
+    }
+    let notes = format!("Release built from {}.", identity.sha);
+    let mut view = Command::new("gh");
+    view.args([
+        "release",
+        "view",
+        tag,
+        "--repo",
+        &identity.repository,
+        "--json",
+        "databaseId,isDraft,targetCommitish,body",
+    ]);
+    let mut release = view.output()?;
+    if !release.status.success() {
+        command_output(Command::new("gh").args([
+            "release",
+            "create",
+            tag,
+            "--repo",
+            &identity.repository,
+            "--target",
+            &identity.sha,
+            "--title",
+            tag,
+            "--notes",
+            &notes,
+            "--draft",
+        ]))?;
+        release = view.output()?;
+    }
+    if !release.status.success() {
+        return Err("Unable to read the release draft".into());
+    }
+    let draft: Value = serde_json::from_slice(&release.stdout)?;
+    if draft["isDraft"].as_bool() != Some(true)
+        || draft["targetCommitish"].as_str() != Some(&identity.sha)
+        || draft["body"].as_str() != Some(&notes)
+    {
+        return Err("The existing release draft is not owned by this exact source revision".into());
+    }
+    let id = draft["databaseId"]
+        .as_u64()
+        .ok_or("GitHub release has no numeric ID")?;
+    let mut command = Command::new("gh");
+    command
+        .args([
+            "release",
+            "upload",
+            tag,
+            "--repo",
+            &identity.repository,
+            "--clobber",
+        ])
+        .args(assets.keys().map(|name| directory.join(name)));
+    command_output(&mut command)?;
+    let remote = command_output(Command::new("gh").args([
+        "api",
+        "--paginate",
+        "--slurp",
+        &format!("repos/{}/releases/{id}/assets", identity.repository),
+    ]))?;
+    let pages: Vec<Vec<Value>> = serde_json::from_str(&remote)?;
+    let mut uploaded = BTreeMap::new();
+    for asset in pages.into_iter().flatten() {
+        let name = asset["name"]
+            .as_str()
+            .ok_or("Uploaded release asset has no name")?;
+        let checksum = asset["digest"]
+            .as_str()
+            .and_then(|digest| digest.strip_prefix("sha256:"))
+            .ok_or("Uploaded release asset has no SHA-256 digest")?;
+        if uploaded
+            .insert(name.to_owned(), checksum.to_owned())
+            .is_some()
+        {
+            return Err("Uploaded assets include duplicate names".into());
+        }
+    }
+    if &uploaded != assets {
+        return Err("Uploaded assets do not match the verified release set".into());
+    }
+    if read_tag()?.is_some() {
+        return Err("The requested release tag appeared during publication".into());
+    }
+    command_output(Command::new("gh").args([
+        "release",
+        "edit",
+        tag,
+        "--repo",
+        &identity.repository,
+        "--draft=false",
+    ]))?;
+    let published = read_tag()?.ok_or("Published release has no tag")?;
+    if published["object"]["type"].as_str() != Some("commit")
+        || published["object"]["sha"].as_str() != Some(&identity.sha)
+    {
+        return Err("Published release tag differs from the attested source commit".into());
+    }
+    Ok(())
+}
+
+fn hash(path: &Path) -> Result<String> {
+    const LIMIT: u64 = 1024 * 1024 * 1024;
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() || metadata.len() > LIMIT {
+        return Err("Expected a regular release file no larger than 1 GiB".into());
+    }
+    let mut digest = Sha256::new();
+    if io::copy(&mut File::open(path)?.take(LIMIT + 1), &mut digest)? > LIMIT {
+        return Err("Release file exceeds 1 GiB".into());
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn command_output(command: &mut Command) -> Result<String> {
+    let output = command.output()?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .to_owned()
+            .into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r_release_plan_accepts_only_matching_stable_tags() {
+        let tags = "v0.9.9\napp20.1.0\nv1.2.3\nv1.3.8-beta.1\nv1.3.4+local\nvbad\n";
+        let first = Version::new(0, 1, 0);
+        assert_eq!(
+            next_version(tags, "v", "patch", first.clone()).unwrap(),
+            Version::new(1, 2, 4)
+        );
+        assert_eq!(
+            next_version(tags, "v", "minor", first.clone()).unwrap(),
+            Version::new(1, 3, 0)
+        );
+        assert_eq!(
+            next_version(tags, "v", "major", first.clone()).unwrap(),
+            Version::new(2, 0, 0)
+        );
+        assert_eq!(
+            next_version(tags, "other", "patch", first.clone()).unwrap(),
+            first
+        );
+    }
+
+    #[test]
+    fn r_package_archive_uses_the_installer_platform_names() {
+        assert_eq!(
+            release_platform("x86_64-unknown-linux-musl").unwrap(),
+            ("Linux", "x86_64", false)
+        );
+        assert_eq!(
+            release_platform("aarch64-unknown-linux-musl").unwrap(),
+            ("Linux", "arm64", false)
+        );
+        assert_eq!(
+            release_platform("aarch64-apple-darwin").unwrap(),
+            ("Darwin", "arm64", false)
+        );
+        assert_eq!(
+            release_platform("x86_64-pc-windows-msvc").unwrap(),
+            ("Windows", "x86_64", true)
+        );
+        assert!(release_platform("wasm32-unknown-unknown").is_err());
+    }
+
+    #[test]
+    fn r_release_accept_refuses_extra_duplicate_and_changed_assets() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let archive = "fixture_Linux_x86_64.tar.gz";
+        fs::write(path.join(archive), "sample").unwrap();
+        let digest = hash(&path.join(archive)).unwrap();
+        let expected = format!("{digest}  {archive}\n");
+        fs::write(path.join(CHECKSUMS), &expected).unwrap();
+        assert_eq!(checked_assets(path).unwrap().len(), 2);
+
+        fs::write(path.join("extra"), "extra").unwrap();
+        assert!(checked_assets(path).is_err());
+        fs::remove_file(path.join("extra")).unwrap();
+
+        fs::write(path.join(CHECKSUMS), expected.repeat(2)).unwrap();
+        assert!(checked_assets(path).is_err());
+        fs::write(path.join(CHECKSUMS), &expected).unwrap();
+
+        fs::write(path.join(archive), "modified").unwrap();
+        assert!(checked_assets(path).is_err());
+    }
+}

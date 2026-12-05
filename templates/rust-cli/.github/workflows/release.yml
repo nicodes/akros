@@ -91,6 +91,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      attestations: read
     steps:
       - uses: actions/checkout@v7
         with:
