@@ -1,17 +1,115 @@
+mod addon;
 mod native;
 
 use crate::Result;
-use akros_config::{read_toml, read_yaml};
+use akros_config::{Pin, Stack, read_toml, read_yaml};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use toml::{Table, Value};
 
 const OLD_SOURCE: &str = "cookbook.toml";
 const OLD_POLICY: &str = ".github/dependency-policy.toml";
 const DEPENDABOT: &str = ".github/dependabot.yml";
+
+pub fn apply_conversion(root: &Path, pin: &Pin) -> Result<Vec<PathBuf>> {
+    let plan = inspect_conversion(root)?;
+    if plan["stack"] != "godot-addon" {
+        return Err("Applying the conversion currently requires the Godot add-on stack".into());
+    }
+    let source = read_toml(root, OLD_SOURCE)?;
+    let source = source
+        .as_table()
+        .ok_or("Expected a Cookbook manifest table")?;
+    let generated = plan["generated_workflows"]
+        .as_array()
+        .ok_or("Missing generated workflow inventory")?;
+    for path in generated {
+        if !matches!(
+            path.as_str(),
+            Some(
+                ".github/workflows/build-and-test.yml"
+                    | ".github/workflows/dependency-policy.yml"
+                    | ".github/workflows/release.yml"
+            )
+        ) {
+            return Err(format!("Conversion has no mapping for {path}").into());
+        }
+    }
+    let replacement = addon::render(root, source, &plan, pin)?;
+    let mut changes = Vec::new();
+    for (path, contents) in replacement {
+        let previous = crate::read_existing(root, path)?;
+        let generated_workflow = generated.iter().any(|value| value == path);
+        if previous.is_some() && !matches!(path, "mise.toml" | DEPENDABOT) && !generated_workflow {
+            return Err(
+                format!("Conversion would overwrite the repository-owned file {path}").into(),
+            );
+        }
+        changes.push(crate::Change {
+            path: root.join(path),
+            previous,
+            contents: Some(contents),
+        });
+    }
+    for path in [
+        OLD_SOURCE,
+        OLD_POLICY,
+        ".github/workflows/build-and-test.yml",
+        ".github/workflows/dependency-policy.yml",
+    ] {
+        if path.ends_with(".yml") && !generated.iter().any(|workflow| workflow == path) {
+            continue;
+        }
+        changes.push(crate::Change {
+            path: root.join(path),
+            previous: crate::read_existing(root, path)?,
+            contents: None,
+        });
+    }
+    if let Some(previous) = crate::read_existing(root, ".gitattributes")? {
+        let original = std::str::from_utf8(&previous.contents)?;
+        let attributes = remove_generated(original, "SOURCE ATTRIBUTES")?;
+        if attributes != original {
+            changes.push(crate::Change {
+                path: root.join(".gitattributes"),
+                contents: (!attributes.trim().is_empty()).then_some(attributes),
+                previous: Some(previous),
+            });
+        }
+    }
+    crate::apply(changes)
+}
+
+fn remove_generated(source: &str, name: &str) -> Result<String> {
+    let begin = format!("# BEGIN GENERATED COOKBOOK {name} v1");
+    let end = format!("# END GENERATED COOKBOOK {name} v1");
+    let mut inside = false;
+    let mut found = false;
+    let mut kept = String::new();
+    for line in source.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == begin {
+            if found {
+                return Err(format!("Repeated generated Cookbook {name} block").into());
+            }
+            inside = true;
+            found = true;
+        } else if line.trim_end_matches(['\r', '\n']) == end {
+            if !inside {
+                return Err(format!("Unexpected end of generated Cookbook {name} block").into());
+            }
+            inside = false;
+        } else if !inside {
+            kept.push_str(line);
+        }
+    }
+    if inside {
+        return Err(format!("Unclosed generated Cookbook {name} block").into());
+    }
+    Ok(kept)
+}
 
 pub fn inspect_conversion(root: &Path) -> Result<Json> {
     let source = read_toml(root, OLD_SOURCE)?;

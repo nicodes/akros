@@ -6,6 +6,7 @@ mod godot;
 mod publication;
 mod reconciliation;
 mod runtime;
+mod runtime_inputs;
 
 use std::env;
 use std::process::ExitCode;
@@ -21,6 +22,7 @@ Commands:
   package   Archive a built application
   release   Plan, verify, or publish an application release
   godot     Validate native Godot tests and select suites for a shard
+  runtime-inputs  Prepare application runtime files from a manifest
   help      Show available commands
   version   Show the installed version";
 
@@ -30,6 +32,9 @@ fn main() -> ExitCode {
         return result;
     }
     match arguments.as_slice() {
+        [command, manifest] if command == "runtime-inputs" => {
+            return enrollment::finish(runtime_inputs::run(manifest));
+        }
         [command, rest @ ..] if command == "clean" => {
             return enrollment::finish(clean::run(rest));
         }

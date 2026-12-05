@@ -34,3 +34,7 @@ Verify a built add-on against its checksum and the current checkout's `package.f
 ```sh
 akros package --verify-addon dist/@owner_package.zip
 ```
+
+## Migration
+
+Use `akros init --from-cookbook` to inspect a conversion plan. For a supported flat Godot add-on, `akros init --from-cookbook --yes` replaces the generated configuration. Run `mise lock` afterwards to lock the tool versions, then run setup, build, and the repository checks.
