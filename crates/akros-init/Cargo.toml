@@ -1,0 +1,16 @@
+[package]
+name = "akros-init"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+publish = false
+
+[dependencies]
+akros-config = { version = "0.0.0", path = "../akros-config" }
+serde_json = "1"
+tempfile = "3"
+toml_edit = "0.25"
+
+[dev-dependencies]
+akros-check = { version = "0.0.0", path = "../akros-check" }

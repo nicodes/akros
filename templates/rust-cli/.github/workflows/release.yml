@@ -1,0 +1,108 @@
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version increment
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  identity:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.identity.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: ./.akros
+        with:
+          task: binary-only
+      - id: identity
+        run: akros release plan --tag-prefix v --bump "$BUMP"
+        env:
+          BUMP: ${{ inputs.bump }}
+
+  native:
+    needs: identity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+        with:
+          cache: cargo
+      - run: mise run setup
+      - run: mise run build
+      - run: akros package --tag "$TAG" --output release-dist
+        env:
+          TAG: ${{ needs.identity.outputs.tag }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: release-dist/*
+          if-no-files-found: error
+
+  accept:
+    needs: [identity, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: release-dist
+      - uses: ./.akros
+        with:
+          task: attest
+          subject-path: release-dist/*
+      - run: akros release accept --tag "$TAG" --assets release-dist
+        env:
+          TAG: ${{ needs.identity.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+
+  publish:
+    needs: [identity, accept]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+        with:
+          task: binary-only
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: release-dist
+      - run: akros release publish --tag "$TAG" --assets release-dist
+        env:
+          TAG: ${{ needs.identity.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}

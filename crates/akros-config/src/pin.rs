@@ -11,6 +11,16 @@ pub struct Pin {
 }
 
 impl Pin {
+    pub fn from_release(sha: &str, tag: ReleaseTag) -> Result<Self, Error> {
+        if !is_commit(sha) {
+            return Err(Error::new(PIN_PATH, "expected a 40-character commit SHA"));
+        }
+        Ok(Self {
+            sha: sha.to_owned(),
+            tag,
+        })
+    }
+
     pub fn load(root: &Path) -> Result<Self, Error> {
         Self::parse(&read_text(root, PIN_PATH)?)
     }

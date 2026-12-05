@@ -1,0 +1,44 @@
+[tools]
+"github:nicodes/akros" = "@AKROS_VERSION@"
+gh = "2.83.0"
+rust = { version = "1.94.0", profile = "minimal", components = ["clippy", "rustfmt"] }
+"aqua:rustsec/rustsec/cargo-audit" = "0.23.0"
+
+[settings]
+task.run_auto_install = false
+
+[tasks.help]
+description = "List implemented commands"
+run = "printf '%s\\n' 'mise run setup  Prepare pinned tools and dependencies' 'mise run fmt    Apply formatting' 'mise run build  Compile, package and validate outputs' 'mise run test   Run implemented test groups without building' 'mise run clean  Remove declared outputs; preserve retained data'"
+
+[tasks.setup]
+description = "Prepare pinned tools and dependencies"
+run = ["mise install", "cargo fetch --locked", "akros --fetch"]
+
+[tasks.fmt]
+description = "Apply formatting"
+run = "cargo fmt --all"
+
+[tasks.build]
+description = "Compile, package and validate outputs"
+run = "cargo build --locked --release --workspace"
+
+[tasks.test]
+description = "Run implemented test groups without building"
+depends = ["test:lint", "test:unit", "test:security"]
+
+[tasks."test:lint"]
+description = "Check formatting, code and configuration"
+run = ["cargo fmt --all --check", "cargo clippy --locked --workspace --all-targets -- -D warnings", "akros check"]
+
+[tasks."test:unit"]
+description = "Run isolated behavior tests"
+run = "cargo test --locked --workspace"
+
+[tasks."test:security"]
+description = "Run applicable security checks"
+run = "cargo audit"
+
+[tasks.clean]
+description = "Remove declared outputs; preserve retained data"
+run = "cargo clean"
