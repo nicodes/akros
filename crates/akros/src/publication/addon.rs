@@ -289,6 +289,7 @@ mod tests {
         fs::create_dir(root.join("addon")).unwrap();
         let version = Version::new(0, 0, 1);
         let plugin = root.join("addon/plugin.cfg");
+        assert!(check_version(root, &version).is_err());
         fs::write(&plugin, "[plugin]\nversion=\"0.0.1\"\n").unwrap();
         assert!(check_version(root, &version).is_ok());
         fs::write(&plugin, "[plugin]\nversion=\"0.0.1+local\"\n").unwrap();
