@@ -3,10 +3,25 @@
 use std::env;
 use std::process::ExitCode;
 
-const HELP: &str = "Usage: akros <command>\n\nCommands:\n  help     Show available commands\n  version  Show the installed version";
+const HELP: &str = "Usage: akros <command>\n\nCommands:\n  check    Check the current repository\n  help     Show available commands\n  version  Show the installed version";
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
+    match arguments.as_slice() {
+        [command] if command == "check" => return check(false),
+        [command, flag, value] if command == "check" && flag == "--format" && value == "github" => {
+            return check(true);
+        }
+        [command, flag, value] if command == "check" && flag == "--explain" => {
+            if let Some(explanation) = value.to_str().and_then(akros_check::explain) {
+                println!("{}: {explanation}", value.to_string_lossy());
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("error: unknown check rule {}", value.to_string_lossy());
+            return ExitCode::from(64);
+        }
+        _ => {}
+    }
     let command = match arguments.as_slice() {
         [] => Some("help"),
         [argument] => argument.to_str(),
@@ -25,4 +40,30 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+fn check(github: bool) -> ExitCode {
+    let findings = env::current_dir()
+        .map_err(|error| error.to_string())
+        .and_then(|path| {
+            let root = akros_check::find_root(&path)
+                .ok_or_else(|| "No akros.toml found in this directory or its parents".to_owned())?;
+            akros_check::check(root).map_err(|error| error.to_string())
+        });
+    match findings {
+        Ok(findings) => {
+            for finding in &findings {
+                if github {
+                    println!("{}", finding.annotation());
+                } else {
+                    println!("{finding}");
+                }
+            }
+            ExitCode::from(u8::from(!findings.is_empty()))
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
