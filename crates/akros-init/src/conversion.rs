@@ -122,10 +122,11 @@ pub fn inspect_conversion(root: &Path) -> Result<Json> {
         Vec::new()
     };
     let test_commands = native::test_commands(root, source.get("tests"))?;
+    let named_cargo_tests = named_cargo_tests(root, source.get("components"))?;
     Ok(json!({
         "stack": stack, "generated_workflows": generated, "app_workflows": owned,
         "dependabot": ecosystems, "cargo_argv": cargo, "node_commands": node_commands,
-        "test_commands": test_commands,
+        "test_commands": test_commands, "named_cargo_tests": named_cargo_tests,
         "merge": {
             "mode": mode, "required_checks": required,
             "max_group_size": policy.get("max_group_size").and_then(Value::as_integer).unwrap_or(10),
@@ -133,6 +134,105 @@ pub fn inspect_conversion(root: &Path) -> Result<Json> {
             "managed": strings(policy, "managed_dependencies")?,
         },
     }))
+}
+
+fn named_cargo_tests(root: &Path, components: Option<&Value>) -> Result<Vec<Json>> {
+    let Some(components) = components else {
+        return Ok(Vec::new());
+    };
+    let Some(tests) = components.get("rust_tests") else {
+        return Ok(Vec::new());
+    };
+    let tests = tests
+        .as_array()
+        .filter(|tests| tests.len() <= 128)
+        .ok_or("components.rust_tests must be an array of up to 128 checks")?;
+    let cargo = components
+        .get("rust")
+        .and_then(Value::as_array)
+        .ok_or("Named tests require Cargo components")?;
+    let mut names = std::collections::BTreeSet::new();
+    let mut output = Vec::new();
+    for test in tests {
+        let test = test.as_table().ok_or("Expected a named Cargo test table")?;
+        if let Some(key) = test.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "name"
+                    | "component"
+                    | "manifest"
+                    | "selectors"
+                    | "roles"
+                    | "platforms"
+                    | "suite"
+                    | "dependency_context"
+                    | "reuse_native_build"
+            )
+        }) {
+            return Err(format!("Unsupported named Cargo test key {key}").into());
+        }
+        let name = text(test, "name")?.ok_or("Expected a named Cargo test label")?;
+        if name.len() > 64
+            || !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            || !name
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+            || !names.insert(name)
+        {
+            return Err("Named Cargo check labels must be unique, lowercase names".into());
+        }
+        let suite = text(test, "suite")?.unwrap_or("unit");
+        let context = text(test, "dependency_context")?.unwrap_or("role");
+        let reuse_native_build = boolean(test, "reuse_native_build")?.unwrap_or(false);
+        if !matches!(suite, "unit" | "build")
+            || !matches!(context, "none" | "role")
+            || (reuse_native_build && suite != "build")
+        {
+            return Err(format!("Unsupported coverage or dependency context for {name}").into());
+        }
+        let selected = text(test, "component")?;
+        let manifest = text(test, "manifest")?.unwrap_or("Cargo.toml");
+        let mut candidates = cargo
+            .iter()
+            .filter_map(Value::as_table)
+            .filter(|candidate| match selected {
+                Some(selected) => candidate.get("name").and_then(Value::as_str) == Some(selected),
+                None => {
+                    candidate
+                        .get("manifest")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Cargo.toml")
+                        == manifest
+                }
+            });
+        let candidate = candidates
+            .next()
+            .filter(|_| candidates.next().is_none())
+            .ok_or_else(|| format!("Named test {name} must select one Cargo component"))?;
+        let mut selectors = candidate
+            .get("test")
+            .and_then(Value::as_table)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(declared) = test.get("selectors") {
+            selectors.extend(
+                declared
+                    .as_table()
+                    .ok_or("Cargo test selectors must be a table")?
+                    .clone(),
+            );
+        }
+        let mut component = candidate.clone();
+        component.insert("test".into(), Value::Table(selectors));
+        let argv = cargo_command(root, &component, "unit")?
+            .ok_or_else(|| format!("Named Cargo check {name} is disabled"))?;
+        output.push(json!({
+            "name": name, "suite": suite, "argv": argv, "roles": strings(test, "roles")?,
+            "platforms": strings(test, "platforms")?, "dependency_context": context,
+            "reuse_native_build": reuse_native_build,
+        }));
+    }
+    Ok(output)
 }
 
 fn npm_commands(root: &Path, package: &Table) -> Result<Json> {
