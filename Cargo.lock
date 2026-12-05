@@ -26,6 +26,7 @@ dependencies = [
  "akros-init",
  "akros-merge",
  "flate2",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

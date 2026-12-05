@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 
 mod enrollment;
+mod publication;
 mod reconciliation;
 mod runtime;
 
 use std::env;
 use std::process::ExitCode;
 
-const HELP: &str = "Usage: akros <command>\n\nCommands:\n  check     Check the current repository\n  init      Scaffold an app with --stack rust-cli\n  template  Display a current stack template\n  help      Show available commands\n  version   Show the installed version";
+const HELP: &str = "Usage: akros <command>\n\nCommands:\n  check     Check the current repository\n  init      Scaffold an app with --stack rust-cli\n  template  Display a current stack template\n  merge     Check or reconcile dependency updates\n  package   Archive a built application\n  release   Plan, verify, or publish an application release\n  help      Show available commands\n  version   Show the installed version";
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
@@ -17,6 +18,12 @@ fn main() -> ExitCode {
     match arguments.as_slice() {
         [command, rest @ ..] if command == "merge" => {
             return enrollment::finish(reconciliation::run(rest));
+        }
+        [command, rest @ ..] if command == "package" => {
+            return enrollment::finish(publication::package(rest));
+        }
+        [command, rest @ ..] if command == "release" => {
+            return enrollment::finish(publication::release(rest));
         }
         [command, rest @ ..] if command == "init" => {
             return enrollment::finish(enrollment::initialize(rest));
