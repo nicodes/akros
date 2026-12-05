@@ -1,0 +1,56 @@
+[tools]
+rust = { version = "1.94.0", profile = "minimal", components = ["clippy", "rustfmt"] }
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
+"aqua:rustsec/rustsec/cargo-audit" = "0.23.0"
+cargo-deny = "0.22.3"
+gitleaks = "8.30.1"
+
+[settings]
+task.run_auto_install = false
+
+[tasks.help]
+description = "List implemented commands"
+run = "printf '%s\\n' 'mise run setup  Prepare pinned tools and dependencies' 'mise run fmt    Apply formatting' 'mise run build  Compile, package and validate outputs' 'mise run test   Run implemented test groups without building' 'mise run clean  Remove declared outputs; preserve retained data'"
+
+[tasks.setup]
+description = "Prepare pinned tools and dependencies"
+run = ["mise install", "cargo fetch --locked"]
+
+[tasks.fmt]
+description = "Apply formatting"
+run = "cargo fmt --all"
+
+[tasks.build]
+description = "Compile, package and validate outputs"
+run = ["cargo build --locked --release --workspace", "target/release/akros version"]
+
+[tasks.test]
+description = "Run implemented test groups without building"
+depends = ["test:lint", "test:unit", "test:security"]
+
+[tasks."test:lint"]
+description = "Check formatting, code and configuration"
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --locked --workspace --all-targets -- -D warnings",
+  "actionlint",
+  "shellcheck tests/cli.sh",
+  "python3 tests/public_references.py",
+]
+
+[tasks."test:unit"]
+description = "Run isolated behavior tests"
+run = "bash tests/cli.sh"
+
+[tasks."test:security"]
+description = "Run applicable security checks"
+run = [
+  "cargo audit",
+  "cargo deny --locked check",
+  "gitleaks dir --redact --no-banner --max-target-megabytes=4 .",
+]
+
+[tasks.clean]
+description = "Remove declared outputs; preserve retained data"
+run = "cargo clean"

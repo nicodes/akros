@@ -1,0 +1,9 @@
+[package]
+name = "akros"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+description = "Scaffold and check repository build, test, and release configuration"
+repository = "https://github.com/nicodes/akros"
+publish = false
