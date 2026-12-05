@@ -1,0 +1,57 @@
+name: Akros app setup
+description: Install the pinned Akros release and prepare the caller's locked tools
+inputs:
+  task:
+    description: Setup, binary-only, or attest mode
+    default: setup
+  cache:
+    description: Space-separated caches for the app
+    default: ""
+  subject-path:
+    description: Files to attest in attest mode
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Validate requested mode
+      shell: bash
+      env:
+        AKROS_TASK: ${{ inputs.task }}
+        AKROS_SUBJECT_PATH: ${{ inputs.subject-path }}
+      run: |
+        case "$AKROS_TASK" in
+          setup|binary-only) ;;
+          attest) [[ -n "$AKROS_SUBJECT_PATH" ]] ;;
+          *) printf 'Unknown Akros action mode %s\n' "$AKROS_TASK" >&2; exit 64 ;;
+        esac
+    - name: Install the pinned Akros binary
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        AKROS_ACTION_REF: ${{ github.action_ref }}
+      run: bash "$GITHUB_ACTION_PATH/bootstrap.sh"
+    - name: Prepare app tools
+      if: inputs.task == 'setup'
+      uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db
+      with:
+        version: '2026.9.12'
+        cache: false
+      env:
+        MISE_AUTO_INSTALL: 'false'
+        MISE_EXEC_AUTO_INSTALL: 'false'
+        MISE_TASK_RUN_AUTO_INSTALL: 'false'
+    - name: Cache Cargo downloads
+      if: inputs.task == 'setup' && contains(format(' {0} ', inputs.cache), ' cargo ')
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/index
+          ~/.cargo/git/db
+        key: akros-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '**/Cargo.lock') }}
+    - name: Attest the caller's assets
+      if: inputs.task == 'attest'
+      uses: actions/attest@v4
+      with:
+        subject-path: ${{ inputs.subject-path }}
+        create-storage-record: false

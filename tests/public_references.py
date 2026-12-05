@@ -14,8 +14,9 @@ REFERENCES = (
     re.compile(rb"\b((?:nicodes|aviorstudio|anser-web|astrylogical|kiwidating)/[a-z0-9_.-]+)", re.I),
 )
 PUBLIC = {
-    b"actions/checkout",
     b"actions/attest",
+    b"actions/cache",
+    b"actions/checkout",
     b"actions/download-artifact",
     b"actions/setup-python",
     b"actions/upload-artifact",

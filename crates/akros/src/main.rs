@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod enrollment;
+mod runtime;
 
 use std::env;
 use std::process::ExitCode;
@@ -9,6 +10,9 @@ const HELP: &str = "Usage: akros <command>\n\nCommands:\n  check     Check the c
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
+    if let Some(result) = runtime::dispatch(&arguments) {
+        return result;
+    }
     match arguments.as_slice() {
         [command, rest @ ..] if command == "init" => {
             return enrollment::finish(enrollment::initialize(rest));
@@ -39,12 +43,7 @@ fn main() -> ExitCode {
     match command {
         Some("help" | "--help" | "-h") => println!("{HELP}"),
         Some("version" | "--version" | "-V") => {
-            let version = option_env!("AKROS_RELEASE_TAG").unwrap_or(env!("CARGO_PKG_VERSION"));
-            if let Some(commit) = option_env!("AKROS_BUILD_SHA") {
-                println!("akros {version} ({commit})");
-            } else {
-                println!("akros {version}");
-            }
+            runtime::print_version();
         }
         _ => {
             eprintln!("error: expected one command\n\n{HELP}");
