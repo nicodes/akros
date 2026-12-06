@@ -3,6 +3,7 @@
     if: github.ref == 'refs/heads/main' && (inputs['retry-tag'] != '' || inputs['retry-sha256'] != '')
     runs-on: ubuntu-24.04
     timeout-minutes: @PUBLISH_TIMEOUT@
+@PUBLICATION_ENV@
     permissions:
       contents: read
     steps:

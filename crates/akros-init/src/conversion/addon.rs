@@ -36,6 +36,7 @@ pub(super) fn render(
             "clean",
             "tests",
             "components",
+            "artifacts",
             "publication",
         ],
         "manifest",
@@ -74,6 +75,9 @@ pub(super) fn render(
             "mode",
             "registry_auth",
             "retry",
+            "environment",
+            "assets",
+            "evidence_assets",
         ],
         "publication",
     )?;
@@ -90,6 +94,74 @@ pub(super) fn render(
     let validation_timeout = timeout(publication, "validation_timeout", 20)?;
     let publish_timeout = timeout(publication, "publish_timeout", 10)?;
     check_registry_workflow(root)?;
+    let environment = text(publication, "environment")?.unwrap_or_default();
+    let environment = if environment.is_empty() {
+        String::new()
+    } else if environment.len() <= 64 && token(environment) {
+        format!("    environment: '{}'", environment)
+    } else {
+        return Err("Expected a literal release environment name".into());
+    };
+    let assets = if publication.contains_key("assets") {
+        strings(publication, "assets")?
+    } else {
+        vec!["archive", "checksum"]
+    };
+    if !assets.contains(&"archive")
+        || assets
+            .iter()
+            .any(|name| !matches!(*name, "archive" | "checksum"))
+        || assets
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != assets.len()
+    {
+        return Err("Flat add-on release assets must select the ZIP and optional checksum".into());
+    }
+    let evidence = strings(publication, "evidence_assets")?;
+    if manifest.contains_key("artifacts") {
+        let artifacts = section(manifest, "artifacts")?;
+        supported(artifacts, &["evidence_paths"], "artifacts")?;
+        if strings(artifacts, "evidence_paths")?
+            .iter()
+            .any(|name| !evidence.contains(name))
+        {
+            return Err(
+                "The converter requires a release role for each declared evidence file".into(),
+            );
+        }
+    }
+    let mut names = Vec::new();
+    for path in &evidence {
+        let name = path
+            .strip_prefix("dist/")
+            .ok_or("Release evidence must be in dist")?;
+        if !token(name) || name == "checksums.txt" || names.contains(&name) {
+            return Err("Release evidence must have distinct safe basenames".into());
+        }
+        names.push(name);
+    }
+    if names.len() > 32 {
+        return Err("An add-on release can have at most 32 evidence files".into());
+    }
+    let mut publish_args = String::new();
+    let mut files = evidence;
+    let mut checksum_step = String::new();
+    let checksum = format!("{archive}.sha256");
+    if assets.contains(&"checksum") {
+        checksum_step = format!("      - run: cp -- dist/checksums.txt {}", shell(&checksum));
+        publish_args.push_str(" --addon-checksum true");
+        files.push(&checksum);
+    }
+    if !names.is_empty() {
+        publish_args.push_str(&format!(" --evidence-assets {}", shell(&names.join(","))));
+    }
+    let release_files = files
+        .iter()
+        .map(|name| format!("            {name}"))
+        .collect::<Vec<_>>()
+        .join("\n");
 
     let ci = section(manifest, "ci")?;
     supported(ci, &["single_job", "timeout_minutes"], "ci")?;
@@ -128,6 +200,10 @@ pub(super) fn render(
         )
         .replace("@RETRY_JOB@", if retry { REGISTRY_RETRY } else { "" })
         .replace("@REGISTRY_RETRY_SHA@", REGISTRY_RETRY_SHA)
+        .replace("@PUBLICATION_ENV@", &environment)
+        .replace("@ADDON_COMPANION_STEP@", &checksum_step)
+        .replace("@ADDON_RELEASE_FILES@", &release_files)
+        .replace("@ADDON_PUBLISH_ARGS@", &publish_args)
         .replace("@TAG_PREFIX@", prefix)
         .replace("@VALIDATION_TIMEOUT@", &validation_timeout.to_string())
         .replace("@PUBLISH_TIMEOUT@", &publish_timeout.to_string())

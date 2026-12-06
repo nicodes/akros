@@ -29,6 +29,8 @@ akros godot test --project . --script tests/serialization.gd --timeout 60 \
   --sentinel TEST_FAILURES:0 --assertions-regex '^TEST_ASSERTIONS_REACHED:([1-9][0-9]*)$'
 ```
 
+Use `akros godot suite` with a project, test directory, and `--sentinel-prefix` to require every `*_test.gd` in that directory to pass.
+
 Verify a built add-on against its checksum and the current checkout's `package.files` and `addon/` contents.
 
 ```sh

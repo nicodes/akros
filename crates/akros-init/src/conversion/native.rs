@@ -92,7 +92,8 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
     let program = root.join(source).canonicalize()?;
     let directory = root.join(cwd).canonicalize()?;
     if !program.starts_with(root)
-        || !(program.is_file() || runner == "python-unittest" && program.is_dir())
+        || !(program.is_file()
+            || matches!(runner, "python-unittest" | "godot-suite") && program.is_dir())
         || !directory.starts_with(root)
         || !directory.is_dir()
     {
@@ -105,7 +106,7 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
             .as_integer()
             .filter(|value| (1..=3600).contains(value))
             .ok_or("Test timeout must be a whole number between 1 and 3600 seconds")?,
-        None if runner == "godot" => 30,
+        None if matches!(runner, "godot" | "godot-suite") => 30,
         None => 300,
     };
     let arguments = strings(entry, "args")?;
@@ -152,40 +153,35 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
         "node-test" if !entry.contains_key("sentinel") && !entry.contains_key("policy") => {
             vec!["node".to_owned(), "--test".to_owned(), path.to_owned()]
         }
+        "godot-suite"
+            if program.is_dir() && arguments.is_empty() && !entry.contains_key("policy") =>
+        {
+            if !program.starts_with(directory) {
+                return Err("Godot suite must stay inside its project directory".into());
+            }
+            let prefix = text(entry, "sentinel")?
+                .filter(|value| !value.is_empty() && !value.contains(['\n', '\r']))
+                .ok_or("Expected a Godot suite's exact sentinel prefix")?;
+            [
+                "akros",
+                "godot",
+                "suite",
+                "--project",
+                ".",
+                "--directory",
+                path,
+                "--sentinel-prefix",
+                prefix,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+        }
         "godot" => {
             if !program.starts_with(directory) {
                 return Err("Godot scripts must stay inside their project directory".into());
             }
-            let sentinel = text(entry, "sentinel")?
-                .filter(|value| !value.is_empty() && !value.contains(['\n', '\r']))
-                .ok_or("Expected an exact Godot test sentinel")?;
-            let mut argv = vec![
-                "akros",
-                "godot",
-                "test",
-                "--project",
-                ".",
-                "--script",
-                path,
-                "--sentinel",
-                sentinel,
-            ];
-            if let Some(policy) = entry.get("policy") {
-                let policy = policy
-                    .as_table()
-                    .ok_or("Expected a Godot test policy table")?;
-                if policy.keys().any(|key| key != "assertions_regex") {
-                    return Err("Unsupported Godot assertion policy".into());
-                }
-                if let Some(pattern) = text(policy, "assertions_regex")? {
-                    if pattern.len() > 1024 || !pattern.starts_with('^') || !pattern.ends_with('$')
-                    {
-                        return Err("Expected a bounded anchored Godot assertion expression".into());
-                    }
-                    argv.extend(["--assertions-regex", pattern]);
-                }
-            }
-            argv.into_iter().map(str::to_owned).collect::<Vec<_>>()
+            godot_test(entry, path)?
         }
         "bash" | "python" | "node" | "bun"
             if !entry.contains_key("sentinel") && !entry.contains_key("policy") =>
@@ -199,7 +195,7 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
         }
         _ => return Err(format!("Unsupported native test runner or policy for {runner}").into()),
     };
-    if runner == "godot" {
+    if matches!(runner, "godot" | "godot-suite") {
         argv.extend(["--timeout".to_owned(), timeout.to_string()]);
         if !arguments.is_empty() {
             argv.push("--".to_owned());
@@ -207,6 +203,85 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
     }
     argv.extend(arguments.into_iter().map(str::to_owned));
     Ok(json!({"argv": argv, "source": source, "cwd": cwd, "timeout_seconds": timeout}))
+}
+
+fn godot_test(entry: &Table, path: &str) -> Result<Vec<String>> {
+    let empty = Table::new();
+    let policy = entry
+        .get("policy")
+        .map(|value| value.as_table().ok_or("Expected a Godot test policy table"))
+        .transpose()?
+        .unwrap_or(&empty);
+    if policy.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "assertions_regex"
+                | "sentinel_regex"
+                | "editor"
+                | "allow_errors"
+                | "allow_error_version"
+                | "audio_driver"
+        )
+    }) {
+        return Err("Unsupported Godot assertion policy".into());
+    }
+    let mut args = vec!["akros", "godot", "test", "--project", ".", "--script", path];
+    match (text(entry, "sentinel")?, text(policy, "sentinel_regex")?) {
+        (Some(text), None) if !text.is_empty() && !text.contains(['\n', '\r']) => {
+            args.extend(["--sentinel", text])
+        }
+        (None, Some(pattern)) => args.extend(["--sentinel-regex", godot_pattern(pattern)?]),
+        _ => return Err("Expected one literal or positively counted Godot sentinel".into()),
+    }
+    if let Some(pattern) = text(policy, "assertions_regex")? {
+        args.extend(["--assertions-regex", godot_pattern(pattern)?]);
+    }
+    let editor = super::boolean(policy, "editor")?.unwrap_or(false);
+    if editor {
+        args.extend(["--editor", "true"]);
+    }
+    if let Some(driver) = text(policy, "audio_driver")? {
+        if driver.is_empty() || driver.len() > 64 || driver.chars().any(char::is_control) {
+            return Err("Expected a single literal Godot audio driver".into());
+        }
+        args.extend(["--audio-driver", driver]);
+    }
+    let mut args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+    match (
+        policy.get("allow_errors"),
+        text(policy, "allow_error_version")?,
+    ) {
+        (Some(_), Some(version)) if editor => {
+            let lines = strings(policy, "allow_errors")?;
+            if !(1..=16).contains(&lines.len())
+                || lines
+                    .iter()
+                    .any(|line| !line.starts_with("^ERROR: ") || godot_pattern(line).is_err())
+            {
+                return Err(
+                    "Editor diagnostic policy requires anchored exact error patterns".into(),
+                );
+            }
+            args.extend([
+                "--allow-error-policy".to_owned(),
+                json!({"version": version, "lines": lines}).to_string(),
+            ]);
+        }
+        (None, None) => (),
+        _ => return Err("Editor diagnostics require a reviewed version and error list".into()),
+    }
+    Ok(args)
+}
+
+fn godot_pattern(value: &str) -> Result<&str> {
+    if value.len() > 1024
+        || !value.starts_with('^')
+        || !value.ends_with('$')
+        || value.contains(['\n', '\r'])
+    {
+        return Err("Expected a bounded anchored Godot assertion expression".into());
+    }
+    Ok(value)
 }
 
 fn path_from(directory: &Path, program: &Path) -> PathBuf {
