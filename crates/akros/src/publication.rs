@@ -36,6 +36,7 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
             "--output",
             "--binary",
             "--target",
+            "--archive-files",
             "--addon",
             "--script-uids",
         ],
@@ -43,8 +44,13 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
     token(required(&options, "--tag")?)?;
     let output = PathBuf::from(required(&options, "--output")?);
     if let Some(name) = options.get("--addon") {
-        if options.contains_key("--binary") || options.contains_key("--target") {
-            return Err("An addon archive cannot select a Rust binary or target".into());
+        if ["--binary", "--target", "--archive-files"]
+            .iter()
+            .any(|flag| options.contains_key(*flag))
+        {
+            return Err(
+                "An addon archive uses its package manifest for contents and targets".into(),
+            );
         }
         let uids = options
             .get("--script-uids")
@@ -96,13 +102,18 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
         )
         .into());
     }
+    let documents = archive_files(
+        &env::current_dir()?.canonicalize()?,
+        options.get("--archive-files").map(String::as_str),
+        &executable,
+    )?;
     fs::create_dir_all(&output)?;
     let filename = format!(
         "{name}_{platform}_{arch}.{}",
         if windows { "zip" } else { "tar.gz" }
     );
     let staged = tempfile::NamedTempFile::new_in(&output)?;
-    archive(staged.reopen()?, &source, &executable, windows)?;
+    archive(staged.reopen()?, &source, &executable, windows, &documents)?;
     let digest = hash(staged.path())?;
     let mut assets = BTreeMap::from([(filename.clone(), digest)]);
     let installer = Path::new("install.sh");
@@ -257,17 +268,56 @@ fn release_platform(target: &str) -> Result<(&'static str, &'static str, bool)> 
     }
 }
 
-fn archive(output: File, binary: &Path, executable: &str, windows: bool) -> Result<()> {
-    let mut files = vec![(binary, executable, 0o755)];
-    for name in ["LICENSE", "README.md"] {
-        let path = Path::new(name);
-        if path.is_file() {
-            if !path.symlink_metadata()?.is_file() {
-                return Err(format!("Expected a regular release file at {name}").into());
-            }
-            files.push((path, name, 0o644));
+fn archive_files(
+    root: &Path,
+    specification: Option<&str>,
+    executable: &str,
+) -> Result<Vec<(PathBuf, String)>> {
+    let mut names = BTreeSet::from([executable]);
+    let mut files = Vec::new();
+    for entry in specification.unwrap_or("LICENSE,README.md").split(',') {
+        let (name, filename) = entry.split_once('=').unwrap_or((entry, entry));
+        token(name)?;
+        if filename.contains(['\\', ':', '\n', '\r', '\0'])
+            || filename
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err("Archive file sources must be repository-relative paths".into());
         }
+        if !names.insert(name) {
+            return Err(format!("Duplicate archive filename {name}").into());
+        }
+        let path = root.join(filename);
+        if specification.is_none() && !path.try_exists()? {
+            continue;
+        }
+        let metadata = path
+            .symlink_metadata()
+            .map_err(|error| format!("{filename}: {error}"))?;
+        if !metadata.is_file() || !path.canonicalize()?.starts_with(root) {
+            return Err(format!(
+                "Expected a regular release file inside the checkout at {filename}"
+            )
+            .into());
+        }
+        files.push((path, name.to_owned()));
     }
+    Ok(files)
+}
+
+fn archive(
+    output: File,
+    binary: &Path,
+    executable: &str,
+    windows: bool,
+    documents: &[(PathBuf, String)],
+) -> Result<()> {
+    let files = std::iter::once((binary, executable, 0o755)).chain(
+        documents
+            .iter()
+            .map(|(path, name)| (path.as_path(), name.as_str(), 0o644)),
+    );
     if windows {
         let mut archive = zip::ZipWriter::new(output);
         for (path, name, permissions) in files {
@@ -654,6 +704,56 @@ mod tests {
             ("Windows", "x86_64", true)
         );
         assert!(release_platform("wasm32-unknown-unknown").is_err());
+    }
+
+    #[test]
+    fn r_package_archive_uses_declared_notice_names_and_bytes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        fs::create_dir(root.join("vendor")).unwrap();
+        fs::write(root.join("vendor/NOTICE"), "Example license notice\n").unwrap();
+        fs::write(root.join("README.md"), "# Example\n").unwrap();
+        let executable = root.join("fixture");
+        fs::write(&executable, "executable fixture\n").unwrap();
+
+        let files = archive_files(
+            &root,
+            Some("README.md,licenses.txt=vendor/NOTICE"),
+            "fixture",
+        )
+        .unwrap();
+        let package = tempfile::tempfile().unwrap();
+        archive(
+            package.try_clone().unwrap(),
+            &executable,
+            "fixture",
+            false,
+            &files,
+        )
+        .unwrap();
+        let mut package = package;
+        use std::io::{Seek, SeekFrom};
+        package.seek(SeekFrom::Start(0)).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(package));
+        let entries = archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let mut entry = entry.unwrap();
+                let path = entry.path().unwrap().into_owned();
+                let mut body = String::new();
+                entry.read_to_string(&mut body).unwrap();
+                (path, body)
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[Path::new("licenses.txt")],
+            "Example license notice\n"
+        );
+        assert!(archive_files(&root, Some("notice=../NOTICE"), "fixture").is_err());
+        assert!(archive_files(&root, Some("fixture=README.md"), "fixture").is_err());
+        assert!(archive_files(&root, Some("missing.txt"), "fixture").is_err());
     }
 
     #[test]
