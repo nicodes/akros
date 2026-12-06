@@ -1,4 +1,4 @@
-use super::{Pin, Result, Stack, read_yaml, section, supported, text, timeout};
+use super::{Pin, Result, Stack, boolean, read_yaml, section, supported, text, timeout};
 use std::collections::BTreeSet;
 use std::path::Path;
 use toml::{Table, Value};
@@ -39,6 +39,26 @@ pub(super) fn render(
         Some("Cargo.toml") => " --version-file Cargo.toml",
         None => "",
         _ => return Err("Expected Cargo.toml as the native release manifest".into()),
+    };
+    let baseline = match text(publication, "initial_version")? {
+        Some(version)
+            if version.split('.').count() == 3
+                && version.split('.').all(|part| {
+                    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                }) =>
+        {
+            format!(" --baseline {version}")
+        }
+        None => String::new(),
+        _ => return Err("Expected an exact stable release baseline".into()),
+    };
+    let (metadata, metadata_argument) = if boolean(package, "release_metadata")? == Some(true) {
+        (
+            "\n          jq -nc --arg revision \"$GITHUB_SHA\" --arg version \"$TAG\" '{revision: $revision, version: $version}' > release.json",
+            " --metadata release.json",
+        )
+    } else {
+        ("", "")
     };
     let ci = section(manifest, "ci")?;
     supported(ci, &["single_job", "timeout_minutes"], "Rust CLI CI")?;
@@ -144,6 +164,9 @@ pub(super) fn render(
         .replace("@FIRST_VERSION@", first_version)
         .replace("@ACCEPTANCE_TIMEOUT@", &acceptance_timeout.to_string())
         .replace("@VERSION_FILE@", version_file)
+        .replace("@BASELINE@", &baseline)
+        .replace("@METADATA@", metadata)
+        .replace("@METADATA_ARGUMENT@", metadata_argument)
         .replace("@PREFIX@", prefix)
         .replace("@BINARY@", binary)
         .replace(
