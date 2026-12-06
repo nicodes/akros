@@ -68,11 +68,22 @@ struct Inventory {
 
 pub(super) fn run(args: &[OsString]) -> Result<()> {
     match args {
-        [command, manifest, destination] if command == "build" => {
+        [command, manifest, destination, preview @ ..] if command == "build" => {
             let root = env::current_dir()?.canonicalize()?;
             let manifest = manifest.to_str().ok_or("Expected a UTF-8 manifest path")?;
             let destination = destination.to_str().ok_or("Expected a UTF-8 destination")?;
-            build(&root, manifest, destination)?;
+            let instance = match preview {
+                [] => None,
+                [flag, value] if flag == "--preview-instance" => {
+                    let value = value.to_str().ok_or("Expected a UTF-8 preview instance")?;
+                    if !Regex::new(r"^pr-[1-9][0-9]{0,9}$")?.is_match(value) {
+                        return Err("Expected a preview instance like pr-123".into());
+                    }
+                    Some(value)
+                }
+                _ => return Err("Expected --preview-instance pr-N after the packet output".into()),
+            };
+            build(&root, manifest, destination, instance)?;
         }
         [command, directory, source] if command == "verify" => {
             let source = source.to_str().ok_or("Expected an exact source SHA")?;
@@ -80,14 +91,19 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
         }
         _ => {
             return Err(
-                "Usage: akros packet build MANIFEST OUTPUT | verify DIRECTORY SOURCE".into(),
+                "Usage: akros packet build MANIFEST OUTPUT [--preview-instance pr-N] | verify DIRECTORY SOURCE".into(),
             );
         }
     }
     Ok(())
 }
 
-fn build(root: &Path, manifest_path: &str, destination: &str) -> Result<()> {
+fn build(
+    root: &Path,
+    manifest_path: &str,
+    destination: &str,
+    instance: Option<&str>,
+) -> Result<()> {
     let manifest_file = checkout_path(root, manifest_path)?;
     if !manifest_file.symlink_metadata()?.is_file() {
         return Err("Packet manifest must be a regular file".into());
@@ -136,7 +152,7 @@ fn build(root: &Path, manifest_path: &str, destination: &str) -> Result<()> {
         }
         files.insert(name.clone(), record(&target, kind)?);
     }
-    let release = descriptor(root, path, &manifest, &source, &files)?;
+    let release = descriptor(root, path, &manifest, &source, &files, instance)?;
     let binary = renderer::fetch(&manifest.renderer)?;
     let release_path = path.join(RELEASE);
     // Keep the exact descriptor accepted by the host and the publication adapter.
@@ -432,6 +448,7 @@ fn descriptor(
     manifest: &Manifest,
     source: &Value,
     files: &BTreeMap<String, Entry>,
+    instance: Option<&str>,
 ) -> Result<Value> {
     let path = checkout_path(root, &manifest.application)?;
     if !path.symlink_metadata()?.is_file() {
@@ -449,6 +466,9 @@ fn descriptor(
         return Err("Expected a native Komizo application declaration".into());
     }
     let mut workload = application["workload"].clone();
+    if let Some(instance) = instance {
+        instantiate_preview(&mut workload, instance)?;
+    }
     let mut assets = BTreeSet::new();
     if let Some(records) = workload.get_mut("assets").and_then(Value::as_object_mut) {
         for record in records.values_mut() {
@@ -524,6 +544,61 @@ fn descriptor(
     Ok(release)
 }
 
+fn instantiate_preview(workload: &mut Value, instance: &str) -> Result<()> {
+    let routes = workload
+        .get_mut("routes")
+        .and_then(Value::as_array_mut)
+        .filter(|routes| !routes.is_empty())
+        .ok_or("A preview packet requires declared HTTP routes")?;
+    let mut hosts = BTreeSet::new();
+    for route in routes {
+        let host = preview_host(
+            route["host"]
+                .as_str()
+                .ok_or("Missing preview route hostname")?,
+            instance,
+        )?;
+        hosts.insert(host.clone());
+        route["host"] = Value::String(host);
+    }
+    if let Some(probes) = workload.get_mut("readiness").and_then(Value::as_array_mut) {
+        for probe in probes {
+            let url = probe["url"]
+                .as_str()
+                .ok_or("Missing preview readiness URL")?;
+            let url = url
+                .strip_prefix("https://")
+                .ok_or("Preview readiness requires an HTTPS URL")?;
+            let (host, path) = url.split_once('/').unwrap_or((url, ""));
+            let host = preview_host(host, instance)?;
+            if !hosts.contains(&host) {
+                return Err("Preview readiness hostname differs from its declared routes".into());
+            }
+            probe["url"] = Value::String(format!("https://{host}/{path}"));
+        }
+    }
+    Ok(())
+}
+
+fn preview_host(template: &str, instance: &str) -> Result<String> {
+    let suffix = template.strip_prefix("{instance}").ok_or(
+        "Preview route and readiness hostnames must start with the authored {instance} placeholder",
+    )?;
+    let hostname = suffix
+        .strip_prefix("-api.")
+        .or_else(|| suffix.strip_prefix('.'))
+        .ok_or("Preview hostnames require an application or API hostname suffix")?;
+    if hostname.len() > 200
+        || !Regex::new(
+            r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+        )?
+        .is_match(hostname)
+    {
+        return Err("Preview requires a bounded DNS hostname suffix".into());
+    }
+    Ok(format!("{instance}{suffix}"))
+}
+
 fn static_descriptor(repository: &str, entry: &Entry) -> Result<Value> {
     const MEDIA: &str = "application/vnd.komizo.static.v1.tar+gzip";
     let digest = format!("sha256:{}", entry.sha256);
@@ -543,6 +618,41 @@ fn static_descriptor(repository: &str, entry: &Entry) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r_preview_routes_have_exact_instance_and_readiness_origins() {
+        let declared = json!({
+            "routes": [
+                {"host": "{instance}.preview.example", "path": "/"},
+                {"host": "{instance}-api.preview.example", "path": "/"},
+            ],
+            "readiness": [
+                {"url": "https://{instance}.preview.example/", "status": 200},
+                {"url": "https://{instance}-api.preview.example/readyz", "contains": "{revision}"},
+            ],
+            "services": {"api": {"environment": {"VALUE": "{instance}"}}},
+        });
+        let mut workload = declared.clone();
+        instantiate_preview(&mut workload, "pr-42").unwrap();
+        assert_eq!(workload["routes"][0]["host"], "pr-42.preview.example");
+        assert_eq!(workload["routes"][1]["host"], "pr-42-api.preview.example");
+        assert_eq!(
+            workload["readiness"][1]["url"],
+            "https://pr-42-api.preview.example/readyz"
+        );
+        assert_eq!(workload["readiness"][1]["contains"], "{revision}");
+        assert_eq!(workload["services"], declared["services"]);
+
+        let mut outside_routes = declared.clone();
+        outside_routes["readiness"][0]["url"] = json!("https://{instance}.other.example/");
+        assert!(instantiate_preview(&mut outside_routes, "pr-42").is_err());
+        let mut literal = declared.clone();
+        literal["routes"][0]["host"] = json!("production.preview.example");
+        assert!(instantiate_preview(&mut literal, "pr-42").is_err());
+        let mut credentials = declared;
+        credentials["routes"][0]["host"] = json!("{instance}.preview.example@other.example");
+        assert!(instantiate_preview(&mut credentials, "pr-42").is_err());
+    }
 
     #[test]
     fn delivery_packet_rejects_changed_members_and_stale_source() {
