@@ -199,7 +199,11 @@ fn check_job(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    if owned && !delegates_delivery(workflow, job, triggers) {
+    if owned
+        && !delegates_delivery(workflow, job, triggers)
+        && !delegates_ci(workflow, job)
+        && !aggregates_ci(workflow, job, steps)
+    {
         if !steps.first().is_some_and(checkout_is_safe) {
             check.report(
                 Rule::Checkout,
@@ -226,9 +230,10 @@ fn check_job(
             .trim_start_matches("${{")
             .trim_end_matches("}}")
             .trim();
-        if condition != "github.event.pull_request.draft != true"
-            || !draft_name.contains("github.event.pull_request.draft")
-        {
+        let draft_guard = condition == "github.event.pull_request.draft != true"
+            || aggregates_ci(workflow, job, steps)
+                && condition == "always() && github.event.pull_request.draft != true";
+        if !draft_guard || !draft_name.contains("github.event.pull_request.draft") {
             check.report(Rule::Structure, path, format!("Skip {name} on drafts before runner allocation and give its draft skip a distinct name"));
         }
     }
@@ -289,6 +294,29 @@ fn delegates_delivery(workflow: &str, job: &Value, triggers: &BTreeSet<&str>) ->
         && job.get("steps").is_none()
         && job.get("runs-on").is_none()
         && triggers.iter().all(|event| events.contains(event))
+}
+
+fn delegates_ci(workflow: &str, job: &Value) -> bool {
+    workflow == "release.yml"
+        && job["uses"].as_str() == Some("./.github/workflows/ci.yml")
+        && job.get("steps").is_none()
+        && job.get("runs-on").is_none()
+}
+
+fn aggregates_ci(workflow: &str, job: &Value, steps: &[Value]) -> bool {
+    workflow == "ci.yml"
+        && job.get("environment").is_none()
+        && job.get("uses").is_none()
+        && job["permissions"].as_object().is_some_and(Map::is_empty)
+        && match &job["needs"] {
+            Value::String(name) => !name.is_empty(),
+            Value::Array(names) => !names.is_empty() && names.iter().all(Value::is_string),
+            _ => false,
+        }
+        && !steps.is_empty()
+        && steps
+            .iter()
+            .all(|step| step["run"].is_string() && step.get("uses").is_none())
 }
 
 fn checkout_is_safe(step: &Value) -> bool {

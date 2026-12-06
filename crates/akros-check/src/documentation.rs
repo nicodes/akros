@@ -1,8 +1,9 @@
 use crate::{Check, Rule};
 use akros_config::read_toml;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::Command;
 
 const README: &str = "README.md";
@@ -22,7 +23,6 @@ pub(super) fn check(check: &mut Check<'_>) {
     if !generated && policy.is_err() {
         return;
     }
-    check_index(check);
     if policy.is_ok_and(|info| !info.is_file()) {
         check.report(
             Rule::Documentation,
@@ -38,6 +38,8 @@ pub(super) fn check(check: &mut Check<'_>) {
             return;
         }
     };
+    let product_markdown = product_markdown(check, policy.get("product_markdown"));
+    check_index(check, product_markdown);
     let Some(readme) = readme else {
         check.report(
             Rule::Documentation,
@@ -67,7 +69,44 @@ pub(super) fn check(check: &mut Check<'_>) {
     }
 }
 
-fn check_index(check: &mut Check<'_>) {
+fn product_markdown<'a>(
+    check: &mut Check<'_>,
+    value: Option<&'a toml::Value>,
+) -> BTreeSet<&'a str> {
+    let Some(value) = value else {
+        return BTreeSet::new();
+    };
+    let Some(entries) = value.as_array() else {
+        check.report(
+            Rule::Documentation,
+            POLICY,
+            "List native Markdown product file paths",
+        );
+        return BTreeSet::new();
+    };
+    let mut paths = BTreeSet::new();
+    for entry in entries {
+        let path = entry.as_str().unwrap_or_default();
+        if path == README
+            || !path.ends_with(".md")
+            || path.contains(['\\', ':'])
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || !Path::new(path)
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+            || !paths.insert(path)
+        {
+            check.report(
+                Rule::Documentation,
+                POLICY,
+                "Use distinct literal Markdown product file paths",
+            );
+        }
+    }
+    paths
+}
+
+fn check_index(check: &mut Check<'_>, mut product_markdown: BTreeSet<&str>) {
     let output = Command::new("git")
         .args(["ls-files", "--stage", "-z"])
         .current_dir(check.root)
@@ -105,6 +144,23 @@ fn check_index(check: &mut Check<'_>) {
                 && matches!(metadata.split_once(' '), Some(("100644" | "100755", _)));
             continue;
         }
+        if product_markdown.remove(path) {
+            if !metadata.ends_with(" 0")
+                || !matches!(metadata.split_once(' '), Some(("100644" | "100755", _)))
+                || !check
+                    .root
+                    .join(path)
+                    .symlink_metadata()
+                    .is_ok_and(|info| info.is_file())
+            {
+                check.report(
+                    Rule::Documentation,
+                    path,
+                    "Track regular native Markdown product files",
+                );
+            }
+            continue;
+        }
         let file = Path::new(path);
         let lower_name = file
             .file_name()
@@ -137,6 +193,13 @@ fn check_index(check: &mut Check<'_>) {
                 "Keep the document in the private documentation repository",
             );
         }
+    }
+    for path in product_markdown {
+        check.report(
+            Rule::Documentation,
+            path,
+            "Track the declared native Markdown product file",
+        );
     }
     if !tracked_readme {
         check.report(
