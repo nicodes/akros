@@ -7,7 +7,7 @@ on:
         type: choice
         default: patch
         options: [patch, minor, major]
-
+@RETRY_INPUTS@
 permissions: {}
 
 concurrency:
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   identity:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main'@RETRY_GUARD@
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -127,3 +127,4 @@ jobs:
           tag: ${{ needs.identity.outputs.tag }}
           asset: ${{ needs.publish.outputs.asset }}
           api-key: ${{ secrets.GDAM_API_KEY }}
+@RETRY_JOB@

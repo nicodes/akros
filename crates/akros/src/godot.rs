@@ -1,4 +1,5 @@
 mod native_test;
+mod web_export;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -8,8 +9,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     match arguments {
         [verb, options @ ..] if verb == "test" => native_test::run(options),
+        [verb, options @ ..] if verb == "web-templates" => web_export::setup(options),
+        [verb, options @ ..] if verb == "export-web" => web_export::run(options),
         [verb, shard, names @ ..] if verb == "shard" => print_shard(shard, names),
-        _ => Err("usage: akros godot shard INDEX/COUNT <suite>... or akros godot test".into()),
+        _ => Err("Expected akros godot shard, test, web-templates, or export-web".into()),
     }
 }
 

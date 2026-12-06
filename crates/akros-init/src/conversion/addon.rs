@@ -2,7 +2,9 @@ use super::render::{
     insert, json_strings, paths, render_config, render_dependabot, section, set_task, shell,
     supported, timeout, token,
 };
-use super::{DEPENDABOT, Pin, Result, Stack, boolean, read_yaml, remove_generated, text};
+use super::{
+    DEPENDABOT, Pin, Result, Stack, boolean, read_yaml, relative, remove_generated, strings, text,
+};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,6 +14,9 @@ use toml_edit::{Array, DocumentMut, InlineTable, Item, value};
 
 const RELEASE: &str =
     include_str!("../../../../templates/godot-addon/.github/workflows/release.yml");
+const REGISTRY_RETRY: &str = include_str!("../../../../templates/godot-addon/retry.yml.in");
+const REGISTRY_RETRY_SHA: &str = "8ba1115d581b1cd154aa1c7ad8c8e22cd3b2910e";
+const RETRY_INPUTS: &str = "      retry-tag:\n        description: Existing release tag for a registry retry\n        type: string\n        default: ''\n      retry-sha256:\n        description: Exact SHA-256 of the existing release ZIP\n        type: string\n        default: ''\n";
 
 pub(super) fn render(
     root: &Path,
@@ -30,6 +35,7 @@ pub(super) fn render(
             "format",
             "clean",
             "tests",
+            "components",
             "publication",
         ],
         "manifest",
@@ -67,6 +73,7 @@ pub(super) fn render(
             "publish_timeout",
             "mode",
             "registry_auth",
+            "retry",
         ],
         "publication",
     )?;
@@ -108,12 +115,25 @@ pub(super) fn render(
             "  merge_group:\n    types: [checks_requested]\n  push:\n",
         );
     }
+    let retry = boolean(publication, "retry")?.unwrap_or(false);
     let release = RELEASE
+        .replace("@RETRY_INPUTS@", if retry { RETRY_INPUTS } else { "" })
+        .replace(
+            "@RETRY_GUARD@",
+            if retry {
+                " && inputs['retry-tag'] == '' && inputs['retry-sha256'] == ''"
+            } else {
+                ""
+            },
+        )
+        .replace("@RETRY_JOB@", if retry { REGISTRY_RETRY } else { "" })
+        .replace("@REGISTRY_RETRY_SHA@", REGISTRY_RETRY_SHA)
         .replace("@TAG_PREFIX@", prefix)
         .replace("@VALIDATION_TIMEOUT@", &validation_timeout.to_string())
         .replace("@PUBLISH_TIMEOUT@", &publish_timeout.to_string())
         .replace("@ADDON_ARCHIVE@", archive)
         .replace("@ADDON_NAME@", name);
+    let release = format!("{}\n", release.trim_end());
     let mise = render_mise(
         root,
         manifest,
@@ -214,20 +234,21 @@ fn render_mise(
         mise["tasks"] = Item::Table(toml_edit::Table::new());
     }
     let tasks = &mut mise["tasks"];
+    let exports = web_exports(manifest, archive, uids)?;
     set_task(tasks, "help", "List implemented commands", vec!["printf '%s\\n' 'mise run setup' 'mise run fmt' 'mise run build' 'mise run test' 'mise run clean'".to_owned()])?;
-    set_task(
-        tasks,
-        "setup",
-        "Prepare pinned tools",
-        vec![
-            "mkdir -p .artifacts/godot-data .artifacts/tmp".to_owned(),
-            "touch .artifacts/.gdignore".to_owned(),
-            "mise install --locked uv".to_owned(),
-            "MISE_AUTO_INSTALL=false MISE_EXEC_AUTO_INSTALL=false mise exec -- mise install --locked".to_owned(),
-            "mise exec -- akros --fetch".to_owned(),
-            "test \"$(mise exec -- godot --version)\" = \"$GODOT_EXPECTED_VERSION\"".to_owned(),
-        ],
-    )?;
+    let mut setup = vec![
+        "mkdir -p .artifacts/godot-data .artifacts/tmp".to_owned(),
+        "touch .artifacts/.gdignore".to_owned(),
+        "mise install --locked uv".to_owned(),
+        "MISE_AUTO_INSTALL=false MISE_EXEC_AUTO_INSTALL=false mise exec -- mise install --locked"
+            .to_owned(),
+        "mise exec -- akros --fetch".to_owned(),
+        "test \"$(mise exec -- godot --version)\" = \"$GODOT_EXPECTED_VERSION\"".to_owned(),
+    ];
+    if !exports.is_empty() {
+        setup.push("mise exec -- akros godot web-templates --version \"$GODOT_VERSION\" --sha256 \"$GODOT_TEMPLATES_CHECKSUM\"".to_owned());
+    }
+    set_task(tasks, "setup", "Prepare pinned tools", setup)?;
     let format = section(manifest, "format")?;
     supported(format, &["paths"], "format")?;
     set_task(
@@ -244,21 +265,18 @@ fn render_mise(
         "Remove generated outputs",
         vec![format!("akros clean {}", paths(clean, "paths")?)],
     )?;
-    set_task(
-        tasks,
-        "build",
-        "Build and verify the add-on ZIP",
-        vec![
-            format!(
-                "akros package --tag build --addon {} --output dist --script-uids {uids}",
-                shell(name)
-            ),
-            format!(
-                "akros package --verify-addon {} --script-uids {uids}",
-                shell(archive)
-            ),
-        ],
-    )?;
+    let mut build = vec![
+        format!(
+            "akros package --tag build --addon {} --output dist --script-uids {uids}",
+            shell(name)
+        ),
+        format!(
+            "akros package --verify-addon {} --script-uids {uids}",
+            shell(archive)
+        ),
+    ];
+    build.extend(exports);
+    set_task(tasks, "build", "Build and verify the add-on ZIP", build)?;
     let lint = section(manifest, "lint")?;
     supported(lint, &["required_paths"], "lint")?;
     let mut suites = BTreeMap::from([
@@ -325,6 +343,91 @@ fn render_mise(
         )?;
     }
     Ok(format!("{}\n", mise.to_string().trim_end()))
+}
+
+fn web_exports(manifest: &Table, archive: &str, uids: bool) -> Result<Vec<String>> {
+    if !manifest.contains_key("components") {
+        return Ok(Vec::new());
+    }
+    let components = section(manifest, "components")?;
+    supported(components, &["fixture_exports"], "components")?;
+    let Some(exports) = components.get("fixture_exports") else {
+        return Ok(Vec::new());
+    };
+    let mut commands = Vec::new();
+    for value in exports
+        .as_array()
+        .ok_or("Expected a list of Godot Web fixture exports")?
+    {
+        let export = value.as_table().ok_or("Expected a fixture export table")?;
+        supported(
+            export,
+            &[
+                "project",
+                "preset",
+                "output",
+                "required_outputs",
+                "timeout",
+                "import_timeout",
+                "install_archive",
+            ],
+            "fixture export",
+        )?;
+        let project = text(export, "project")?.ok_or("Expected a fixture project path")?;
+        let preset = text(export, "preset")?.ok_or("Expected a Godot export preset")?;
+        let output = text(export, "output")?.ok_or("Expected a fixture output path")?;
+        let required_outputs = strings(export, "required_outputs")?;
+        if (project != "." && !relative(project))
+            || preset.is_empty()
+            || preset.contains(['\n', '\r'])
+            || !relative(output)
+            || !output.starts_with("dist/")
+            || !output.ends_with(".html")
+            || required_outputs.is_empty()
+            || required_outputs
+                .iter()
+                .any(|name| !relative(name) || name.contains(','))
+        {
+            return Err("Fixture export paths or selected outputs are invalid".into());
+        }
+        let seconds = |key| -> Result<i64> {
+            export
+                .get(key)
+                .and_then(toml::Value::as_integer)
+                .filter(|value| (1..=3600).contains(value))
+                .ok_or_else(|| format!("Fixture {key} must be between 1 and 3600 seconds").into())
+        };
+        let mut command = format!(
+            "akros godot export-web --project {} --preset {} --output {} --required {} --timeout {}",
+            shell(project),
+            shell(preset),
+            shell(output),
+            shell(&required_outputs.join(",")),
+            seconds("timeout")?,
+        );
+        if export.contains_key("import_timeout") {
+            command.push_str(&format!(" --import-timeout {}", seconds("import_timeout")?));
+        }
+        if let Some(install) = text(export, "install_archive")? {
+            if !relative(install)
+                || !install.starts_with("addons/")
+                || install.split('/').count() != 2
+                || !project.starts_with("tests/")
+            {
+                return Err(
+                    "Installed exports require a tests fixture and an addons/<name> directory"
+                        .into(),
+                );
+            }
+            command.push_str(&format!(
+                " --archive {} --install {} --script-uids {uids}",
+                shell(archive),
+                shell(install),
+            ));
+        }
+        commands.push(command);
+    }
+    Ok(commands)
 }
 
 #[cfg(test)]

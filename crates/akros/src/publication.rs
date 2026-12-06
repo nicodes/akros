@@ -1,5 +1,6 @@
-mod addon;
+pub(super) mod addon;
 mod pe;
+mod registry_retry;
 
 use flate2::{Compression, GzBuilder};
 use semver::Version;
@@ -21,12 +22,18 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
         .first()
         .is_some_and(|argument| argument == "--verify-addon")
     {
-        let flags = options(arguments, &["--verify-addon", "--script-uids"])?;
+        let flags = options(
+            arguments,
+            &["--verify-addon", "--script-uids", "--installed"],
+        )?;
         let archive = Path::new(required(&flags, "--verify-addon")?);
         let uids = flags
             .get("--script-uids")
             .map_or(Ok(false), |value| value.parse())?;
         addon::verify(&env::current_dir()?, archive, uids)?;
+        if let Some(installed) = flags.get("--installed") {
+            addon::verify_installed(archive, Path::new(installed))?;
+        }
         println!("Verified {}", archive.display());
         return Ok(());
     }
@@ -161,9 +168,10 @@ fn write_checksums(output: &Path, assets: BTreeMap<String, String>) -> Result<()
 pub(super) fn release(arguments: &[OsString]) -> Result<()> {
     let (verb, arguments) = arguments
         .split_first()
-        .ok_or("Expected release plan, accept, or publish")?;
+        .ok_or("Expected release plan, accept, publish, or retry")?;
     match verb.to_str() {
         Some("plan") => plan(arguments),
+        Some("retry") => registry_retry::run(arguments),
         Some("accept" | "publish") => {
             let options = options(arguments, &["--tag", "--assets", "--addon", "--metadata"])?;
             let tag = token(required(&options, "--tag")?)?;
@@ -195,7 +203,7 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
             }
             Ok(())
         }
-        _ => Err("Expected release plan, accept, or publish".into()),
+        _ => Err("Expected release plan, accept, publish, or retry".into()),
     }
 }
 
@@ -208,7 +216,10 @@ fn addon_asset(name: &str, assets: &BTreeMap<String, String>) -> Result<String> 
     Ok(filename)
 }
 
-fn options(arguments: &[OsString], allowed: &[&str]) -> Result<BTreeMap<String, String>> {
+pub(super) fn options(
+    arguments: &[OsString],
+    allowed: &[&str],
+) -> Result<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     let mut arguments = arguments.chunks_exact(2);
     for pair in &mut arguments {
@@ -230,7 +241,7 @@ fn options(arguments: &[OsString], allowed: &[&str]) -> Result<BTreeMap<String, 
     Ok(result)
 }
 
-fn required<'a>(options: &'a BTreeMap<String, String>, name: &str) -> Result<&'a str> {
+pub(super) fn required<'a>(options: &'a BTreeMap<String, String>, name: &str) -> Result<&'a str> {
     options
         .get(name)
         .map(String::as_str)
@@ -712,7 +723,7 @@ fn hash(path: &Path) -> Result<String> {
     hash_reader(File::open(path)?, LIMIT)
 }
 
-fn hash_reader(input: impl Read, limit: u64) -> Result<String> {
+pub(super) fn hash_reader(input: impl Read, limit: u64) -> Result<String> {
     let mut digest = Sha256::new();
     if io::copy(&mut input.take(limit + 1), &mut digest)? > limit {
         return Err("Release file exceeds its permitted size".into());

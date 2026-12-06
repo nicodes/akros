@@ -51,7 +51,6 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     }
 
     let home = tempfile::tempdir()?;
-    let mut log = tempfile::tempfile()?;
     let binary = env::var_os("GODOT_BIN").unwrap_or_else(|| OsString::from("godot"));
     let mut command = Command::new(binary);
     command
@@ -63,32 +62,38 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
         .args(trailing.get(1..).unwrap_or_default())
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", home.path().join("config"))
-        .env("XDG_CACHE_HOME", home.path().join("cache"))
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log.try_clone()?);
+        .env("XDG_CACHE_HOME", home.path().join("cache"));
     #[cfg(windows)]
     command
         .env("USERPROFILE", home.path())
         .env("APPDATA", home.path().join("roaming"))
         .env("LOCALAPPDATA", home.path().join("local"));
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-
-    let mut child = command.spawn()?;
-    let status = wait(&mut child, &log, Duration::from_secs(timeout));
-    log.rewind()?;
-    let mut output = Vec::new();
-    log.take(MAX_LOG_BYTES + 1).read_to_end(&mut output)?;
-    if output.len() as u64 > MAX_LOG_BYTES {
-        return Err("Godot test exceeded its output limit".into());
-    }
-    let output = String::from_utf8_lossy(&output);
-    print!("{output}");
-    if !status?.success() {
+    let (status, output) = native_output(command, timeout)?;
+    if !status.success() {
         return Err("Godot test exited unsuccessfully".into());
     }
     check_output(&output, sentinel, assertions.as_ref())
+}
+
+pub(super) fn native_output(mut command: Command, timeout: u64) -> Result<(ExitStatus, String)> {
+    let mut log = tempfile::tempfile()?;
+    command
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn()?;
+    let status = wait(&mut child, &log, Duration::from_secs(timeout));
+    log.rewind()?;
+    let mut bytes = Vec::new();
+    log.take(MAX_LOG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_LOG_BYTES {
+        return Err("Godot exceeded its output limit".into());
+    }
+    let output = String::from_utf8_lossy(&bytes).into_owned();
+    print!("{output}");
+    Ok((status?, output))
 }
 
 fn wait(child: &mut Child, log: &std::fs::File, timeout: Duration) -> Result<ExitStatus> {
