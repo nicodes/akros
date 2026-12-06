@@ -185,6 +185,46 @@ jobs:
 }
 
 #[test]
+fn r_check_recognizes_exact_delivery_delegation() {
+    let repo = Repository::new();
+    let pin = "13d3902afee594cac69f8a7a5a61980a6e2894a3";
+    let deploy = format!(
+        "on: [push, workflow_dispatch]\n\
+         permissions: {{}}\n\
+         jobs:\n  publish:\n    permissions: {{packages: write}}\n    \
+         uses: nicodes/komizo-actions/.github/workflows/publish-packet.yml@{pin}\n    \
+         with: {{komizo-ref: {pin}}}\n"
+    );
+    let path = ".github/workflows/deploy.yml";
+    repo.write(path, &deploy);
+    assert!(repo.findings().is_empty());
+
+    for changed in [
+        deploy.replace("publish-packet.yml", "operations-packet.yml"),
+        deploy.replace(&format!("@{pin}"), "@main"),
+        deploy.replace(&format!("komizo-ref: {pin}"), "komizo-ref: main"),
+        deploy.replace(
+            "push, workflow_dispatch",
+            "push, workflow_dispatch, pull_request",
+        ),
+    ] {
+        repo.write(path, changed);
+        assert!(
+            repo.findings()
+                .iter()
+                .any(|finding| finding.rule == Rule::Checkout)
+        );
+    }
+
+    repo.write(path, format!("{deploy}    secrets: inherit\n"));
+    assert!(
+        repo.findings()
+            .iter()
+            .any(|finding| finding.rule == Rule::Secrets)
+    );
+}
+
+#[test]
 fn r_check_runner_exemption_applies_only_to_the_given_path() {
     let repo = Repository::new();
     repo.write(

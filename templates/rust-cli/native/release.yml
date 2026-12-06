@@ -23,6 +23,7 @@ jobs:
       contents: read
     outputs:
       tag: ${{ steps.identity.outputs.tag }}
+      date: ${{ steps.identity.outputs.date }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,7 +37,8 @@ jobs:
           BUMP: ${{ inputs.bump }}
         run: |
           @FIRST_VERSION@
-          akros release plan --tag-prefix '@PREFIX@' --first "$FIRST_VERSION" --bump "$BUMP"
+          akros release plan --tag-prefix '@PREFIX@' --first "$FIRST_VERSION" --bump "$BUMP"@VERSION_FILE@
+          printf 'date=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
 
   native:
     needs: identity
@@ -47,6 +49,9 @@ jobs:
 @MATRIX@
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: read
     env:
@@ -54,6 +59,7 @@ jobs:
       AKROS_RUST_PLATFORM: ${{ matrix.platform }}
       AKROS_RUST_ARCH: ${{ matrix.arch }}
       AKROS_RELEASE_TAG: ${{ needs.identity.outputs.tag }}
+      AKROS_RELEASE_DATE: ${{ needs.identity.outputs.date }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -73,7 +79,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: native-${{ matrix.target }}
-          path: 'dist/@BINARY@_${{ matrix.platform }}_${{ matrix.arch }}.tar.gz'
+          path: 'dist/@BINARY@_${{ matrix.platform }}_${{ matrix.arch }}.${{ matrix.extension }}'
           if-no-files-found: error
 
   accept:

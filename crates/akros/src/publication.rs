@@ -367,10 +367,26 @@ fn plan(arguments: &[OsString]) -> Result<()> {
     let first = Version::parse(options.get("--first").map_or("0.1.0", String::as_str))?;
     let version = next_version(&tags, prefix, bump, first)?;
     if let Some(path) = options.get("--version-file") {
-        if path != "addon/plugin.cfg" {
-            return Err("Expected addon/plugin.cfg for add-on release version verification".into());
+        match path.as_str() {
+            "addon/plugin.cfg" => addon::check_version(&env::current_dir()?, &version)?,
+            "Cargo.toml" => {
+                let manifest = akros_config::read_toml(&env::current_dir()?, path)?;
+                let declared = manifest
+                    .get("package")
+                    .and_then(|package| package.get("version"))
+                    .and_then(|value| value.as_str())
+                    .ok_or("Missing Cargo package version")?;
+                if Version::parse(declared)? != version {
+                    return Err("Commit the Cargo package version before releasing".into());
+                }
+            }
+            _ => {
+                return Err(
+                    "Expected Cargo.toml or addon/plugin.cfg for release version verification"
+                        .into(),
+                );
+            }
         }
-        addon::check_version(&env::current_dir()?, &version)?;
     }
     let tag = format!("{prefix}{version}");
     token(&tag)?;

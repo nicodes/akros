@@ -62,7 +62,13 @@ cache=$(mktemp -d "$root/akros.XXXXXXXX")
 entry="$cache/bin/$sha"
 mkdir -p "$entry" "$cache/download"
 asset="akros-$tag-$target.$extension"
-gh release download "$tag" --repo "$repo" --pattern "$asset" --pattern SHA256SUMS --dir "$cache/download"
+for attempt in 1 2 3; do
+  if gh release download "$tag" --repo "$repo" --pattern "$asset" --pattern SHA256SUMS --dir "$cache/download" --clobber; then
+    break
+  fi
+  if (( attempt == 3 )); then exit 1; fi
+  sleep "$attempt"
+done
 archive="$cache/download/$asset"
 digest=$(sha256 "$archive")
 expected=$(awk -v asset="$asset" '$2 == asset { print $1 }' "$cache/download/SHA256SUMS")

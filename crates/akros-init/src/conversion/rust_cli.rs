@@ -56,9 +56,7 @@ pub(super) fn render(
         .filter(|name| token(name))
         .ok_or("Expected a declared executable name")?;
     let files = strings(package, "files")?;
-    if files != ["README.md", "LICENSE"]
-        && (files != ["README.md"] || root.join("LICENSE").exists())
-    {
+    if files != ["README.md", "LICENSE"] && files != ["README.md"] {
         return Err(
             "The Rust CLI converter requires the standard README and optional LICENSE archive files".into(),
         );
@@ -77,16 +75,19 @@ pub(super) fn render(
             "version_identity",
             "validation_timeout",
             "acceptance_timeout",
+            "cargo_manifest",
         ],
         "Rust CLI publication",
     )?;
     if !matches!(
         text(publication, "initial")?.unwrap_or("first"),
         "first" | "bump"
-    ) || text(publication, "version_identity")?.unwrap_or("tag") != "tag"
-    {
+    ) || !matches!(
+        text(publication, "version_identity")?.unwrap_or("tag"),
+        "tag" | "number"
+    ) {
         return Err(
-            "The Rust CLI converter currently requires first-version and tag identity settings"
+            "The Rust CLI converter requires a supported initial version and version identity"
                 .into(),
         );
     }
@@ -103,7 +104,7 @@ pub(super) fn render(
             ".akros/action.yml",
             crate::template(Stack::RustCli, ".akros/action.yml", pin)?,
         ),
-        (DEPENDABOT, render_dependabot(root, pin)?),
+        (DEPENDABOT, render_dependabot(root, pin, Stack::RustCli)?),
         (".github/workflows/ci.yml", pipeline.ci),
         (
             ".github/workflows/merge.yml",
@@ -349,12 +350,15 @@ fn render_mise(
     );
     integration.insert(
         1,
-        "shasum -a 256 --check .artifacts/build/executable.sha256".to_owned(),
+        format!(
+            "{} --check .artifacts/build/executable.sha256",
+            sha256_command()
+        ),
     );
     set_task(
         tasks,
         "test:integration",
-        "Check the installer, bundled API and terminal behavior",
+        "Run the declared CLI and installer integration checks",
         integration,
     )?;
     set_task(
@@ -380,6 +384,21 @@ fn render_mise(
         .collect::<Array>(),
     );
     insert(tasks, "test", Item::Table(test))?;
+    for name in [
+        "help",
+        "setup",
+        "fmt",
+        "clean",
+        "build",
+        "build:native",
+        "test:lint",
+        "test:unit",
+        "test:security",
+        "test:integration",
+        "test:native",
+    ] {
+        tasks[name]["shell"] = value("bash -euo pipefail -c");
+    }
     Ok(format!("{}\n", mise.to_string().trim_end()))
 }
 
@@ -438,16 +457,39 @@ fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Re
         if cargo.len() != 1
             || rust.len() != 1
             || rust[0].get("manifest").and_then(Value::as_str) != Some("Cargo.toml")
-            || strings(package, "version_arguments")? != ["--version"]
-            || text(package, "version_template")? != Some("{binary} {version}\nsource: {commit}")
         {
-            return Err(
-                "Expected one root Cargo executable with standard two-line version output".into(),
-            );
+            return Err("Expected one root Cargo executable".into());
         }
+        let publication = manifest.get("publication").and_then(Value::as_table);
+        let version = if publication
+            .and_then(|table| table.get("version_identity"))
+            .and_then(Value::as_str)
+            == Some("number")
+        {
+            let prefix = publication
+                .and_then(|table| table.get("tag_prefix"))
+                .and_then(Value::as_str)
+                .unwrap_or("v");
+            format!(
+                "if [[ -n ${{AKROS_RELEASE_TAG:-}} ]]; then VERSION=${{AKROS_RELEASE_TAG#{}}}; fi; ",
+                shell(prefix)
+            )
+        } else {
+            String::new()
+        };
+        let args = strings(package, "version_arguments")?;
+        if args != ["version"] && args != ["--version"] {
+            return Err("Expected the documented textual version command".into());
+        }
+        let template =
+            text(package, "version_template")?.ok_or("Missing executable version template")?;
+        let check = textual_identity(template, binary)?;
+        let target_path = if native { "/$AKROS_RUST_TARGET" } else { "" };
         operations.push(format!(
-            "COMMIT=$(git rev-parse HEAD); env COMMIT=\"$COMMIT\" VERSION=\"${{AKROS_RELEASE_TAG:-dev}}\" {}{target}",
+            "{}; COMMIT=$(git rev-parse HEAD); VERSION=${{AKROS_RELEASE_TAG:-${{VERSION:-dev}}}}; {version}DATE=${{AKROS_RELEASE_DATE:-${{DATE:-unknown}}}}; env COMMIT=\"$COMMIT\" VERSION=\"$VERSION\" DATE=\"$DATE\" {}{target}; actual=$(\"${{CARGO_TARGET_DIR:-target}}{target_path}/release/{binary}$suffix\" {}) && expected=$({check}) && test \"$actual\" = \"$expected\"",
+            executable_suffix(),
             render_command(&cargo[0])?,
+            shell(args[0]),
         ));
     } else if roles.is_none_or(|roles| roles.len() != cargo.len() || rust.len() != cargo.len()) {
         return Err("Expected one native role for each declared Cargo build vector".into());
@@ -519,18 +561,19 @@ fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Re
     }
     operations.push("mkdir -p .artifacts/build".to_owned());
     let target_dir = if native { "/$AKROS_RUST_TARGET" } else { "" };
-    operations.push(format!("install -m 755 \"${{CARGO_TARGET_DIR:-target}}{target_dir}/release/{binary}\" .artifacts/build/{}", shell(binary)));
+    operations.push(format!("{}; install -m 755 \"${{CARGO_TARGET_DIR:-target}}{target_dir}/release/{binary}$suffix\" \".artifacts/build/{binary}$suffix\"", executable_suffix()));
     operations.push("akros clean dist".to_owned());
+    let files = strings(package, "files")?;
+    let archive_files = if files.is_empty() {
+        String::new()
+    } else {
+        format!(" --archive-files {}", shell(&files.join(",")))
+    };
     operations.push(format!(
-        "akros package --tag \"${{AKROS_RELEASE_TAG:-build}}\" --binary {}{target} --output dist",
+        "akros package --tag \"${{AKROS_RELEASE_TAG:-build}}\" --binary {}{target} --output dist{archive_files}",
         shell(binary)
     ));
-    if simple {
-        operations.push(format!(
-            "actual=$(.artifacts/build/{} --version) && expected=$(printf '%s %s\\nsource: %s' {} \"${{AKROS_RELEASE_TAG:-dev}}\" \"$(git rev-parse HEAD)\") && test \"$actual\" = \"$expected\"",
-            shell(binary), shell(binary),
-        ));
-    } else {
+    if !simple {
         let fields = section(package, "version_fields")?;
         if fields.get("result.commit").and_then(Value::as_str) != Some("{commit}")
             || fields.get("result.version").and_then(Value::as_str) != Some("{version}")
@@ -549,14 +592,53 @@ fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Re
         source_checksum()
     ));
     operations.push(format!(
-        "shasum -a 256 .artifacts/build/{} > .artifacts/build/executable.sha256",
-        shell(binary)
+        "{}; {} \".artifacts/build/{binary}$suffix\" > .artifacts/build/executable.sha256",
+        executable_suffix(),
+        sha256_command(),
     ));
     Ok(operations)
 }
 
-fn source_checksum() -> &'static str {
-    "{ git rev-parse HEAD && git diff --binary HEAD --; } | shasum -a 256"
+fn source_checksum() -> String {
+    format!(
+        "{{ git rev-parse HEAD && git diff --binary HEAD --; }} | {}",
+        sha256_command()
+    )
+}
+
+fn sha256_command() -> &'static str {
+    "$(if command -v sha256sum >/dev/null; then printf '%s' sha256sum; else printf '%s' 'shasum -a 256'; fi)"
+}
+
+fn executable_suffix() -> &'static str {
+    "suffix=; case \"${AKROS_RUST_TARGET:-}:$(uname -s)\" in *-windows-*:*|*:MINGW*|*:MSYS*|*:CYGWIN*) suffix=.exe ;; esac"
+}
+
+fn textual_identity(template: &str, binary: &str) -> Result<String> {
+    let mut command = "printf '%s'".to_owned();
+    let mut remaining = template;
+    while let Some((literal, suffix)) = remaining.split_once('{') {
+        if literal.contains('}') {
+            return Err("Unexpected closing delimiter in the version template".into());
+        }
+        let (token, rest) = suffix
+            .split_once('}')
+            .ok_or("Unclosed version placeholder")?;
+        let value = match token {
+            "binary" => shell(binary),
+            "version" => "\"$VERSION\"".to_owned(),
+            "commit" => "\"$COMMIT\"".to_owned(),
+            "date" => "\"$DATE\"".to_owned(),
+            _ => return Err("Unknown textual version placeholder".into()),
+        };
+        command.push_str(&format!(" {} {value}", shell(literal)));
+        remaining = rest;
+    }
+    if remaining.contains('}') {
+        return Err("Unexpected closing delimiter in the version template".into());
+    }
+    command.push_str(&format!(" {}", shell(remaining)));
+    Ok(command)
 }
 
 fn cargo(plan: &Json, operation: &str) -> Result<Vec<String>> {
@@ -605,7 +687,9 @@ fn test_case(case: &Json, binary: &str) -> Result<String> {
         .into_iter()
         .map(|argument| {
             if argument == "{binary}" {
-                format!("\"$AKROS_ROOT/.artifacts/build/{binary}\"")
+                format!("\"$AKROS_ROOT/.artifacts/build/{binary}$suffix\"")
+            } else if argument == "python3" {
+                "python".to_owned()
             } else {
                 shell(argument)
             }
@@ -623,19 +707,25 @@ import signal
 import subprocess
 import sys
 
-process = subprocess.Popen(sys.argv[2:], start_new_session=True)
+process = subprocess.Popen(sys.argv[2:], start_new_session=os.name != 'nt')
 try:
     raise SystemExit(process.wait(timeout=int(sys.argv[1])))
 except subprocess.TimeoutExpired:
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    if os.name == 'nt':
+        subprocess.run(['taskkill', '/pid', str(process.pid), '/t', '/f'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if process.poll() is None:
+            process.kill()
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
     process.wait()
     raise SystemExit(124)
 "#;
     Ok(format!(
-        "AKROS_ROOT=$PWD; cd {} && if command -v timeout >/dev/null; then timeout {time}s {program}; else python3 -c {} {time} {program}; fi",
+        "{}; AKROS_ROOT=$PWD; if [[ -n $suffix ]] && command -v cygpath >/dev/null; then AKROS_ROOT=$(cygpath -m \"$PWD\"); fi; cd {} && if [[ -z $suffix ]] && command -v timeout >/dev/null; then timeout {time}s {program}; else python -c {} {time} {program}; fi",
+        executable_suffix(),
         shell(directory),
         shell(portable_timeout),
     ))

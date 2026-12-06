@@ -9,6 +9,9 @@
 @MATRIX@
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout_minutes }}
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: read
     env:
