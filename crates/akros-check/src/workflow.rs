@@ -193,6 +193,22 @@ fn check_job(
     check_runners(check, path, name, job);
     if let Some(action) = job.get("uses").and_then(Value::as_str) {
         check_use(check, path, action);
+        let group = job["concurrency"]
+            .as_str()
+            .or_else(|| job.pointer("/concurrency/group").and_then(Value::as_str));
+        if group.is_some_and(|group| group.eq_ignore_ascii_case("deploy-production"))
+            && action.starts_with("nicodes/komizo-actions/.github/workflows/")
+            && action.rsplit_once('/').is_some_and(|(_, workflow)| {
+                workflow.starts_with("deploy-packet.yml@")
+                    || workflow.starts_with("operations-packet.yml@")
+            })
+        {
+            check.report(
+                Rule::Structure,
+                path,
+                format!("Remove the duplicate deploy-production concurrency group from {name}. The Komizo workflow already holds it"),
+            );
+        }
     }
     let steps = job
         .get("steps")

@@ -10,6 +10,165 @@ if not suite.countTestCases():
 sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())";
 use toml::{Table, Value};
 
+pub(super) fn cargo_steps(root: &Path, component: &Table) -> Result<Vec<Json>> {
+    let mut cargo = component.clone();
+    let cwd = text(component, "cwd")?.unwrap_or(".");
+    let directory = root.join(cwd).canonicalize()?;
+    let root = root.canonicalize()?;
+    if (cwd != "." && !relative(cwd)) || !directory.starts_with(&root) || !directory.is_dir() {
+        return Err("Cargo working directory must stay inside the checkout".into());
+    }
+    let environment = component
+        .get("environment")
+        .map(|value| {
+            let environment = value
+                .as_table()
+                .ok_or("Expected a Cargo environment table")?;
+            for (name, value) in environment {
+                if !environment_name(name)
+                    || value
+                        .as_str()
+                        .is_none_or(|value| value.len() > 4096 || value.contains('\0'))
+                {
+                    return Err("Expected bounded literal Cargo environment values");
+                }
+            }
+            Ok(environment)
+        })
+        .transpose()?;
+    let toolchain = text(component, "toolchain_environment")?;
+    if toolchain.is_some_and(|name| !environment_name(name)) {
+        return Err("Expected a literal toolchain environment variable".into());
+    }
+    let build_std = super::boolean(component, "build_std")?.unwrap_or(false);
+    let timeout = component
+        .get("timeout")
+        .map(|value| {
+            value
+                .as_integer()
+                .filter(|value| (1..=3600).contains(value))
+                .ok_or("Expected a Cargo timeout between 1 and 3600 seconds")
+        })
+        .transpose()?;
+    let output_directory = text(component, "output_directory")?;
+    if output_directory.is_some_and(|path| !relative(path)) {
+        return Err("Cargo output directory must stay inside the checkout".into());
+    }
+    let output_names = component
+        .get("output_names")
+        .map(|value| {
+            let names = value
+                .as_table()
+                .ok_or("Expected a Cargo output name table")?;
+            for (original, output) in names {
+                let valid = |name: &str| {
+                    super::literal(name)
+                        && !name.contains(['/', '+'])
+                        && !matches!(name, "." | "..")
+                };
+                if !valid(original) || output.as_str().is_none_or(|value| !valid(value)) {
+                    return Err("Cargo output names must be literal filenames");
+                }
+            }
+            Ok(names)
+        })
+        .transpose()?;
+    for key in [
+        "cwd",
+        "environment",
+        "toolchain_environment",
+        "build_std",
+        "timeout",
+        "output_directory",
+        "output_names",
+    ] {
+        cargo.remove(key);
+    }
+    let mut actions = Vec::new();
+    for operation in ["fetch", "fmt", "fmt-check", "lint", "unit", "build"] {
+        let Some(mut argv) = super::cargo_command(&root, &cargo, operation)? else {
+            continue;
+        };
+        for flag in ["--manifest-path", "--target-dir"] {
+            if let Some(position) = argv.iter().position(|argument| argument == flag) {
+                let path = path_from(&directory, &root.join(&argv[position + 1]));
+                argv[position + 1] = path
+                    .to_str()
+                    .ok_or("Expected a UTF-8 Cargo path")?
+                    .to_owned();
+            }
+        }
+        if build_std && !matches!(operation, "fmt" | "fmt-check") {
+            argv.insert(2, "-Zbuild-std".into());
+        }
+        let output = (operation == "build"
+            && (output_directory.is_some() || output_names.is_some()))
+        .then(|| json!({"directory": output_directory, "names": output_names}));
+        actions.push(json!({"operation": operation, "argv": argv, "cwd": cwd,
+                            "environment": environment, "toolchain_environment": toolchain,
+                            "timeout_seconds": timeout, "output": output}));
+    }
+    Ok(actions)
+}
+
+fn environment_name(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|value| value.is_ascii_uppercase())
+        && name
+            .bytes()
+            .all(|value| value.is_ascii_uppercase() || value.is_ascii_digit() || value == b'_')
+}
+
+pub(super) fn react_native_cargo_tests(root: &Path, components: &Value) -> Result<Vec<Json>> {
+    let tests = components
+        .get("rust_tests")
+        .and_then(Value::as_array)
+        .ok_or("Expected a list of application Cargo checks")?;
+    let cargo = components
+        .get("rust")
+        .and_then(Value::as_array)
+        .ok_or("Application Cargo checks require native Rust components")?;
+    tests
+        .iter()
+        .map(|test| {
+            let test = test
+                .as_table()
+                .ok_or("Expected an application Cargo check table")?;
+            if test
+                .keys()
+                .any(|key| !matches!(key.as_str(), "manifest" | "selectors" | "suite"))
+            {
+                return Err("Unsupported application Cargo check key".into());
+            }
+            let manifest = text(test, "manifest")?.ok_or("Missing Cargo test manifest")?;
+            let suite = text(test, "suite")?
+                .filter(|suite| matches!(*suite, "unit" | "integration"))
+                .ok_or("Expected a unit or integration Cargo check")?;
+            let selectors = test
+                .get("selectors")
+                .and_then(Value::as_table)
+                .ok_or("Expected explicit Cargo test selectors")?;
+            // The application recipe uses the first variant of each manifest as its test base.
+            let mut selected = cargo
+                .iter()
+                .filter_map(Value::as_table)
+                .find(|component| {
+                    component.get("manifest").and_then(Value::as_str) == Some(manifest)
+                })
+                .ok_or("Application Cargo test must select an existing manifest")?
+                .clone();
+            selected.insert("test".into(), Value::Table(selectors.clone()));
+            let mut step = cargo_steps(root, &selected)?
+                .into_iter()
+                .find(|step| step["operation"] == "unit")
+                .ok_or("Application Cargo test is disabled")?;
+            step["suite"] = json!(suite);
+            Ok(step)
+        })
+        .collect()
+}
+
 pub(super) fn test_commands(
     root: &Path,
     tests: Option<&Value>,
@@ -92,10 +251,10 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
         return Err(format!("Unsupported native test key {key}").into());
     }
     let runner = text(entry, "runner")?.ok_or("Expected a native test runner")?;
-    if let Some(name) = text(entry, "name")? {
-        if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
-            return Err("Expected a bounded native test name".into());
-        }
+    if let Some(name) = text(entry, "name")?
+        && (name.is_empty() || name.len() > 128 || name.chars().any(char::is_control))
+    {
+        return Err("Expected a bounded native test name".into());
     }
     let source = text(entry, "path")?.ok_or("Expected a native test source")?;
     let inferred_project;
@@ -394,6 +553,110 @@ fn path_from(directory: &Path, program: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_cargo_tests_use_the_first_manifest_variant_and_declared_selectors() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        std::fs::create_dir(root.join("api")).unwrap();
+        std::fs::write(root.join("api/Cargo.toml"), "").unwrap();
+        let components: Value = toml::from_str(
+            r#"
+            [[rust]]
+            manifest = "api/Cargo.toml"
+            no_default_features = true
+            environment = { SOURCE_REVISION = "{revision}" }
+
+            [[rust]]
+            manifest = "api/Cargo.toml"
+            features = ["fixture"]
+
+            [[rust_tests]]
+            manifest = "api/Cargo.toml"
+            suite = "integration"
+            selectors = { features = ["integration"], no_default_features = false, lib = true }
+        "#,
+        )
+        .unwrap();
+        let plan = react_native_cargo_tests(root, &components).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0]["suite"], "integration");
+        assert_eq!(
+            plan[0]["environment"],
+            json!({"SOURCE_REVISION":"{revision}"})
+        );
+        assert_eq!(
+            plan[0]["argv"],
+            json!([
+                "cargo",
+                "test",
+                "--locked",
+                "--offline",
+                "--manifest-path",
+                Path::new("api/Cargo.toml"),
+                "--features",
+                "integration",
+                "--lib"
+            ])
+        );
+    }
+
+    #[test]
+    fn game_cargo_plan_preserves_nightly_and_staged_binary_context() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        std::fs::create_dir_all(root.join("app/rust")).unwrap();
+        std::fs::write(root.join("app/rust/Cargo.toml"), "").unwrap();
+        let declaration: Table = toml::from_str(
+            r#"
+            manifest = "app/rust/Cargo.toml"
+            cwd = "app/rust"
+            target = "wasm32-unknown-emscripten"
+            target_directory = ".artifacts/rust-target"
+            toolchain_environment = "RUST_NIGHTLY"
+            build_std = true
+            profile = "release"
+            timeout = 900
+            output_directory = "public/artifacts"
+            output_names = { engine = "engine.wasm" }
+            environment = { RUSTFLAGS = "-C target-feature=+crt-static" }
+        "#,
+        )
+        .unwrap();
+        let plan = cargo_steps(root, &declaration).unwrap();
+        let build = plan
+            .iter()
+            .find(|step| step["operation"] == "build")
+            .unwrap();
+        assert_eq!(build["cwd"], "app/rust");
+        assert_eq!(build["toolchain_environment"], "RUST_NIGHTLY");
+        assert_eq!(
+            build["environment"]["RUSTFLAGS"],
+            "-C target-feature=+crt-static"
+        );
+        assert_eq!(build["timeout_seconds"], 900);
+        assert_eq!(
+            build["output"],
+            json!({"directory":"public/artifacts", "names":{"engine":"engine.wasm"}})
+        );
+        assert_eq!(
+            build["argv"],
+            json!([
+                "cargo",
+                "build",
+                "-Zbuild-std",
+                "--locked",
+                "--offline",
+                "--manifest-path",
+                "Cargo.toml",
+                "--target",
+                "wasm32-unknown-emscripten",
+                "--target-dir",
+                Path::new("../..").join(".artifacts/rust-target"),
+                "--release"
+            ])
+        );
+    }
 
     #[test]
     fn game_conversion_preserves_deferred_checks_and_node_discovery() {
