@@ -63,6 +63,23 @@ fn r_check_all_valid_rust_cli_configuration() {
 }
 
 #[test]
+fn r_check_requires_bun_updates_for_nested_lockfiles() {
+    let repo = Repository::new();
+    repo.write("app/bun.lock", "{}\n");
+    assert!(repo.findings().iter().any(|finding| {
+        finding.rule == Rule::Dependabot && finding.message.contains("bun ecosystem")
+    }));
+
+    repo.write(
+        ".github/dependabot.yml",
+        format!(
+            "{DEPENDABOT}\n  - package-ecosystem: bun\n    directory: /app\n    schedule:\n      interval: weekly\n"
+        ),
+    );
+    assert!(repo.findings().is_empty());
+}
+
+#[test]
 fn r_check_requires_reviewed_readme_and_rejects_other_tracked_docs() {
     use sha2::{Digest, Sha256};
 

@@ -116,6 +116,7 @@ fn check_dependabot(check: &mut Check<'_>, paths: &BTreeSet<String>) {
                 .iter()
                 .any(|path| basename(path) == "package-lock.json"),
         ),
+        ("bun", paths.iter().any(|path| basename(path) == "bun.lock")),
         ("docker", paths.iter().any(|path| dockerfile(path))),
     ] {
         if required && ecosystem(name).next().is_none() {
