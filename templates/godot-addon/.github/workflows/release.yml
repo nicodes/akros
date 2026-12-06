@@ -34,7 +34,7 @@ jobs:
       - id: identity
         env:
           BUMP: ${{ inputs.bump }}
-        run: akros release plan --tag-prefix '@TAG_PREFIX@' --first 0.0.1 --bump "$BUMP" --version-file addon/plugin.cfg
+        run: akros release plan --tag-prefix '@TAG_PREFIX@' @INITIAL_VERSION@ --bump "$BUMP" --version-file addon/plugin.cfg
 
   validate:
     needs: identity

@@ -14,6 +14,14 @@ fn r_check_config_defaults_and_optional_policy() {
     assert!(config.merge.sensitive.is_empty());
     assert!(!config.check.blacksmith);
 
+    let actions = Config::parse("version = 1\nstack = 'github-actions'").unwrap();
+    assert_eq!(actions.stack, Stack::GithubActions);
+    assert_eq!(actions.stack.as_str(), "github-actions");
+    assert_eq!(
+        actions.stack.required_workflows(),
+        ["ci.yml", "release.yml", "merge.yml"]
+    );
+
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/configured");
     let config = Config::load(&fixture).unwrap();
     assert_eq!(config.stack, Stack::GodotAddon);
