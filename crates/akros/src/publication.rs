@@ -248,13 +248,21 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                 .map(|name| token(name))
                 .transpose()?;
             extras.extend(notes_file);
-            if let Some(names) = options.get("--extra-assets") {
-                if addon_asset.is_some() {
-                    return Err("Add-on companion files must use --evidence-assets".into());
+            let manifest_extras = match options.get("--extra-assets") {
+                Some(names) if addon_asset.is_none() => {
+                    let mut unique = BTreeSet::new();
+                    for name in names.split(',') {
+                        if !unique.insert(token(name)?) {
+                            return Err("Declared extra release assets must be unique".into());
+                        }
+                    }
+                    unique
                 }
-                extras.extend(names.split(',').map(token).collect::<Result<Vec<_>>>()?);
-            }
-            let mut verified = verified_assets(directory, &identity, metadata, &extras)?;
+                Some(_) => return Err("Add-on companion files must use --evidence-assets".into()),
+                None => BTreeSet::new(),
+            };
+            let mut verified =
+                verified_assets(directory, &identity, metadata, &extras, &manifest_extras)?;
             let mut registry_asset = None;
             if let Some(asset) = &addon_asset {
                 if embedded {
@@ -702,8 +710,9 @@ fn verified_assets(
     identity: &ReleaseIdentity,
     metadata: Option<(&str, &str)>,
     extras: &[&str],
+    manifest_extras: &BTreeSet<&str>,
 ) -> Result<BTreeMap<String, String>> {
-    let assets = checked_assets(directory, metadata, extras)?;
+    let assets = checked_assets(directory, metadata, extras, manifest_extras)?;
     for asset in assets.keys() {
         let mut command = Command::new("gh");
         command
@@ -729,6 +738,7 @@ fn checked_assets(
     directory: &Path,
     metadata: Option<(&str, &str)>,
     extras: &[&str],
+    manifest_extras: &BTreeSet<&str>,
 ) -> Result<BTreeMap<String, String>> {
     let manifest_path = directory.join(CHECKSUMS);
     let manifest_info = manifest_path.symlink_metadata()?;
@@ -749,7 +759,7 @@ fn checked_assets(
             token(name)?;
         }
         let archive = name.ends_with(".tar.gz") || name.ends_with(".zip");
-        if (!archive && name != "install.sh")
+        if (!archive && name != "install.sh" && !manifest_extras.contains(name))
             || assets.insert(name.to_owned(), digest.to_owned()).is_some()
             || hash(&directory.join(name))? != digest
         {
@@ -762,6 +772,12 @@ fn checked_assets(
     }
     if archive_count == 0 {
         return Err("Release checksum manifest has no native archive".into());
+    }
+    if manifest_extras
+        .iter()
+        .any(|name| !assets.contains_key(*name))
+    {
+        return Err("The release checksum manifest is missing a declared extra asset".into());
     }
     assets.insert(CHECKSUMS.to_owned(), hash(&manifest_path)?);
     if let Some((revision, version)) = metadata {
@@ -776,7 +792,7 @@ fn checked_assets(
         }
         assets.insert("release.json".to_owned(), hash(&path)?);
     }
-    if extras.len() > 34 {
+    if extras.len() + manifest_extras.len() > 34 {
         return Err(
             "A release can include at most 32 extra assets, one add-on checksum and release notes"
                 .into(),
@@ -1158,12 +1174,18 @@ mod tests {
     fn r_release_accept_refuses_extra_duplicate_and_changed_assets() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
+        let no_manifest_extras = &BTreeSet::new();
         let archive = "fixture_Linux_x86_64.tar.gz";
         fs::write(path.join(archive), "sample").unwrap();
         let digest = hash(&path.join(archive)).unwrap();
         let expected = format!("{digest}  {archive}\n");
         fs::write(path.join(CHECKSUMS), &expected).unwrap();
-        assert_eq!(checked_assets(path, None, &[]).unwrap().len(), 2);
+        assert_eq!(
+            checked_assets(path, None, &[], no_manifest_extras)
+                .unwrap()
+                .len(),
+            2
+        );
 
         let revision = "8e500725b8e19ea896755624b66f52d931ebbeba";
         fs::write(
@@ -1171,10 +1193,10 @@ mod tests {
             json!({"revision": revision, "version": "v0.1.0"}).to_string(),
         )
         .unwrap();
-        assert!(checked_assets(path, None, &[]).is_err());
-        assert!(checked_assets(path, Some((revision, "v0.1.1")), &[]).is_err());
+        assert!(checked_assets(path, None, &[], no_manifest_extras).is_err());
+        assert!(checked_assets(path, Some((revision, "v0.1.1")), &[], no_manifest_extras).is_err());
         assert_eq!(
-            checked_assets(path, Some((revision, "v0.1.0")), &[])
+            checked_assets(path, Some((revision, "v0.1.0")), &[], no_manifest_extras)
                 .unwrap()
                 .len(),
             3
@@ -1182,17 +1204,34 @@ mod tests {
         fs::remove_file(path.join("release.json")).unwrap();
 
         fs::write(path.join("extra"), "extra").unwrap();
-        assert!(checked_assets(path, None, &[]).is_err());
-        assert_eq!(checked_assets(path, None, &["extra"]).unwrap().len(), 3);
-        assert!(checked_assets(path, None, &["extra", "extra"]).is_err());
+        assert!(checked_assets(path, None, &[], no_manifest_extras).is_err());
+        assert_eq!(
+            checked_assets(path, None, &["extra"], no_manifest_extras)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(checked_assets(path, None, &["extra", "extra"], no_manifest_extras).is_err());
+        let declared = BTreeSet::from(["extra"]);
+        assert!(checked_assets(path, None, &[], &declared).is_err());
+        let extra_digest = hash(&path.join("extra")).unwrap();
+        fs::write(
+            path.join(CHECKSUMS),
+            format!("{expected}{extra_digest}  extra\n"),
+        )
+        .unwrap();
+        assert!(checked_assets(path, None, &[], no_manifest_extras).is_err());
+        assert_eq!(checked_assets(path, None, &[], &declared).unwrap().len(), 3);
+        assert!(checked_assets(path, None, &["extra"], &declared).is_err());
+        fs::write(path.join(CHECKSUMS), &expected).unwrap();
         fs::remove_file(path.join("extra")).unwrap();
-        assert!(checked_assets(path, None, &["extra"]).is_err());
+        assert!(checked_assets(path, None, &["extra"], no_manifest_extras).is_err());
 
         fs::write(path.join(CHECKSUMS), expected.repeat(2)).unwrap();
-        assert!(checked_assets(path, None, &[]).is_err());
+        assert!(checked_assets(path, None, &[], no_manifest_extras).is_err());
         fs::write(path.join(CHECKSUMS), &expected).unwrap();
 
         fs::write(path.join(archive), "modified").unwrap();
-        assert!(checked_assets(path, None, &[]).is_err());
+        assert!(checked_assets(path, None, &[], no_manifest_extras).is_err());
     }
 }
