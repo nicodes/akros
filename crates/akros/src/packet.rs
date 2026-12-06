@@ -577,6 +577,33 @@ fn instantiate_preview(workload: &mut Value, instance: &str) -> Result<()> {
             probe["url"] = Value::String(format!("https://{host}/{path}"));
         }
     }
+    if let Some(services) = workload.get_mut("services").and_then(Value::as_object_mut) {
+        for service in services.values_mut() {
+            let Some(environment) = service
+                .get_mut("environment")
+                .and_then(Value::as_object_mut)
+            else {
+                continue;
+            };
+            for value in environment.values_mut() {
+                let Some(template) = value
+                    .as_str()
+                    .and_then(|value| value.strip_prefix("https://"))
+                else {
+                    continue;
+                };
+                if template.starts_with("{instance}") {
+                    let host = preview_host(template, instance)?;
+                    if !hosts.contains(&host) {
+                        return Err(
+                            "Preview service origin differs from its declared routes".into()
+                        );
+                    }
+                    *value = Value::String(format!("https://{host}"));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -620,7 +647,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn r_preview_routes_have_exact_instance_and_readiness_origins() {
+    fn r_preview_routes_bind_readiness_and_service_origins_to_the_instance() {
         let declared = json!({
             "routes": [
                 {"host": "{instance}.preview.example", "path": "/"},
@@ -630,7 +657,11 @@ mod tests {
                 {"url": "https://{instance}.preview.example/", "status": 200},
                 {"url": "https://{instance}-api.preview.example/readyz", "contains": "{revision}"},
             ],
-            "services": {"api": {"environment": {"VALUE": "{instance}"}}},
+            "services": {"api": {"environment": {
+                "VALUE": "{instance}",
+                "APP_ORIGIN": "https://{instance}.preview.example",
+                "ISSUER": "https://auth.example",
+            }}},
         });
         let mut workload = declared.clone();
         instantiate_preview(&mut workload, "pr-42").unwrap();
@@ -641,11 +672,26 @@ mod tests {
             "https://pr-42-api.preview.example/readyz"
         );
         assert_eq!(workload["readiness"][1]["contains"], "{revision}");
-        assert_eq!(workload["services"], declared["services"]);
+        assert_eq!(
+            workload["services"]["api"]["environment"],
+            json!({
+                "VALUE": "{instance}",
+                "APP_ORIGIN": "https://pr-42.preview.example",
+                "ISSUER": "https://auth.example",
+            })
+        );
 
         let mut outside_routes = declared.clone();
         outside_routes["readiness"][0]["url"] = json!("https://{instance}.other.example/");
         assert!(instantiate_preview(&mut outside_routes, "pr-42").is_err());
+        for origin in [
+            "https://{instance}.other.example",
+            "https://{instance}.preview.example/extra",
+        ] {
+            let mut invalid = declared.clone();
+            invalid["services"]["api"]["environment"]["APP_ORIGIN"] = json!(origin);
+            assert!(instantiate_preview(&mut invalid, "pr-42").is_err());
+        }
         let mut literal = declared.clone();
         literal["routes"][0]["host"] = json!("production.preview.example");
         assert!(instantiate_preview(&mut literal, "pr-42").is_err());
