@@ -1,4 +1,5 @@
 mod addon;
+mod pe;
 
 use flate2::{Compression, GzBuilder};
 use semver::Version;
@@ -37,6 +38,7 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
             "--binary",
             "--target",
             "--archive-files",
+            "--static-windows-crt",
             "--addon",
             "--script-uids",
         ],
@@ -44,9 +46,14 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
     token(required(&options, "--tag")?)?;
     let output = PathBuf::from(required(&options, "--output")?);
     if let Some(name) = options.get("--addon") {
-        if ["--binary", "--target", "--archive-files"]
-            .iter()
-            .any(|flag| options.contains_key(*flag))
+        if [
+            "--binary",
+            "--target",
+            "--archive-files",
+            "--static-windows-crt",
+        ]
+        .iter()
+        .any(|flag| options.contains_key(*flag))
         {
             return Err(
                 "An addon archive uses its package manifest for contents and targets".into(),
@@ -101,6 +108,12 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
             source.display()
         )
         .into());
+    }
+    let static_crt = options
+        .get("--static-windows-crt")
+        .map_or(Ok(false), |value| value.parse())?;
+    if windows && static_crt {
+        pe::verify(&source, arch)?;
     }
     let documents = archive_files(
         &env::current_dir()?.canonicalize()?,

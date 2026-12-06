@@ -437,6 +437,11 @@ fn render_mise(
 
 fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Result<Vec<String>> {
     let components = section(manifest, "components")?;
+    let static_crt = if native {
+        "case \"$AKROS_RUST_TARGET\" in *-pc-windows-msvc) export RUSTFLAGS=\"${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static\" ;; esac; "
+    } else {
+        ""
+    };
     let mut operations = node(plan, "build")?;
     let ui = components
         .get("ui")
@@ -521,7 +526,7 @@ fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Re
         let executable =
             format!("\"${{CARGO_TARGET_DIR:-target}}{target_path}/release/{binary}$suffix\"");
         let mut operation = format!(
-            "{}; COMMIT=$(git rev-parse HEAD); VERSION=${{AKROS_RELEASE_TAG:-${{VERSION:-dev}}}}; {version}DATE=${{AKROS_RELEASE_DATE:-${{DATE:-unknown}}}}; env COMMIT=\"$COMMIT\" VERSION=\"$VERSION\" DATE=\"$DATE\" {}{target}; actual=$({executable} {}) && expected=$({check}) && test \"$actual\" = \"$expected\"",
+            "{}; {static_crt}COMMIT=$(git rev-parse HEAD); VERSION=${{AKROS_RELEASE_TAG:-${{VERSION:-dev}}}}; {version}DATE=${{AKROS_RELEASE_DATE:-${{DATE:-unknown}}}}; env COMMIT=\"$COMMIT\" VERSION=\"$VERSION\" DATE=\"$DATE\" {}{target}; actual=$({executable} {}) && expected=$({check}) && test \"$actual\" = \"$expected\"",
             executable_suffix(),
             render_command(&cargo[0])?,
             shell(args[0]),
@@ -567,9 +572,9 @@ fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Re
             .get("environment")
             .and_then(Value::as_table)
             .ok_or("Expected the native role build environment")?;
-        let mut command =
-            "AKROS_COMMIT=$(git rev-parse HEAD); AKROS_VERSION=${AKROS_RELEASE_TAG:-devel}; env"
-                .to_owned();
+        let mut command = format!(
+            "{static_crt}AKROS_COMMIT=$(git rev-parse HEAD); AKROS_VERSION=${{AKROS_RELEASE_TAG:-devel}}; env"
+        );
         for (name, template) in environment {
             if name.is_empty()
                 || !name
@@ -620,8 +625,13 @@ fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Re
     } else {
         format!(" --archive-files {}", shell(&files.join(",")))
     };
+    let linkage_check = if native {
+        " --static-windows-crt true"
+    } else {
+        ""
+    };
     operations.push(format!(
-        "akros package --tag \"${{AKROS_RELEASE_TAG:-build}}\" --binary {}{target} --output dist{archive_files}",
+        "akros package --tag \"${{AKROS_RELEASE_TAG:-build}}\" --binary {}{target} --output dist{archive_files}{linkage_check}",
         shell(binary)
     ));
     if boolean(package, "release_metadata")? == Some(true) {
