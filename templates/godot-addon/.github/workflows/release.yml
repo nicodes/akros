@@ -1,13 +1,7 @@
 name: release
 on:
   workflow_dispatch:
-    inputs:
-      bump:
-        description: Version increment matching the add-on plugin version
-        type: choice
-        default: patch
-        options: [patch, minor, major]
-@RETRY_INPUTS@
+@RELEASE_INPUTS@
 permissions: {}
 
 concurrency:
@@ -32,9 +26,7 @@ jobs:
         with:
           task: binary-only
       - id: identity
-        env:
-          BUMP: ${{ inputs.bump }}
-        run: akros release plan --tag-prefix '@TAG_PREFIX@' @INITIAL_VERSION@ --bump "$BUMP" --version-file addon/plugin.cfg
+@BUMP_ENV@        run: akros release plan --tag-prefix '@TAG_PREFIX@' @PLAN_MODE@ --version-file addon/plugin.cfg@ADDON_RESUME@
 
   validate:
     needs: identity
@@ -95,11 +87,13 @@ jobs:
       attestations: read
     outputs:
       asset: ${{ steps.release.outputs.asset }}
+      sha256: ${{ steps.release.outputs.sha256 }}
+      commit: ${{ steps.release.outputs.commit }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: ./.akros
+@PUBLISH_FETCH@      - uses: ./.akros
         with:
           task: binary-only
       - uses: actions/download-artifact@v8
@@ -110,7 +104,7 @@ jobs:
         env:
           TAG: ${{ needs.identity.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
-        run: akros release publish --tag "$TAG" --assets release-dist --addon '@ADDON_NAME@'@ADDON_PUBLISH_ARGS@
+        run: akros release publish --tag "$TAG" --assets release-dist --addon '@ADDON_NAME@'@ADDON_PUBLISH_ARGS@@ADDON_RESUME@
 
   registry:
     needs: [identity, publish]
@@ -126,9 +120,11 @@ jobs:
       - uses: ./.akros
         with:
           task: binary-only
-      - uses: aviorstudio/gdam-actions/publish@3a46007e296e60e15a4ad47727ad33046e52e6ea
+      - uses: aviorstudio/gdam-actions/publish@@REGISTRY_RETRY_SHA@
         with:
           tag: ${{ needs.identity.outputs.tag }}
           asset: ${{ needs.publish.outputs.asset }}
+          expected-sha256: ${{ needs.publish.outputs.sha256 }}
+          expected-commit: ${{ needs.publish.outputs.commit }}
           api-key: ${{ secrets.GDAM_API_KEY }}
 @RETRY_JOB@

@@ -182,6 +182,7 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                     "--metadata",
                     "--addon-checksum",
                     "--evidence-assets",
+                    "--resume",
                 ],
             )?;
             let tag = token(required(&options, "--tag")?)?;
@@ -239,15 +240,24 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                 }
                 verified.remove(CHECKSUMS);
             }
+            let resume = resume_enabled(options.get("--resume"))?;
+            if resume && (verb != "publish" || addon_asset.is_none()) {
+                return Err("Resume applies to add-on publication only".into());
+            }
             if verb == "publish" {
                 if addon_asset.is_some() {
                     identity.require_current_main()?;
                 }
-                publish(tag, directory, &verified, &identity)?;
+                publish(tag, directory, &verified, &identity, resume)?;
                 if let Some(asset) = addon_asset
                     && let Some(path) = env::var_os("GITHUB_OUTPUT")
                 {
-                    writeln!(OpenOptions::new().append(true).open(path)?, "asset={asset}")?;
+                    writeln!(
+                        OpenOptions::new().append(true).open(path)?,
+                        "asset={asset}\ncommit={}\nsha256={}",
+                        identity.sha,
+                        verified[&asset]
+                    )?;
                 }
             }
             Ok(())
@@ -427,6 +437,8 @@ fn plan(arguments: &[OsString]) -> Result<()> {
             "--first",
             "--version-file",
             "--baseline",
+            "--mode",
+            "--resume",
         ],
     )?;
     let prefix = token(options.get("--tag-prefix").map_or("v", String::as_str))?;
@@ -452,7 +464,36 @@ fn plan(arguments: &[OsString]) -> Result<()> {
     {
         return Err("Expected a stable release baseline".into());
     }
-    let version = next_version(&tags, prefix, bump, first, baseline)?;
+    let resume = resume_enabled(options.get("--resume"))?;
+    let mode = options.get("--mode").map_or("bump", String::as_str);
+    let version_file = options.get("--version-file").map(String::as_str);
+    if !matches!(mode, "bump" | "plugin")
+        || (resume || mode == "plugin") && version_file != Some("addon/plugin.cfg")
+    {
+        return Err("Plugin release mode and resume require addon/plugin.cfg".into());
+    }
+    let version = if mode == "plugin" {
+        addon::plugin_version(&env::current_dir()?)?
+    } else {
+        let next = next_version(&tags, prefix, bump, first, baseline)?;
+        if resume {
+            let declared = addon::plugin_version(&env::current_dir()?)?;
+            let reference = format!("refs/tags/{prefix}{declared}^{{commit}}");
+            let prior = Command::new("git")
+                .args(["rev-parse", "--verify", &reference])
+                .output()?;
+            if prior.status.success()
+                && String::from_utf8(prior.stdout)?.trim()
+                    == command_output(Command::new("git").args(["rev-parse", "HEAD"]))?.trim()
+            {
+                declared
+            } else {
+                next
+            }
+        } else {
+            next
+        }
+    };
     if let Some(path) = options.get("--version-file") {
         match path.as_str() {
             "addon/plugin.cfg" => addon::check_version(&env::current_dir()?, &version)?,
@@ -483,6 +524,14 @@ fn plan(arguments: &[OsString]) -> Result<()> {
     }
     println!("{}", json!({"version": version.to_string(), "tag": tag}));
     Ok(())
+}
+
+fn resume_enabled(value: Option<&String>) -> Result<bool> {
+    match value.map(String::as_str) {
+        None => Ok(false),
+        Some("true") => Ok(true),
+        _ => Err("Expected --resume true for an add-on release".into()),
+    }
 }
 
 fn next_version(
@@ -669,6 +718,7 @@ fn publish(
     directory: &Path,
     assets: &BTreeMap<String, String>,
     identity: &ReleaseIdentity,
+    resume: bool,
 ) -> Result<()> {
     let ref_path = format!("repos/{}/git/matching-refs/tags/{tag}", identity.repository);
     let tag_ref = format!("refs/tags/{tag}");
@@ -679,8 +729,28 @@ fn publish(
             .into_iter()
             .find(|reference| reference["ref"].as_str() == Some(&tag_ref)))
     };
-    if read_tag()?.is_some() {
-        return Err("The requested release tag already exists".into());
+    if let Some(reference) = read_tag()? {
+        if !resume {
+            return Err("The requested release tag already exists".into());
+        }
+        let object = reference["object"]["sha"]
+            .as_str()
+            .ok_or("The existing release tag has no object identity")?;
+        let target = command_output(Command::new("git").args(["rev-parse", "--verify", &tag_ref]))?;
+        let commit = command_output(Command::new("git").args([
+            "rev-parse",
+            "--verify",
+            &format!("{tag_ref}^{{commit}}"),
+        ]))?;
+        if target.trim() != object || commit.trim() != identity.sha {
+            return Err("The existing release tag differs from the accepted source".into());
+        }
+        verify_published_assets(tag, assets, identity)?;
+        if read_tag()? != Some(reference) {
+            return Err("The existing release tag changed during resume".into());
+        }
+        identity.require_current_main()?;
+        return Ok(());
     }
     let notes = format!("Release built from {}.", identity.sha);
     let mut view = Command::new("gh");
@@ -782,6 +852,73 @@ fn publish(
     Ok(())
 }
 
+fn verify_published_assets(
+    tag: &str,
+    assets: &BTreeMap<String, String>,
+    identity: &ReleaseIdentity,
+) -> Result<()> {
+    let verify = || -> Result<()> {
+        let release: Value = serde_json::from_str(&command_output(Command::new("gh").args([
+            "api",
+            &format!("repos/{}/releases/tags/{tag}", identity.repository),
+        ]))?)?;
+        check_resume_release(&release, tag, &identity.sha, assets)
+    };
+    verify()?;
+    let scratch = tempfile::tempdir()?;
+    for (name, digest) in assets {
+        command_output(
+            Command::new("gh")
+                .args([
+                    "release",
+                    "download",
+                    tag,
+                    "--repo",
+                    &identity.repository,
+                    "--pattern",
+                    name,
+                    "--dir",
+                ])
+                .arg(scratch.path()),
+        )?;
+        if hash(&scratch.path().join(name))? != *digest {
+            return Err("A downloaded resume asset differs from the accepted bytes".into());
+        }
+    }
+    verify()
+}
+
+fn check_resume_release(
+    release: &Value,
+    tag: &str,
+    source: &str,
+    assets: &BTreeMap<String, String>,
+) -> Result<()> {
+    let remote = release["assets"]
+        .as_array()
+        .ok_or("Existing release has no assets")?;
+    if release["tag_name"].as_str() != Some(tag)
+        || release["draft"].as_bool() != Some(false)
+        || release["prerelease"].as_bool() != Some(false)
+        || release["target_commitish"].as_str() != Some(source)
+        || remote.len() != assets.len()
+        || assets.iter().any(|(name, digest)| {
+            let expected = format!("sha256:{digest}");
+            remote
+                .iter()
+                .filter(|asset| {
+                    asset["name"].as_str() == Some(name)
+                        && asset["digest"].as_str() == Some(&expected)
+                })
+                .count()
+                != 1
+        })
+    {
+        return Err("The published release differs from the accepted source or assets".into());
+    }
+    Ok(())
+}
+
 fn hash(path: &Path) -> Result<String> {
     const LIMIT: u64 = 1024 * 1024 * 1024;
     let metadata = path.symlink_metadata()?;
@@ -813,6 +950,26 @@ fn command_output(command: &mut Command) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r_addon_resume_requires_the_exact_published_asset_set() {
+        let assets = BTreeMap::from([
+            ("@owner_addon.zip".into(), "a".repeat(64)),
+            ("@owner_addon.zip.sha256".into(), "b".repeat(64)),
+        ]);
+        let original = json!({
+            "tag_name": "v0.0.2", "draft": false, "prerelease": false, "target_commitish": "exact",
+            "assets": [
+                {"name":"@owner_addon.zip", "digest":format!("sha256:{}", "a".repeat(64))},
+                {"name":"@owner_addon.zip.sha256", "digest":format!("sha256:{}", "b".repeat(64))}
+            ]
+        });
+        assert!(check_resume_release(&original, "v0.0.2", "exact", &assets).is_ok());
+        let mut changed = original.clone();
+        changed["assets"][1]["digest"] = json!(format!("sha256:{}", "c".repeat(64)));
+        assert!(check_resume_release(&changed, "v0.0.2", "exact", &assets).is_err());
+        assert!(check_resume_release(&original, "v0.0.2", "another source", &assets).is_err());
+    }
 
     #[test]
     fn r_release_plan_accepts_only_matching_stable_tags() {
