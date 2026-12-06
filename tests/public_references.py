@@ -24,6 +24,7 @@ PUBLIC = {
     b"embarkstudios/cargo-deny",
     b"gitleaks/gitleaks",
     b"godotengine/godot",
+    b"godotengine/godot-builds",
     b"jdx/mise-action",
     b"koalaman/shellcheck",
     b"nicodes/akros",
