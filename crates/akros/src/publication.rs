@@ -203,6 +203,7 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                     "--embedded-addon",
                     "--notes-file",
                     "--extra-assets",
+                    "--current-main",
                 ],
             )?;
             let tag = token(required(&options, "--tag")?)?;
@@ -236,10 +237,7 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                 _ => return Err("The add-on checksum option requires an add-on and true".into()),
             };
             let mut extras: Vec<_> = match options.get("--evidence-assets") {
-                Some(names) if addon_asset.is_some() => {
-                    names.split(',').map(token).collect::<Result<_>>()?
-                }
-                Some(_) => return Err("Evidence asset names require an add-on release".into()),
+                Some(names) => names.split(',').map(token).collect::<Result<_>>()?,
                 None => Vec::new(),
             };
             extras.extend(checksum.as_deref());
@@ -315,7 +313,9 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                 return Err("Resume applies to add-on publication only".into());
             }
             if verb == "publish" {
-                if addon_asset.is_some() {
+                if addon_asset.is_some()
+                    || enabled(options.get("--current-main"), "--current-main")?
+                {
                     identity.require_current_main()?;
                 }
                 let notes =
