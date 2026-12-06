@@ -107,6 +107,9 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
         return Err("Native test arguments cannot contain NUL bytes".into());
     }
     let mut argv = match runner {
+        "node-test" if !entry.contains_key("sentinel") && !entry.contains_key("policy") => {
+            vec!["node".to_owned(), "--test".to_owned(), path.to_owned()]
+        }
         "godot" => {
             if !program.starts_with(directory) {
                 return Err("Godot scripts must stay inside their project directory".into());
@@ -186,6 +189,8 @@ mod tests {
         for path in ["first.py", "second.py", "assertions.gd"] {
             std::fs::write(root.join(path), "").unwrap();
         }
+        std::fs::create_dir(root.join("app")).unwrap();
+        std::fs::write(root.join("app/browser.mjs"), "").unwrap();
         let tests: Value = toml::from_str(
             r#"
             [[integration]]
@@ -198,6 +203,12 @@ mod tests {
             sentinel = "TEST_FAILURES:0"
             timeout = 60
             policy = { assertions_regex = '^TEST_ASSERTIONS_REACHED:([1-9][0-9]*)$' }
+
+            [[e2e]]
+            runner = "node-test"
+            path = "app/browser.mjs"
+            cwd = "app"
+            timeout = 120
         "#,
         )
         .unwrap();
@@ -216,6 +227,12 @@ mod tests {
                     "--sentinel", "TEST_FAILURES:0", "--assertions-regex", "^TEST_ASSERTIONS_REACHED:([1-9][0-9]*)$", "--timeout", "60"],
                 "cwd": ".", "timeout_seconds": 60,
             })]
+        );
+        assert_eq!(
+            commands["e2e"],
+            [
+                json!({"argv": ["node", "--test", "browser.mjs"], "cwd": "app", "timeout_seconds": 120})
+            ]
         );
     }
 }

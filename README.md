@@ -35,6 +35,13 @@ Verify a built add-on against its checksum and the current checkout's `package.f
 akros package --verify-addon dist/@owner_package.zip
 ```
 
+Use `--archive-files` to select the files shipped alongside a native executable. An entry of the form `name=path` gives a repository file its name in the archive.
+
+```sh
+akros package --tag build --binary example --output dist \
+  --archive-files README.md,LICENSE,notices.txt=vendor/NOTICE
+```
+
 ## Migration
 
 Use `akros init --from-cookbook` to inspect a conversion plan. For a supported flat Godot add-on, `akros init --from-cookbook --yes` replaces the generated configuration. Run `mise lock` afterwards to lock the tool versions, then run setup, build, and the repository checks.
