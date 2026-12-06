@@ -3,6 +3,7 @@
 mod clean;
 mod enrollment;
 mod godot;
+mod packet;
 mod publication;
 mod reconciliation;
 mod runtime;
@@ -20,6 +21,7 @@ Commands:
   template  Display a current stack template
   merge     Check or reconcile dependency updates
   package   Archive a built application
+  packet    Prepare or verify a Komizo delivery packet
   release   Plan, verify, or publish an application release
   godot     Validate native Godot tests and select suites for a shard
   runtime-inputs  Prepare application runtime files from a manifest
@@ -46,6 +48,9 @@ fn main() -> ExitCode {
         }
         [command, rest @ ..] if command == "package" => {
             return enrollment::finish(publication::package(rest));
+        }
+        [command, rest @ ..] if command == "packet" => {
+            return enrollment::finish(packet::run(rest));
         }
         [command, rest @ ..] if command == "release" => {
             return enrollment::finish(publication::release(rest));

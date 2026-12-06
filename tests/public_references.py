@@ -28,6 +28,7 @@ PUBLIC = {
     b"koalaman/shellcheck",
     b"nicodes/akros",
     b"nicodes/cookbook",
+    b"nicodes/komizo",
     b"nicodes/tools",
     b"rhysd/actionlint",
     b"rust-lang/crates.io-index",
