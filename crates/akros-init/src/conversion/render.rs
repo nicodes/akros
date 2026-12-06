@@ -35,7 +35,7 @@ pub(super) fn render_config(plan: &Json, stack: Stack) -> Result<String> {
     Ok(config)
 }
 
-pub(super) fn render_dependabot(root: &Path, pin: &Pin) -> Result<String> {
+pub(super) fn render_dependabot(root: &Path, pin: &Pin, stack: Stack) -> Result<String> {
     let mut dependabot = read_yaml(root, DEPENDABOT)?;
     let updates = dependabot["updates"]
         .as_array_mut()
@@ -92,6 +92,21 @@ pub(super) fn render_dependabot(root: &Path, pin: &Pin) -> Result<String> {
         "akros".to_owned(),
         replacement["updates"][0]["groups"]["akros"].clone(),
     );
+    if stack == Stack::RustCli
+        && !updates
+            .iter()
+            .any(|entry| entry["package-ecosystem"] == "cargo")
+    {
+        let cargo = replacement["updates"]
+            .as_array()
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry["package-ecosystem"] == "cargo")
+            })
+            .ok_or("Missing Cargo update policy in the Rust CLI template")?;
+        updates.push(cargo.clone());
+    }
     Ok(serde_saphyr::to_string(&dependabot)?)
 }
 

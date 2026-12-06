@@ -74,16 +74,32 @@ pub fn apply_conversion(root: &Path, pin: &Pin) -> Result<Vec<PathBuf>> {
             contents: None,
         });
     }
-    if let Some(previous) = crate::read_existing(root, ".gitattributes")? {
-        let original = std::str::from_utf8(&previous.contents)?;
-        let attributes = remove_generated(original, "SOURCE ATTRIBUTES")?;
-        if attributes != original {
-            changes.push(crate::Change {
-                path: root.join(".gitattributes"),
-                contents: (!attributes.trim().is_empty()).then_some(attributes),
-                previous: Some(previous),
+    let previous = crate::read_existing(root, ".gitattributes")?;
+    let original = previous
+        .as_ref()
+        .map(|file| std::str::from_utf8(&file.contents))
+        .transpose()?
+        .unwrap_or_default();
+    let mut attributes = remove_generated(original, "SOURCE ATTRIBUTES")?;
+    let windows = plan["stack"] == "rust-cli"
+        && source
+            .get("package")
+            .and_then(|package| package.get("native_targets"))
+            .and_then(Value::as_array)
+            .is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|target| target.get("platform").and_then(Value::as_str) == Some("Windows"))
             });
-        }
+    if windows {
+        attributes.insert_str(0, "*.sh text eol=lf\n/README.md text eol=lf\n");
+    }
+    if attributes != original {
+        changes.push(crate::Change {
+            path: root.join(".gitattributes"),
+            contents: (!attributes.trim().is_empty()).then_some(attributes),
+            previous,
+        });
     }
     crate::apply(changes)
 }

@@ -35,6 +35,11 @@ pub(super) fn render(
     };
     let validation_timeout = timeout(publication, "validation_timeout", 45)?;
     let acceptance_timeout = timeout(publication, "acceptance_timeout", 30)?;
+    let version_file = match text(publication, "cargo_manifest")? {
+        Some("Cargo.toml") => " --version-file Cargo.toml",
+        None => "",
+        _ => return Err("Expected Cargo.toml as the native release manifest".into()),
+    };
     let ci = section(manifest, "ci")?;
     supported(ci, &["single_job", "timeout_minutes"], "Rust CLI CI")?;
     let host_timeout = timeout(ci, "timeout_minutes", 45)?;
@@ -63,23 +68,27 @@ pub(super) fn render(
             "native release target",
         )?;
         let target = text(value, "target")?.ok_or("Missing native Rust target")?;
-        let (runner, platform, architecture) = match target {
-            "x86_64-unknown-linux-musl" => ("ubuntu-24.04", "Linux", "x86_64"),
-            "aarch64-unknown-linux-musl" => ("ubuntu-24.04-arm", "Linux", "arm64"),
-            "x86_64-apple-darwin" => ("macos-15-intel", "Darwin", "x86_64"),
-            "aarch64-apple-darwin" => ("macos-15", "Darwin", "arm64"),
+        let (runners, platform, architecture, extension) = match target {
+            "x86_64-unknown-linux-musl" => (&["ubuntu-24.04"][..], "Linux", "x86_64", "tar.gz"),
+            "aarch64-unknown-linux-musl" => (&["ubuntu-24.04-arm"][..], "Linux", "arm64", "tar.gz"),
+            "x86_64-apple-darwin" => (&["macos-15-intel"][..], "Darwin", "x86_64", "tar.gz"),
+            "aarch64-apple-darwin" => (&["macos-15", "macos-26"][..], "Darwin", "arm64", "tar.gz"),
+            "x86_64-pc-windows-msvc" => (&["windows-2025"][..], "Windows", "x86_64", "zip"),
+            "aarch64-pc-windows-msvc" => (&["windows-11-arm"][..], "Windows", "arm64", "zip"),
             _ => return Err(format!("Unsupported native release target {target}").into()),
         };
-        if text(value, "runner")? != Some(runner)
-            || text(value, "arch")? != Some(architecture)
+        let runner = text(value, "runner")?
+            .filter(|runner| runners.contains(runner))
+            .ok_or_else(|| format!("Expected a matching native runner for {target}"))?;
+        if text(value, "arch")? != Some(architecture)
             || text(value, "platform")? != Some(platform)
-            || text(value, "extension")? != Some("tar.gz")
+            || text(value, "extension")? != Some(extension)
         {
             return Err(
                 format!("Expected a matching runner and archive declaration for {target}").into(),
             );
         }
-        let archive = format!("{binary}_{platform}_{architecture}.tar.gz");
+        let archive = format!("{binary}_{platform}_{architecture}.{extension}");
         let release_timeout = timeout(value, "timeout_minutes", validation_timeout)?;
         let ci_timeout = previous
             .iter()
@@ -98,6 +107,7 @@ pub(super) fn render(
             architecture,
             release_timeout,
         ));
+        release_targets.push_str(&format!("            extension: {extension}\n"));
     }
     if archive_names.is_empty() {
         return Err("At least one native archive must be declared".into());
@@ -133,6 +143,7 @@ pub(super) fn render(
         .replace("@MATRIX@", release_targets.trim_end())
         .replace("@FIRST_VERSION@", first_version)
         .replace("@ACCEPTANCE_TIMEOUT@", &acceptance_timeout.to_string())
+        .replace("@VERSION_FILE@", version_file)
         .replace("@PREFIX@", prefix)
         .replace("@BINARY@", binary)
         .replace(

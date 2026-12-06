@@ -199,7 +199,7 @@ fn check_job(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    if owned {
+    if owned && !delegates_delivery(workflow, job, triggers) {
         if !steps.first().is_some_and(checkout_is_safe) {
             check.report(
                 Rule::Checkout,
@@ -266,6 +266,31 @@ fn check_job(
     }
 }
 
+fn delegates_delivery(workflow: &str, job: &Value, triggers: &BTreeSet<&str>) -> bool {
+    let Some((provider, pin)) = job["uses"]
+        .as_str()
+        .and_then(|action| action.rsplit_once('@'))
+    else {
+        return false;
+    };
+    let Some(provider) = provider.strip_prefix("nicodes/komizo-actions/.github/workflows/") else {
+        return false;
+    };
+    let events: &[&str] = match (workflow, provider) {
+        (
+            "deploy.yml",
+            "attest-packet-private.yml" | "publish-packet.yml" | "deploy-packet.yml",
+        ) => &["push", "workflow_dispatch"],
+        ("ops.yml", "operations-packet.yml") => &["schedule", "workflow_dispatch"],
+        _ => return false,
+    };
+    is_commit_sha(pin)
+        && job.pointer("/with/komizo-ref").and_then(Value::as_str) == Some(pin)
+        && job.get("steps").is_none()
+        && job.get("runs-on").is_none()
+        && triggers.iter().all(|event| events.contains(event))
+}
+
 fn checkout_is_safe(step: &Value) -> bool {
     step.get("uses")
         .and_then(Value::as_str)
@@ -321,10 +346,7 @@ fn check_use(check: &mut Check<'_>, path: &str, reference: &str) {
                 !major.is_empty() && major.bytes().all(|digit| digit.is_ascii_digit())
             })
         } else {
-            pin.len() == 40
-                && pin
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            is_commit_sha(pin)
         }
     });
     if !valid {
@@ -334,6 +356,13 @@ fn check_use(check: &mut Check<'_>, path: &str, reference: &str) {
             format!("Use a GitHub major tag or a full commit SHA for {reference}"),
         );
     }
+}
+
+fn is_commit_sha(pin: &str) -> bool {
+    pin.len() == 40
+        && pin
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn references_akros(document: &Value) -> bool {

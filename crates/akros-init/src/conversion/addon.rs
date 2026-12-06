@@ -130,7 +130,7 @@ pub(super) fn render(
             ".akros/action.yml",
             crate::template(Stack::RustCli, ".akros/action.yml", pin)?,
         ),
-        (DEPENDABOT, render_dependabot(root, pin)?),
+        (DEPENDABOT, render_dependabot(root, pin, Stack::GodotAddon)?),
         (".github/workflows/ci.yml", ci),
         (
             ".github/workflows/merge.yml",
