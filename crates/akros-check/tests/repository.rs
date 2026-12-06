@@ -267,6 +267,78 @@ fn r_check_draft_guard_cannot_be_bypassed_by_an_always_true_condition() {
 }
 
 #[test]
+fn r_check_accepts_native_markdown_with_a_reviewed_exact_product_inventory() {
+    use sha2::{Digest, Sha256};
+
+    let repo = Repository::new();
+    let body = b"<!-- Generated from private documentation source. -->\n\n# Product usage\n";
+    let digest = format!("{:x}", Sha256::digest(body));
+    repo.write("README.md", body);
+    repo.write(".agents/skills/check/SKILL.md", "# Native skill\n");
+    repo.write("docs/other.md", "# Private documentation\n");
+    repo.write(
+        ".github/readme-source.toml",
+        format!(
+            "version = 1\nsha256 = '{digest}'\nproduct_markdown = ['.agents/skills/check/SKILL.md']\n"
+        ),
+    );
+    assert!(
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&repo.0)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let findings = repo.findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].path, "docs/other.md");
+    assert_eq!(findings[0].rule, Rule::Documentation);
+}
+
+#[test]
+fn r_check_accepts_runner_free_draft_skips_for_source_free_ci_aggregation() {
+    let repo = Repository::new();
+    let aggregate = r#"
+  result:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Required' || 'Required' }}
+    if: always() && github.event.pull_request.draft != true
+    needs: [test]
+    permissions: {}
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULT: ${{ needs.test.result }}
+        run: test "$RESULT" = success
+"#;
+    repo.write(".github/workflows/ci.yml", format!("{CI}{aggregate}"));
+    repo.write(
+        ".github/workflows/release.yml",
+        format!(
+            "{RELEASE}\n  verify:\n    uses: ./.github/workflows/ci.yml\n    permissions: {{contents: read}}\n"
+        ),
+    );
+    assert!(repo.findings().is_empty(), "{:?}", repo.findings());
+    let write = aggregate.replace("permissions: {}", "permissions: { contents: write }");
+    repo.write(".github/workflows/ci.yml", format!("{CI}{write}"));
+    assert!(
+        repo.findings()
+            .iter()
+            .any(|finding| finding.rule == Rule::Checkout)
+    );
+    let always = aggregate.replace(
+        "always() && github.event.pull_request.draft != true",
+        "always()",
+    );
+    repo.write(".github/workflows/ci.yml", format!("{CI}{always}"));
+    assert!(
+        repo.findings()
+            .iter()
+            .any(|finding| finding.rule == Rule::Structure)
+    );
+}
+
+#[test]
 fn r_check_requires_real_tasks_pin_inputs_tools_and_workflows() {
     let repo = Repository::new();
     repo.write(
