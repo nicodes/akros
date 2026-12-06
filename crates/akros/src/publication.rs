@@ -24,14 +24,25 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
     {
         let flags = options(
             arguments,
-            &["--verify-addon", "--script-uids", "--installed"],
+            &[
+                "--verify-addon",
+                "--script-uids",
+                "--installed",
+                "--embedded-addon",
+            ],
         )?;
         let archive = Path::new(required(&flags, "--verify-addon")?);
         let uids = flags
             .get("--script-uids")
             .map_or(Ok(false), |value| value.parse())?;
-        addon::verify(&env::current_dir()?, archive, uids)?;
+        let embedded = enabled(flags.get("--embedded-addon"), "--embedded-addon")?;
+        addon::verify_layout(&env::current_dir()?, archive, uids, embedded)?;
         if let Some(installed) = flags.get("--installed") {
+            if embedded {
+                return Err(
+                    "Embedded add-on archives require the consumer installation root".into(),
+                );
+            }
             addon::verify_installed(archive, Path::new(installed))?;
         }
         println!("Verified {}", archive.display());
@@ -48,6 +59,7 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
             "--static-windows-crt",
             "--addon",
             "--script-uids",
+            "--embedded-addon",
         ],
     )?;
     token(required(&options, "--tag")?)?;
@@ -69,12 +81,17 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
         let uids = options
             .get("--script-uids")
             .map_or(Ok(false), |value| value.parse())?;
-        let archive = addon::package(&env::current_dir()?, name, &output, uids)?;
+        let root = env::current_dir()?;
+        let archive = if enabled(options.get("--embedded-addon"), "--embedded-addon")? {
+            addon::package_layout(&root, name, &output, uids, true)?
+        } else {
+            addon::package(&root, name, &output, uids)?
+        };
         println!("{}", archive.display());
         return Ok(());
     }
-    if options.contains_key("--script-uids") {
-        return Err("--script-uids requires --addon".into());
+    if options.contains_key("--script-uids") || options.contains_key("--embedded-addon") {
+        return Err("Add-on options require --addon".into());
     }
     let target = options.get("--target").map(String::as_str);
     let metadata = cargo_metadata()?;
@@ -183,6 +200,10 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                     "--addon-checksum",
                     "--evidence-assets",
                     "--resume",
+                    "--embedded-addon",
+                    "--notes-file",
+                    "--extra-assets",
+                    "--current-main",
                 ],
             )?;
             let tag = token(required(&options, "--tag")?)?;
@@ -202,32 +223,73 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                     Ok::<_, Box<dyn std::error::Error>>(format!("{name}.zip"))
                 })
                 .transpose()?;
+            let embedded = enabled(options.get("--embedded-addon"), "--embedded-addon")?;
+            if embedded && addon_asset.is_none() {
+                return Err("Embedded publication requires an add-on name".into());
+            }
             let checksum = match (
                 addon_asset.as_ref(),
                 options.get("--addon-checksum").map(String::as_str),
             ) {
                 (Some(archive), Some("true")) => Some(format!("{archive}.sha256")),
+                (Some(archive), None) if embedded => Some(format!("{archive}.sha256")),
                 (_, None) => None,
                 _ => return Err("The add-on checksum option requires an add-on and true".into()),
             };
             let mut extras: Vec<_> = match options.get("--evidence-assets") {
-                Some(names) if addon_asset.is_some() => {
-                    names.split(',').map(token).collect::<Result<_>>()?
-                }
-                Some(_) => return Err("Evidence asset names require an add-on release".into()),
+                Some(names) => names.split(',').map(token).collect::<Result<_>>()?,
                 None => Vec::new(),
             };
             extras.extend(checksum.as_deref());
-            let mut verified = verified_assets(directory, &identity, metadata, &extras)?;
+            let notes_file = options
+                .get("--notes-file")
+                .map(|name| token(name))
+                .transpose()?;
+            extras.extend(notes_file);
+            let manifest_extras = match options.get("--extra-assets") {
+                Some(names) if addon_asset.is_none() => {
+                    let mut unique = BTreeSet::new();
+                    for name in names.split(',') {
+                        if !unique.insert(token(name)?) {
+                            return Err("Declared extra release assets must be unique".into());
+                        }
+                    }
+                    unique
+                }
+                Some(_) => return Err("Add-on companion files must use --evidence-assets".into()),
+                None => BTreeSet::new(),
+            };
+            let mut verified =
+                verified_assets(directory, &identity, metadata, &extras, &manifest_extras)?;
+            let mut registry_asset = None;
             if let Some(asset) = &addon_asset {
-                if verified.len() != 2 + extras.len() || !verified.contains_key(asset) {
+                if embedded {
+                    let name = asset.strip_suffix(".zip").unwrap();
+                    let registry = format!("{name}.gdam.zip");
+                    if !verified.contains_key(&registry) {
+                        return Err(
+                            "Embedded add-on publication requires its flat registry ZIP".into()
+                        );
+                    }
+                    registry_asset = Some(registry);
+                }
+                if verified.len() != 2 + extras.len() + usize::from(embedded)
+                    || !verified.contains_key(asset)
+                {
                     return Err(
                         "Expected one verified add-on archive and its declared companion files"
                             .into(),
                     );
                 }
-                addon::verify(&env::current_dir()?, &directory.join(asset), false)?;
-                if let Some(checksum) = checksum {
+                let root = env::current_dir()?;
+                addon::verify_layout(&root, &directory.join(asset), embedded, embedded)?;
+                if embedded {
+                    let version = Version::parse(
+                        tag.strip_prefix('v')
+                            .ok_or("Expected a v-prefixed add-on tag")?,
+                    )?;
+                    addon::check_version(&root, &version)?;
+                } else if let Some(checksum) = checksum {
                     let companion = directory.join(checksum);
                     let expected = format!("{}  {asset}\n", verified[asset]);
                     if companion.metadata()?.len() != expected.len() as u64
@@ -240,16 +302,34 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                 }
                 verified.remove(CHECKSUMS);
             }
+            let notes = notes_file
+                .map(|name| read_release_notes(directory, name))
+                .transpose()?;
+            if let Some(name) = notes_file {
+                verified.remove(name);
+            }
             let resume = resume_enabled(options.get("--resume"))?;
+            let current_main =
+                enabled(options.get("--current-main"), "--current-main")? || addon_asset.is_some();
             if resume && (verb != "publish" || addon_asset.is_none()) {
                 return Err("Resume applies to add-on publication only".into());
             }
             if verb == "publish" {
-                if addon_asset.is_some() {
+                if current_main {
                     identity.require_current_main()?;
                 }
-                publish(tag, directory, &verified, &identity, resume)?;
-                if let Some(asset) = addon_asset
+                let notes =
+                    notes.unwrap_or_else(|| format!("Release built from {}.", identity.sha));
+                publish(
+                    tag,
+                    directory,
+                    &verified,
+                    &identity,
+                    resume,
+                    &notes,
+                    current_main,
+                )?;
+                if let Some(asset) = registry_asset.or(addon_asset)
                     && let Some(path) = env::var_os("GITHUB_OUTPUT")
                 {
                     writeln!(
@@ -264,6 +344,27 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
         }
         _ => Err("Expected release plan, accept, publish, or retry".into()),
     }
+}
+
+fn enabled(value: Option<&String>, option: &str) -> Result<bool> {
+    match value.map(String::as_str) {
+        Some("true") => Ok(true),
+        None => Ok(false),
+        _ => Err(format!("{option} requires true").into()),
+    }
+}
+
+fn read_release_notes(directory: &Path, name: &str) -> Result<String> {
+    let path = directory.join(name);
+    let info = path.symlink_metadata()?;
+    if !info.is_file() || info.len() > 64 * 1024 {
+        return Err("Expected bounded regular release notes".into());
+    }
+    let notes = fs::read_to_string(path)?;
+    if notes.trim().is_empty() || notes.contains('\0') {
+        return Err("Expected nonempty UTF-8 release notes".into());
+    }
+    Ok(notes)
 }
 
 pub(super) fn options(
@@ -617,8 +718,9 @@ fn verified_assets(
     identity: &ReleaseIdentity,
     metadata: Option<(&str, &str)>,
     extras: &[&str],
+    manifest_extras: &BTreeSet<&str>,
 ) -> Result<BTreeMap<String, String>> {
-    let assets = checked_assets(directory, metadata, extras)?;
+    let assets = checked_assets(directory, metadata, extras, manifest_extras)?;
     for asset in assets.keys() {
         let mut command = Command::new("gh");
         command
@@ -644,6 +746,7 @@ fn checked_assets(
     directory: &Path,
     metadata: Option<(&str, &str)>,
     extras: &[&str],
+    manifest_extras: &BTreeSet<&str>,
 ) -> Result<BTreeMap<String, String>> {
     let manifest_path = directory.join(CHECKSUMS);
     let manifest_info = manifest_path.symlink_metadata()?;
@@ -664,7 +767,7 @@ fn checked_assets(
             token(name)?;
         }
         let archive = name.ends_with(".tar.gz") || name.ends_with(".zip");
-        if (!archive && name != "install.sh")
+        if (!archive && name != "install.sh" && !manifest_extras.contains(name))
             || assets.insert(name.to_owned(), digest.to_owned()).is_some()
             || hash(&directory.join(name))? != digest
         {
@@ -677,6 +780,12 @@ fn checked_assets(
     }
     if archive_count == 0 {
         return Err("Release checksum manifest has no native archive".into());
+    }
+    if manifest_extras
+        .iter()
+        .any(|name| !assets.contains_key(*name))
+    {
+        return Err("The release checksum manifest is missing a declared extra asset".into());
     }
     assets.insert(CHECKSUMS.to_owned(), hash(&manifest_path)?);
     if let Some((revision, version)) = metadata {
@@ -691,9 +800,10 @@ fn checked_assets(
         }
         assets.insert("release.json".to_owned(), hash(&path)?);
     }
-    if extras.len() > 33 {
+    if extras.len() + manifest_extras.len() > 34 {
         return Err(
-            "A release can include at most 32 evidence files and one add-on checksum".into(),
+            "A release can include at most 32 extra assets, one add-on checksum and release notes"
+                .into(),
         );
     }
     for name in extras {
@@ -719,6 +829,8 @@ fn publish(
     assets: &BTreeMap<String, String>,
     identity: &ReleaseIdentity,
     resume: bool,
+    notes: &str,
+    current_main: bool,
 ) -> Result<()> {
     let ref_path = format!("repos/{}/git/matching-refs/tags/{tag}", identity.repository);
     let tag_ref = format!("refs/tags/{tag}");
@@ -752,7 +864,6 @@ fn publish(
         identity.require_current_main()?;
         return Ok(());
     }
-    let notes = format!("Release built from {}.", identity.sha);
     let mut view = Command::new("gh");
     view.args([
         "release",
@@ -776,7 +887,7 @@ fn publish(
             "--title",
             tag,
             "--notes",
-            &notes,
+            notes,
             "--draft",
         ]))?;
         release = view.output()?;
@@ -787,7 +898,7 @@ fn publish(
     let draft: Value = serde_json::from_slice(&release.stdout)?;
     if draft["isDraft"].as_bool() != Some(true)
         || draft["targetCommitish"].as_str() != Some(&identity.sha)
-        || draft["body"].as_str() != Some(&notes)
+        || draft["body"].as_str() != Some(notes)
     {
         return Err("The existing release draft is not owned by this exact source revision".into());
     }
@@ -834,6 +945,9 @@ fn publish(
     }
     if read_tag()?.is_some() {
         return Err("The requested release tag appeared during publication".into());
+    }
+    if current_main {
+        identity.require_current_main()?;
     }
     command_output(Command::new("gh").args([
         "release",
@@ -1072,12 +1186,18 @@ mod tests {
     fn r_release_accept_refuses_extra_duplicate_and_changed_assets() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
+        let no_manifest_extras = &BTreeSet::new();
         let archive = "fixture_Linux_x86_64.tar.gz";
         fs::write(path.join(archive), "sample").unwrap();
         let digest = hash(&path.join(archive)).unwrap();
         let expected = format!("{digest}  {archive}\n");
         fs::write(path.join(CHECKSUMS), &expected).unwrap();
-        assert_eq!(checked_assets(path, None, &[]).unwrap().len(), 2);
+        assert_eq!(
+            checked_assets(path, None, &[], no_manifest_extras)
+                .unwrap()
+                .len(),
+            2
+        );
 
         let revision = "8e500725b8e19ea896755624b66f52d931ebbeba";
         fs::write(
@@ -1085,10 +1205,10 @@ mod tests {
             json!({"revision": revision, "version": "v0.1.0"}).to_string(),
         )
         .unwrap();
-        assert!(checked_assets(path, None, &[]).is_err());
-        assert!(checked_assets(path, Some((revision, "v0.1.1")), &[]).is_err());
+        assert!(checked_assets(path, None, &[], no_manifest_extras).is_err());
+        assert!(checked_assets(path, Some((revision, "v0.1.1")), &[], no_manifest_extras).is_err());
         assert_eq!(
-            checked_assets(path, Some((revision, "v0.1.0")), &[])
+            checked_assets(path, Some((revision, "v0.1.0")), &[], no_manifest_extras)
                 .unwrap()
                 .len(),
             3
@@ -1096,17 +1216,34 @@ mod tests {
         fs::remove_file(path.join("release.json")).unwrap();
 
         fs::write(path.join("extra"), "extra").unwrap();
-        assert!(checked_assets(path, None, &[]).is_err());
-        assert_eq!(checked_assets(path, None, &["extra"]).unwrap().len(), 3);
-        assert!(checked_assets(path, None, &["extra", "extra"]).is_err());
+        assert!(checked_assets(path, None, &[], no_manifest_extras).is_err());
+        assert_eq!(
+            checked_assets(path, None, &["extra"], no_manifest_extras)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(checked_assets(path, None, &["extra", "extra"], no_manifest_extras).is_err());
+        let declared = BTreeSet::from(["extra"]);
+        assert!(checked_assets(path, None, &[], &declared).is_err());
+        let extra_digest = hash(&path.join("extra")).unwrap();
+        fs::write(
+            path.join(CHECKSUMS),
+            format!("{expected}{extra_digest}  extra\n"),
+        )
+        .unwrap();
+        assert!(checked_assets(path, None, &[], no_manifest_extras).is_err());
+        assert_eq!(checked_assets(path, None, &[], &declared).unwrap().len(), 3);
+        assert!(checked_assets(path, None, &["extra"], &declared).is_err());
+        fs::write(path.join(CHECKSUMS), &expected).unwrap();
         fs::remove_file(path.join("extra")).unwrap();
-        assert!(checked_assets(path, None, &["extra"]).is_err());
+        assert!(checked_assets(path, None, &["extra"], no_manifest_extras).is_err());
 
         fs::write(path.join(CHECKSUMS), expected.repeat(2)).unwrap();
-        assert!(checked_assets(path, None, &[]).is_err());
+        assert!(checked_assets(path, None, &[], no_manifest_extras).is_err());
         fs::write(path.join(CHECKSUMS), &expected).unwrap();
 
         fs::write(path.join(archive), "modified").unwrap();
-        assert!(checked_assets(path, None, &[]).is_err());
+        assert!(checked_assets(path, None, &[], no_manifest_extras).is_err());
     }
 }
