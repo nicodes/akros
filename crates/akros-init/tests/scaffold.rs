@@ -41,6 +41,12 @@ version = "0.23.0"
     let findings = akros_check::check(root).unwrap();
     assert!(findings.is_empty(), "{findings:#?}");
     assert_eq!(Pin::load(root).unwrap(), pin());
+    let merge_workflow: serde_json::Value = serde_saphyr::from_str(
+        &fs::read_to_string(root.join(".github/workflows/merge.yml")).unwrap(),
+    )
+    .unwrap();
+    let merge_condition = merge_workflow["jobs"]["merge"]["if"].as_str().unwrap();
+    assert!(merge_condition.contains("github.event.workflow_run.conclusion != 'skipped' &&"));
     let command = Command::new("actionlint")
         .current_dir(root)
         .env("MISE_TRUSTED_CONFIG_PATHS", root)
