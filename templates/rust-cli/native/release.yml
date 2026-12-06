@@ -37,7 +37,7 @@ jobs:
           BUMP: ${{ inputs.bump }}
         run: |
           @FIRST_VERSION@
-          akros release plan --tag-prefix '@PREFIX@' --first "$FIRST_VERSION" --bump "$BUMP"@VERSION_FILE@
+          akros release plan --tag-prefix '@PREFIX@' --first "$FIRST_VERSION" --bump "$BUMP"@VERSION_FILE@@BASELINE@
           printf 'date=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
 
   native:
@@ -101,11 +101,13 @@ jobs:
           merge-multiple: true
       - name: Confirm the exact archive set
         working-directory: release-dist
+        env:
+          TAG: ${{ needs.identity.outputs.tag }}
         run: |
           set -euo pipefail
           expected=(@ARCHIVE_NAMES@)
           diff <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort) <(printf '%s\n' * | LC_ALL=C sort)
-          sha256sum -- "${expected[@]}" > checksums.txt
+          sha256sum -- "${expected[@]}" > checksums.txt@METADATA@
       - uses: ./.akros
         with:
           task: attest
@@ -113,7 +115,7 @@ jobs:
       - env:
           TAG: ${{ needs.identity.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
-        run: akros release accept --tag "$TAG" --assets release-dist
+        run: akros release accept --tag "$TAG" --assets release-dist@METADATA_ARGUMENT@
       - uses: actions/upload-artifact@v7
         with:
           name: accepted-release
@@ -141,4 +143,4 @@ jobs:
       - env:
           TAG: ${{ needs.identity.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
-        run: akros release publish --tag "$TAG" --assets release-dist
+        run: akros release publish --tag "$TAG" --assets release-dist@METADATA_ARGUMENT@

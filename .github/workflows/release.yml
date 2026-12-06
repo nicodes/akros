@@ -85,6 +85,9 @@ jobs:
           set -euo pipefail
           mise install rust
           mise exec -- rustup target add "$AKROS_TARGET"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static"
+          fi
           mise exec -- cargo build --locked --release --target "$AKROS_TARGET" --package akros
           binary="target/$AKROS_TARGET/release/akros"
           if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi

@@ -2,6 +2,12 @@ use super::{Result, relative, strings, text};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+const PYTHON_UNITTEST: &str = "import sys, unittest
+suite = unittest.defaultTestLoader.discover(sys.argv[1], pattern=sys.argv[2])
+if not suite.countTestCases():
+    sys.exit('Python unittest matched no tests')
+sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())";
 use toml::{Table, Value};
 
 pub(super) fn test_commands(
@@ -72,21 +78,21 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
     if let Some(key) = entry.keys().find(|key| {
         !matches!(
             key.as_str(),
-            "runner" | "path" | "cwd" | "timeout" | "args" | "sentinel" | "policy"
+            "runner" | "path" | "cwd" | "timeout" | "args" | "sentinel" | "policy" | "pattern"
         )
     }) {
         return Err(format!("Unsupported native test key {key}").into());
     }
     let runner = text(entry, "runner")?.ok_or("Expected a native test runner")?;
-    let path = text(entry, "path")?.ok_or("Expected a native test source")?;
+    let source = text(entry, "path")?.ok_or("Expected a native test source")?;
     let cwd = text(entry, "cwd")?.unwrap_or(".");
-    if !relative(path) || (cwd != "." && !relative(cwd)) {
+    if !relative(source) || (cwd != "." && !relative(cwd)) {
         return Err("Test source and working directory must be repository-relative".into());
     }
-    let program = root.join(path).canonicalize()?;
+    let program = root.join(source).canonicalize()?;
     let directory = root.join(cwd).canonicalize()?;
     if !program.starts_with(root)
-        || !program.is_file()
+        || !(program.is_file() || runner == "python-unittest" && program.is_dir())
         || !directory.starts_with(root)
         || !directory.is_dir()
     {
@@ -106,7 +112,43 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
     if arguments.iter().any(|argument| argument.contains('\0')) {
         return Err("Native test arguments cannot contain NUL bytes".into());
     }
+    if runner != "python-unittest" && entry.contains_key("pattern") {
+        return Err("A discovery pattern requires the Python unittest runner".into());
+    }
     let mut argv = match runner {
+        "python-unittest"
+            if arguments.is_empty()
+                && !entry.contains_key("sentinel")
+                && !entry.contains_key("policy") =>
+        {
+            let (start, default_pattern) = if program.is_dir() {
+                (if path.is_empty() { "." } else { path }, "test*.py")
+            } else {
+                let selected = Path::new(path);
+                (
+                    selected
+                        .parent()
+                        .and_then(Path::to_str)
+                        .filter(|parent| !parent.is_empty())
+                        .unwrap_or("."),
+                    selected
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .ok_or("Expected a Python test filename")?,
+                )
+            };
+            let pattern = text(entry, "pattern")?.unwrap_or(default_pattern);
+            if pattern.len() > 256
+                || !pattern.ends_with(".py")
+                || pattern.contains(['/', '\\', '\0', '\n', '\r'])
+            {
+                return Err("Expected a bounded Python unittest filename pattern".into());
+            }
+            ["python3", "-c", PYTHON_UNITTEST, start, pattern]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        }
         "node-test" if !entry.contains_key("sentinel") && !entry.contains_key("policy") => {
             vec!["node".to_owned(), "--test".to_owned(), path.to_owned()]
         }
@@ -164,7 +206,7 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
         }
     }
     argv.extend(arguments.into_iter().map(str::to_owned));
-    Ok(json!({"argv": argv, "cwd": cwd, "timeout_seconds": timeout}))
+    Ok(json!({"argv": argv, "source": source, "cwd": cwd, "timeout_seconds": timeout}))
 }
 
 fn path_from(directory: &Path, program: &Path) -> PathBuf {
@@ -216,8 +258,8 @@ mod tests {
         assert_eq!(
             commands["integration"],
             [
-                json!({"argv": ["python3", "first.py"], "cwd": ".", "timeout_seconds": 300}),
-                json!({"argv": ["python3", "second.py", "{binary}"], "cwd": ".", "timeout_seconds": 300}),
+                json!({"argv": ["python3", "first.py"], "source": "first.py", "cwd": ".", "timeout_seconds": 300}),
+                json!({"argv": ["python3", "second.py", "{binary}"], "source": "second.py", "cwd": ".", "timeout_seconds": 300}),
             ]
         );
         assert_eq!(
@@ -225,13 +267,13 @@ mod tests {
             [json!({
                 "argv": ["akros", "godot", "test", "--project", ".", "--script", "assertions.gd",
                     "--sentinel", "TEST_FAILURES:0", "--assertions-regex", "^TEST_ASSERTIONS_REACHED:([1-9][0-9]*)$", "--timeout", "60"],
-                "cwd": ".", "timeout_seconds": 60,
+                "source": "assertions.gd", "cwd": ".", "timeout_seconds": 60,
             })]
         );
         assert_eq!(
             commands["e2e"],
             [
-                json!({"argv": ["node", "--test", "browser.mjs"], "cwd": "app", "timeout_seconds": 120})
+                json!({"argv": ["node", "--test", "browser.mjs"], "source": "app/browser.mjs", "cwd": "app", "timeout_seconds": 120})
             ]
         );
     }

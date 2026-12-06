@@ -1,4 +1,5 @@
 mod addon;
+mod pe;
 
 use flate2::{Compression, GzBuilder};
 use semver::Version;
@@ -37,6 +38,7 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
             "--binary",
             "--target",
             "--archive-files",
+            "--static-windows-crt",
             "--addon",
             "--script-uids",
         ],
@@ -44,9 +46,14 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
     token(required(&options, "--tag")?)?;
     let output = PathBuf::from(required(&options, "--output")?);
     if let Some(name) = options.get("--addon") {
-        if ["--binary", "--target", "--archive-files"]
-            .iter()
-            .any(|flag| options.contains_key(*flag))
+        if [
+            "--binary",
+            "--target",
+            "--archive-files",
+            "--static-windows-crt",
+        ]
+        .iter()
+        .any(|flag| options.contains_key(*flag))
         {
             return Err(
                 "An addon archive uses its package manifest for contents and targets".into(),
@@ -102,6 +109,12 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
         )
         .into());
     }
+    let static_crt = options
+        .get("--static-windows-crt")
+        .map_or(Ok(false), |value| value.parse())?;
+    if windows && static_crt {
+        pe::verify(&source, arch)?;
+    }
     let documents = archive_files(
         &env::current_dir()?.canonicalize()?,
         options.get("--archive-files").map(String::as_str),
@@ -152,11 +165,18 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
     match verb.to_str() {
         Some("plan") => plan(arguments),
         Some("accept" | "publish") => {
-            let options = options(arguments, &["--tag", "--assets", "--addon"])?;
+            let options = options(arguments, &["--tag", "--assets", "--addon", "--metadata"])?;
             let tag = token(required(&options, "--tag")?)?;
             let directory = Path::new(required(&options, "--assets")?);
             let identity = ReleaseIdentity::from_workflow()?;
-            let mut verified = verified_assets(directory, tag, &identity)?;
+            let metadata = match options.get("--metadata").map(String::as_str) {
+                None => None,
+                Some("release.json") if !options.contains_key("--addon") => {
+                    Some((identity.sha.as_str(), tag))
+                }
+                _ => return Err("Expected release.json metadata for a CLI release".into()),
+            };
+            let mut verified = verified_assets(directory, &identity, metadata)?;
             let addon_asset = options
                 .get("--addon")
                 .map(|name| addon_asset(name, &verified))
@@ -350,7 +370,13 @@ fn archive(
 fn plan(arguments: &[OsString]) -> Result<()> {
     let options = options(
         arguments,
-        &["--tag-prefix", "--bump", "--first", "--version-file"],
+        &[
+            "--tag-prefix",
+            "--bump",
+            "--first",
+            "--version-file",
+            "--baseline",
+        ],
     )?;
     let prefix = token(options.get("--tag-prefix").map_or("v", String::as_str))?;
     let bump = options.get("--bump").map_or("patch", String::as_str);
@@ -365,7 +391,17 @@ fn plan(arguments: &[OsString]) -> Result<()> {
         &format!("{prefix}*"),
     ]))?;
     let first = Version::parse(options.get("--first").map_or("0.1.0", String::as_str))?;
-    let version = next_version(&tags, prefix, bump, first)?;
+    let baseline = options
+        .get("--baseline")
+        .map(|value| Version::parse(value))
+        .transpose()?;
+    if baseline
+        .as_ref()
+        .is_some_and(|version| !version.pre.is_empty() || !version.build.is_empty())
+    {
+        return Err("Expected a stable release baseline".into());
+    }
+    let version = next_version(&tags, prefix, bump, first, baseline)?;
     if let Some(path) = options.get("--version-file") {
         match path.as_str() {
             "addon/plugin.cfg" => addon::check_version(&env::current_dir()?, &version)?,
@@ -398,14 +434,20 @@ fn plan(arguments: &[OsString]) -> Result<()> {
     Ok(())
 }
 
-fn next_version(tags: &str, prefix: &str, bump: &str, initial: Version) -> Result<Version> {
+fn next_version(
+    tags: &str,
+    prefix: &str,
+    bump: &str,
+    initial: Version,
+    baseline: Option<Version>,
+) -> Result<Version> {
     let latest = tags
         .lines()
         .filter_map(|tag| tag.strip_prefix(prefix))
         .filter_map(|tag| Version::parse(tag).ok())
         .filter(|version| version.pre.is_empty() && version.build.is_empty())
         .max();
-    let Some(latest) = latest else {
+    let Some(latest) = latest.or(baseline) else {
         return Ok(initial);
     };
     let increment = |part: u64| part.checked_add(1).ok_or("Release version overflow");
@@ -462,11 +504,10 @@ impl ReleaseIdentity {
 
 fn verified_assets(
     directory: &Path,
-    tag: &str,
     identity: &ReleaseIdentity,
+    metadata: Option<(&str, &str)>,
 ) -> Result<BTreeMap<String, String>> {
-    token(tag)?;
-    let assets = checked_assets(directory)?;
+    let assets = checked_assets(directory, metadata)?;
     for asset in assets.keys() {
         let mut command = Command::new("gh");
         command
@@ -488,7 +529,10 @@ fn verified_assets(
     Ok(assets)
 }
 
-fn checked_assets(directory: &Path) -> Result<BTreeMap<String, String>> {
+fn checked_assets(
+    directory: &Path,
+    metadata: Option<(&str, &str)>,
+) -> Result<BTreeMap<String, String>> {
     let manifest_path = directory.join(CHECKSUMS);
     let manifest_info = manifest_path.symlink_metadata()?;
     if !manifest_info.is_file() || manifest_info.len() > 64 * 1024 {
@@ -523,6 +567,18 @@ fn checked_assets(directory: &Path) -> Result<BTreeMap<String, String>> {
         return Err("Release checksum manifest has no native archive".into());
     }
     assets.insert(CHECKSUMS.to_owned(), hash(&manifest_path)?);
+    if let Some((revision, version)) = metadata {
+        let path = directory.join("release.json");
+        let info = path.symlink_metadata()?;
+        if !info.is_file() || info.len() > 4096 {
+            return Err("Expected bounded regular CLI release metadata".into());
+        }
+        let value: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        if value != json!({"revision": revision, "version": version}) {
+            return Err("Release metadata differs from the accepted tag and source".into());
+        }
+        assets.insert("release.json".to_owned(), hash(&path)?);
+    }
     if fs::read_dir(directory)?.count() != assets.len() {
         return Err("Release directory has files outside its verified asset set".into());
     }
@@ -684,20 +740,24 @@ mod tests {
         let tags = "v0.9.9\napp20.1.0\nv1.2.3\nv1.3.8-beta.1\nv1.3.4+local\nvbad\n";
         let first = Version::new(0, 1, 0);
         assert_eq!(
-            next_version(tags, "v", "patch", first.clone()).unwrap(),
+            next_version(tags, "v", "patch", first.clone(), None).unwrap(),
             Version::new(1, 2, 4)
         );
         assert_eq!(
-            next_version(tags, "v", "minor", first.clone()).unwrap(),
+            next_version(tags, "v", "minor", first.clone(), None).unwrap(),
             Version::new(1, 3, 0)
         );
         assert_eq!(
-            next_version(tags, "v", "major", first.clone()).unwrap(),
+            next_version(tags, "v", "major", first.clone(), None).unwrap(),
             Version::new(2, 0, 0)
         );
         assert_eq!(
-            next_version(tags, "other", "patch", first.clone()).unwrap(),
+            next_version(tags, "other", "patch", first.clone(), None).unwrap(),
             first
+        );
+        assert_eq!(
+            next_version(tags, "cli-v", "patch", first, Some(Version::new(0, 0, 10))).unwrap(),
+            Version::new(0, 0, 11)
         );
     }
 
@@ -781,17 +841,33 @@ mod tests {
         let digest = hash(&path.join(archive)).unwrap();
         let expected = format!("{digest}  {archive}\n");
         fs::write(path.join(CHECKSUMS), &expected).unwrap();
-        assert_eq!(checked_assets(path).unwrap().len(), 2);
+        assert_eq!(checked_assets(path, None).unwrap().len(), 2);
+
+        let revision = "8e500725b8e19ea896755624b66f52d931ebbeba";
+        fs::write(
+            path.join("release.json"),
+            json!({"revision": revision, "version": "v0.1.0"}).to_string(),
+        )
+        .unwrap();
+        assert!(checked_assets(path, None).is_err());
+        assert!(checked_assets(path, Some((revision, "v0.1.1"))).is_err());
+        assert_eq!(
+            checked_assets(path, Some((revision, "v0.1.0")))
+                .unwrap()
+                .len(),
+            3
+        );
+        fs::remove_file(path.join("release.json")).unwrap();
 
         fs::write(path.join("extra"), "extra").unwrap();
-        assert!(checked_assets(path).is_err());
+        assert!(checked_assets(path, None).is_err());
         fs::remove_file(path.join("extra")).unwrap();
 
         fs::write(path.join(CHECKSUMS), expected.repeat(2)).unwrap();
-        assert!(checked_assets(path).is_err());
+        assert!(checked_assets(path, None).is_err());
         fs::write(path.join(CHECKSUMS), &expected).unwrap();
 
         fs::write(path.join(archive), "modified").unwrap();
-        assert!(checked_assets(path).is_err());
+        assert!(checked_assets(path, None).is_err());
     }
 }

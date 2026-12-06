@@ -48,6 +48,9 @@ pub(super) fn render(
             "version_fields",
             "version_template",
             "release_metadata",
+            "info_arguments",
+            "info_fields",
+            "info_exact",
             "native_targets",
         ],
         "Rust CLI package",
@@ -61,17 +64,13 @@ pub(super) fn render(
             "The Rust CLI converter requires the standard README and optional LICENSE archive files".into(),
         );
     }
-    if boolean(package, "release_metadata")? == Some(true) {
-        return Err(
-            "The Rust CLI converter requires an archive without embedded release metadata".into(),
-        );
-    }
     let publication = section(manifest, "publication")?;
     supported(
         publication,
         &[
             "tag_prefix",
             "initial",
+            "initial_version",
             "version_identity",
             "validation_timeout",
             "acceptance_timeout",
@@ -243,6 +242,7 @@ fn render_mise(
         supported(lint_config, &["shell_paths"], "lint")?;
         lint.push(format!("shellcheck {}", paths(lint_config, "shell_paths")?));
     }
+    lint.extend(declared_tests(plan, "lint", binary)?);
     lint.extend(["actionlint".to_owned(), "akros check".to_owned()]);
     set_task(
         tasks,
@@ -267,6 +267,7 @@ fn render_mise(
         unit.push(render_command(&check["argv"])?);
     }
     unit.extend(node(plan, "unit")?);
+    unit.extend(declared_tests(plan, "unit", binary)?);
     set_task(tasks, "test:unit", "Run Cargo and UI unit checks", unit)?;
 
     let inventory = manifest.contains_key("security");
@@ -319,6 +320,7 @@ fn render_mise(
         security_tasks.push("trivy fs --quiet --scanners vuln --pkg-types library --include-dev-deps --list-all-pkgs --format json --output .artifacts/security/rust-source.json .artifacts/security/rust-inputs".to_owned());
     }
     security_tasks.extend(node(plan, "security")?);
+    security_tasks.extend(declared_tests(plan, "security", binary)?);
     set_task(
         tasks,
         "test:security",
@@ -329,17 +331,48 @@ fn render_mise(
     let integration = plan["test_commands"]
         .as_object()
         .ok_or("Missing native test commands")?;
-    if integration.keys().any(|suite| suite != "integration") {
+    if integration.contains_key("e2e") {
         return Err(
             "The Rust CLI migration requires a mapping for additional product suites".into(),
         );
     }
-    let mut integration: Vec<_> = integration
+    let cases = integration
         .get("integration")
         .and_then(Json::as_array)
-        .ok_or("Missing the native integration test suite")?
+        .filter(|cases| !cases.is_empty())
+        .ok_or("Missing the native integration test suite")?;
+    let targets = section(manifest, "package")?["native_targets"]
+        .as_array()
+        .ok_or("Expected the approved native target matrix")?;
+    let mut selected = BTreeMap::<String, Vec<&str>>::new();
+    for target in targets {
+        let target = target.as_table().ok_or("Expected a native target table")?;
+        let triple = text(target, "target")?.ok_or("Missing native Rust target")?;
+        for check in strings(target, "checks")? {
+            if !cases.iter().any(|case| case["source"] == check) {
+                return Err(
+                    format!("Native check {check} must be declared in tests.integration").into(),
+                );
+            }
+            selected.entry(check.to_owned()).or_default().push(triple);
+        }
+    }
+    let mut integration: Vec<_> = cases
         .iter()
-        .map(|case| test_case(case, binary))
+        .map(|case| {
+            let command = test_case(case, binary)?;
+            let source = case["source"]
+                .as_str()
+                .ok_or("Missing an integration test source path")?;
+            let mut platforms = "''".to_owned();
+            for target in selected.get(source).into_iter().flatten() {
+                platforms.push('|');
+                platforms.push_str(target);
+            }
+            Ok(format!(
+                "case \"${{AKROS_RUST_TARGET:-}}\" in {platforms}) {command} ;; esac"
+            ))
+        })
         .collect::<Result<_>>()?;
     integration.insert(
         0,
@@ -404,6 +437,11 @@ fn render_mise(
 
 fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Result<Vec<String>> {
     let components = section(manifest, "components")?;
+    let static_crt = if native {
+        "case \"$AKROS_RUST_TARGET\" in *-pc-windows-msvc) export RUSTFLAGS=\"${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static\" ;; esac; "
+    } else {
+        ""
+    };
     let mut operations = node(plan, "build")?;
     let ui = components
         .get("ui")
@@ -485,12 +523,30 @@ fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Re
             text(package, "version_template")?.ok_or("Missing executable version template")?;
         let check = textual_identity(template, binary)?;
         let target_path = if native { "/$AKROS_RUST_TARGET" } else { "" };
-        operations.push(format!(
-            "{}; COMMIT=$(git rev-parse HEAD); VERSION=${{AKROS_RELEASE_TAG:-${{VERSION:-dev}}}}; {version}DATE=${{AKROS_RELEASE_DATE:-${{DATE:-unknown}}}}; env COMMIT=\"$COMMIT\" VERSION=\"$VERSION\" DATE=\"$DATE\" {}{target}; actual=$(\"${{CARGO_TARGET_DIR:-target}}{target_path}/release/{binary}$suffix\" {}) && expected=$({check}) && test \"$actual\" = \"$expected\"",
+        let executable =
+            format!("\"${{CARGO_TARGET_DIR:-target}}{target_path}/release/{binary}$suffix\"");
+        let mut operation = format!(
+            "{}; {static_crt}COMMIT=$(git rev-parse HEAD); VERSION=${{AKROS_RELEASE_TAG:-${{VERSION:-dev}}}}; {version}DATE=${{AKROS_RELEASE_DATE:-${{DATE:-unknown}}}}; env COMMIT=\"$COMMIT\" VERSION=\"$VERSION\" DATE=\"$DATE\" {}{target}; actual=$({executable} {}) && expected=$({check}) && test \"$actual\" = \"$expected\"",
             executable_suffix(),
             render_command(&cargo[0])?,
             shell(args[0]),
-        ));
+        );
+        if package.contains_key("info_arguments")
+            || package.contains_key("info_fields")
+            || package.contains_key("info_exact")
+        {
+            let fields = section(package, "info_fields")?;
+            if strings(package, "info_arguments")? != ["--build-info"]
+                || boolean(package, "info_exact")? != Some(true)
+                || fields.len() != 2
+                || text(fields, "version")? != Some("{version}")
+                || text(fields, "commit")? != Some("{commit}")
+            {
+                return Err("Expected exact version and commit from --build-info".into());
+            }
+            operation.push_str(&format!(" && {executable} --build-info | jq -e --arg version \"$VERSION\" --arg commit \"$COMMIT\" '. == {{version: $version, commit: $commit}}' >/dev/null"));
+        }
+        operations.push(operation);
     } else if roles.is_none_or(|roles| roles.len() != cargo.len() || rust.len() != cargo.len()) {
         return Err("Expected one native role for each declared Cargo build vector".into());
     }
@@ -516,9 +572,9 @@ fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Re
             .get("environment")
             .and_then(Value::as_table)
             .ok_or("Expected the native role build environment")?;
-        let mut command =
-            "AKROS_COMMIT=$(git rev-parse HEAD); AKROS_VERSION=${AKROS_RELEASE_TAG:-devel}; env"
-                .to_owned();
+        let mut command = format!(
+            "{static_crt}AKROS_COMMIT=$(git rev-parse HEAD); AKROS_VERSION=${{AKROS_RELEASE_TAG:-devel}}; env"
+        );
         for (name, template) in environment {
             if name.is_empty()
                 || !name
@@ -569,10 +625,26 @@ fn render_build(manifest: &Table, plan: &Json, binary: &str, native: bool) -> Re
     } else {
         format!(" --archive-files {}", shell(&files.join(",")))
     };
+    let linkage_check = if native {
+        " --static-windows-crt true"
+    } else {
+        ""
+    };
     operations.push(format!(
-        "akros package --tag \"${{AKROS_RELEASE_TAG:-build}}\" --binary {}{target} --output dist{archive_files}",
+        "akros package --tag \"${{AKROS_RELEASE_TAG:-build}}\" --binary {}{target} --output dist{archive_files}{linkage_check}",
         shell(binary)
     ));
+    if boolean(package, "release_metadata")? == Some(true) {
+        if manifest
+            .get("publication")
+            .and_then(|value| value.get("version_identity"))
+            .and_then(Value::as_str)
+            != Some("tag")
+        {
+            return Err("Release metadata requires the complete release tag identity".into());
+        }
+        operations.push("jq -nc --arg revision \"$(git rev-parse HEAD)\" --arg version \"${AKROS_RELEASE_TAG:-${VERSION:-dev}}\" '{revision: $revision, version: $version}' > dist/release.json".to_owned());
+    }
     if !simple {
         let fields = section(package, "version_fields")?;
         if fields.get("result.commit").and_then(Value::as_str) != Some("{commit}")
@@ -682,6 +754,16 @@ fn render_command(argv: &Json) -> Result<String> {
         .join(" "))
 }
 
+fn declared_tests(plan: &Json, suite: &str, binary: &str) -> Result<Vec<String>> {
+    plan["test_commands"]
+        .get(suite)
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .map(|case| test_case(case, binary))
+        .collect()
+}
+
 fn test_case(case: &Json, binary: &str) -> Result<String> {
     let program = json_strings(&case["argv"])?
         .into_iter()
@@ -724,7 +806,7 @@ except subprocess.TimeoutExpired:
     raise SystemExit(124)
 "#;
     Ok(format!(
-        "{}; AKROS_ROOT=$PWD; if [[ -n $suffix ]] && command -v cygpath >/dev/null; then AKROS_ROOT=$(cygpath -m \"$PWD\"); fi; cd {} && if [[ -z $suffix ]] && command -v timeout >/dev/null; then timeout {time}s {program}; else python -c {} {time} {program}; fi",
+        "{}; AKROS_ROOT=$PWD; if [[ -n $suffix ]] && command -v cygpath >/dev/null; then AKROS_ROOT=$(cygpath -m \"$PWD\"); fi; export AKROS_TEST_BINARY=\"$AKROS_ROOT/.artifacts/build/{binary}$suffix\"; cd {} && if [[ -z $suffix ]] && command -v timeout >/dev/null; then timeout {time}s {program}; else python -c {} {time} {program}; fi",
         executable_suffix(),
         shell(directory),
         shell(portable_timeout),
