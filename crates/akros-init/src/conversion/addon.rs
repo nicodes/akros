@@ -75,6 +75,7 @@ pub(super) fn render(
             "mode",
             "registry_auth",
             "retry",
+            "resume",
             "environment",
             "assets",
             "evidence_assets",
@@ -86,11 +87,22 @@ pub(super) fn render(
         "bump" => "--baseline 0.0.0",
         _ => return Err("Invalid initial add-on version policy".into()),
     };
-    if text(publication, "mode")?.unwrap_or("bump") != "bump"
-        || text(publication, "registry_auth")?.unwrap_or("api-key") != "api-key"
-    {
-        return Err("Add-on conversion requires bump-based releases with a first version and registry API key".into());
+    let mode = text(publication, "mode")?.unwrap_or("bump");
+    let (version_inputs, bump_env, plan_mode) = match mode {
+        "bump" => (
+            "      bump:\n        description: Version increment matching the add-on plugin version\n        type: choice\n        default: patch\n        options: [patch, minor, major]\n",
+            "        env:\n          BUMP: ${{ inputs.bump }}\n",
+            format!("{initial_version} --bump \"$BUMP\""),
+        ),
+        "plugin" => ("", "", "--mode plugin".to_owned()),
+        _ => return Err("Unsupported add-on release mode".into()),
+    };
+    if text(publication, "registry_auth")?.unwrap_or("api-key") != "api-key" {
+        return Err("Add-on conversion requires a registry API key".into());
     }
+    let resume = publication.get("resume").map_or(Ok(false), |value| {
+        value.as_bool().ok_or("Add-on resume must be boolean")
+    })?;
     let prefix = text(publication, "tag_prefix")?.unwrap_or("v");
     if !token(prefix) || !prefix.ends_with('v') {
         return Err("Invalid add-on tag prefix".into());
@@ -192,8 +204,14 @@ pub(super) fn render(
         );
     }
     let retry = boolean(publication, "retry")?.unwrap_or(false);
+    let retry_inputs = if retry { RETRY_INPUTS } else { "" };
+    let release_inputs = if version_inputs.is_empty() && retry_inputs.is_empty() {
+        String::new()
+    } else {
+        format!("    inputs:\n{version_inputs}{retry_inputs}")
+    };
     let release = RELEASE
-        .replace("@RETRY_INPUTS@", if retry { RETRY_INPUTS } else { "" })
+        .replace("@RELEASE_INPUTS@", release_inputs.trim_end_matches('\n'))
         .replace(
             "@RETRY_GUARD@",
             if retry {
@@ -209,7 +227,17 @@ pub(super) fn render(
         .replace("@ADDON_RELEASE_FILES@", &release_files)
         .replace("@ADDON_PUBLISH_ARGS@", &publish_args)
         .replace("@TAG_PREFIX@", prefix)
-        .replace("@INITIAL_VERSION@", initial_version)
+        .replace("@BUMP_ENV@", bump_env)
+        .replace("@PLAN_MODE@", &plan_mode)
+        .replace("@ADDON_RESUME@", if resume { " --resume true" } else { "" })
+        .replace(
+            "@PUBLISH_FETCH@",
+            if resume {
+                "          fetch-depth: 0\n"
+            } else {
+                ""
+            },
+        )
         .replace("@VALIDATION_TIMEOUT@", &validation_timeout.to_string())
         .replace("@PUBLISH_TIMEOUT@", &publish_timeout.to_string())
         .replace("@ADDON_ARCHIVE@", archive)

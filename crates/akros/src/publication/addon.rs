@@ -7,15 +7,23 @@ use std::path::{Component, Path, PathBuf};
 
 const MAX_MANIFEST: u64 = 1024 * 1024;
 
-pub(super) fn check_version(root: &Path, expected: &Version) -> Result<()> {
+pub(super) fn plugin_version(root: &Path) -> Result<Version> {
     let plugin = akros_config::read_toml(root, "addon/plugin.cfg")?;
     let declared = plugin
         .get("plugin")
         .and_then(|section| section.get("version"))
-        .and_then(|version| version.as_str())
+        .and_then(|value| value.as_str())
         .ok_or("Expected a version in addon/plugin.cfg")?;
     let declared = Version::parse(declared)?;
-    if !declared.pre.is_empty() || !declared.build.is_empty() || &declared != expected {
+    if !declared.pre.is_empty() || !declared.build.is_empty() {
+        return Err("The add-on plugin version must be stable".into());
+    }
+    Ok(declared)
+}
+
+pub(super) fn check_version(root: &Path, expected: &Version) -> Result<()> {
+    let declared = plugin_version(root)?;
+    if &declared != expected {
         return Err(format!(
             "Addon plugin version {declared} must match planned release {expected}"
         )
