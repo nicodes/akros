@@ -286,6 +286,15 @@ fn delegates_delivery(workflow: &str, job: &Value, triggers: &BTreeSet<&str>) ->
             "deploy.yml",
             "attest-packet-private.yml" | "publish-packet.yml" | "deploy-packet.yml",
         ) => &["push", "workflow_dispatch"],
+        (
+            "preview.yml",
+            "attest-packet-private.yml"
+            | "publish-preview-packet.yml"
+            | "preview-packet-effects.yml",
+        ) => &["issue_comment", "workflow_dispatch", "workflow_run"],
+        ("preview.yml", "dispatch-packet-preview.yml") => {
+            &["issue_comment", "workflow_dispatch", "workflow_run"]
+        }
         ("ops.yml", "operations-packet.yml") => &["schedule", "workflow_dispatch"],
         _ => return false,
     };
@@ -353,6 +362,7 @@ fn valid_permissions(
                 "checks" | "statuses" => scope == "read",
                 _ => false,
             },
+            "preview.yml" if key == "pull-requests" => scope == "read",
             "release.yml" | "deploy.yml" | "ops.yml" | "preview.yml" => {
                 matches!(
                     key.as_str(),
@@ -488,4 +498,39 @@ fn matrix_values<'a>(matrix: &'a Value, field: &str) -> Option<Vec<&'a str>> {
         }
     }
     Some(labels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn preview_packet_routes_admit_only_pinned_providers_and_read_only_pr_scope() {
+        let pin = "f9aaa401b16055648cd2c92c620af7376b91e190";
+        let events = BTreeSet::from(["issue_comment", "workflow_dispatch"]);
+        let declaration = json!({
+            "uses": format!("nicodes/komizo-actions/.github/workflows/publish-preview-packet.yml@{pin}"),
+            "with": {"komizo-ref": pin},
+        });
+        assert!(delegates_delivery("preview.yml", &declaration, &events));
+        assert!(!delegates_delivery("deploy.yml", &declaration, &events));
+        assert!(!delegates_delivery(
+            "preview.yml",
+            &declaration,
+            &BTreeSet::from(["pull_request_target"]),
+        ));
+        let read = json!({"pull-requests": "read"});
+        let write = json!({"pull-requests": "write"});
+        assert!(valid_permissions(
+            "preview.yml",
+            read.as_object().unwrap(),
+            &events
+        ));
+        assert!(!valid_permissions(
+            "preview.yml",
+            write.as_object().unwrap(),
+            &events
+        ));
+    }
 }
