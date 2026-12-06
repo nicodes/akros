@@ -309,18 +309,26 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                 verified.remove(name);
             }
             let resume = resume_enabled(options.get("--resume"))?;
+            let current_main =
+                enabled(options.get("--current-main"), "--current-main")? || addon_asset.is_some();
             if resume && (verb != "publish" || addon_asset.is_none()) {
                 return Err("Resume applies to add-on publication only".into());
             }
             if verb == "publish" {
-                if addon_asset.is_some()
-                    || enabled(options.get("--current-main"), "--current-main")?
-                {
+                if current_main {
                     identity.require_current_main()?;
                 }
                 let notes =
                     notes.unwrap_or_else(|| format!("Release built from {}.", identity.sha));
-                publish(tag, directory, &verified, &identity, resume, &notes)?;
+                publish(
+                    tag,
+                    directory,
+                    &verified,
+                    &identity,
+                    resume,
+                    &notes,
+                    current_main,
+                )?;
                 if let Some(asset) = registry_asset.or(addon_asset)
                     && let Some(path) = env::var_os("GITHUB_OUTPUT")
                 {
@@ -822,6 +830,7 @@ fn publish(
     identity: &ReleaseIdentity,
     resume: bool,
     notes: &str,
+    current_main: bool,
 ) -> Result<()> {
     let ref_path = format!("repos/{}/git/matching-refs/tags/{tag}", identity.repository);
     let tag_ref = format!("refs/tags/{tag}");
@@ -936,6 +945,9 @@ fn publish(
     }
     if read_tag()?.is_some() {
         return Err("The requested release tag appeared during publication".into());
+    }
+    if current_main {
+        identity.require_current_main()?;
     }
     command_output(Command::new("gh").args([
         "release",
