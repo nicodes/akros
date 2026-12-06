@@ -133,6 +133,7 @@ pub(super) fn render(
         .replace("@PUBLISH_TIMEOUT@", &publish_timeout.to_string())
         .replace("@ADDON_ARCHIVE@", archive)
         .replace("@ADDON_NAME@", name);
+    let release = format!("{}\n", release.trim_end());
     let mise = render_mise(
         root,
         manifest,
