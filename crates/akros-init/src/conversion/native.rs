@@ -10,6 +10,165 @@ if not suite.countTestCases():
 sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())";
 use toml::{Table, Value};
 
+pub(super) fn cargo_steps(root: &Path, component: &Table) -> Result<Vec<Json>> {
+    let mut cargo = component.clone();
+    let cwd = text(component, "cwd")?.unwrap_or(".");
+    let directory = root.join(cwd).canonicalize()?;
+    let root = root.canonicalize()?;
+    if (cwd != "." && !relative(cwd)) || !directory.starts_with(&root) || !directory.is_dir() {
+        return Err("Cargo working directory must stay inside the checkout".into());
+    }
+    let environment = component
+        .get("environment")
+        .map(|value| {
+            let environment = value
+                .as_table()
+                .ok_or("Expected a Cargo environment table")?;
+            for (name, value) in environment {
+                if !environment_name(name)
+                    || value
+                        .as_str()
+                        .is_none_or(|value| value.len() > 4096 || value.contains('\0'))
+                {
+                    return Err("Expected bounded literal Cargo environment values");
+                }
+            }
+            Ok(environment)
+        })
+        .transpose()?;
+    let toolchain = text(component, "toolchain_environment")?;
+    if toolchain.is_some_and(|name| !environment_name(name)) {
+        return Err("Expected a literal toolchain environment variable".into());
+    }
+    let build_std = super::boolean(component, "build_std")?.unwrap_or(false);
+    let timeout = component
+        .get("timeout")
+        .map(|value| {
+            value
+                .as_integer()
+                .filter(|value| (1..=3600).contains(value))
+                .ok_or("Expected a Cargo timeout between 1 and 3600 seconds")
+        })
+        .transpose()?;
+    let output_directory = text(component, "output_directory")?;
+    if output_directory.is_some_and(|path| !relative(path)) {
+        return Err("Cargo output directory must stay inside the checkout".into());
+    }
+    let output_names = component
+        .get("output_names")
+        .map(|value| {
+            let names = value
+                .as_table()
+                .ok_or("Expected a Cargo output name table")?;
+            for (original, output) in names {
+                let valid = |name: &str| {
+                    super::literal(name)
+                        && !name.contains(['/', '+'])
+                        && !matches!(name, "." | "..")
+                };
+                if !valid(original) || output.as_str().is_none_or(|value| !valid(value)) {
+                    return Err("Cargo output names must be literal filenames");
+                }
+            }
+            Ok(names)
+        })
+        .transpose()?;
+    for key in [
+        "cwd",
+        "environment",
+        "toolchain_environment",
+        "build_std",
+        "timeout",
+        "output_directory",
+        "output_names",
+    ] {
+        cargo.remove(key);
+    }
+    let mut actions = Vec::new();
+    for operation in ["fetch", "fmt", "fmt-check", "lint", "unit", "build"] {
+        let Some(mut argv) = super::cargo_command(&root, &cargo, operation)? else {
+            continue;
+        };
+        for flag in ["--manifest-path", "--target-dir"] {
+            if let Some(position) = argv.iter().position(|argument| argument == flag) {
+                let path = path_from(&directory, &root.join(&argv[position + 1]));
+                argv[position + 1] = path
+                    .to_str()
+                    .ok_or("Expected a UTF-8 Cargo path")?
+                    .to_owned();
+            }
+        }
+        if build_std && !matches!(operation, "fmt" | "fmt-check") {
+            argv.insert(2, "-Zbuild-std".into());
+        }
+        let output = (operation == "build"
+            && (output_directory.is_some() || output_names.is_some()))
+        .then(|| json!({"directory": output_directory, "names": output_names}));
+        actions.push(json!({"operation": operation, "argv": argv, "cwd": cwd,
+                            "environment": environment, "toolchain_environment": toolchain,
+                            "timeout_seconds": timeout, "output": output}));
+    }
+    Ok(actions)
+}
+
+fn environment_name(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|value| value.is_ascii_uppercase())
+        && name
+            .bytes()
+            .all(|value| value.is_ascii_uppercase() || value.is_ascii_digit() || value == b'_')
+}
+
+pub(super) fn react_native_cargo_tests(root: &Path, components: &Value) -> Result<Vec<Json>> {
+    let tests = components
+        .get("rust_tests")
+        .and_then(Value::as_array)
+        .ok_or("Expected a list of application Cargo checks")?;
+    let cargo = components
+        .get("rust")
+        .and_then(Value::as_array)
+        .ok_or("Application Cargo checks require native Rust components")?;
+    tests
+        .iter()
+        .map(|test| {
+            let test = test
+                .as_table()
+                .ok_or("Expected an application Cargo check table")?;
+            if test
+                .keys()
+                .any(|key| !matches!(key.as_str(), "manifest" | "selectors" | "suite"))
+            {
+                return Err("Unsupported application Cargo check key".into());
+            }
+            let manifest = text(test, "manifest")?.ok_or("Missing Cargo test manifest")?;
+            let suite = text(test, "suite")?
+                .filter(|suite| matches!(*suite, "unit" | "integration"))
+                .ok_or("Expected a unit or integration Cargo check")?;
+            let selectors = test
+                .get("selectors")
+                .and_then(Value::as_table)
+                .ok_or("Expected explicit Cargo test selectors")?;
+            // The application recipe uses the first variant of each manifest as its test base.
+            let mut selected = cargo
+                .iter()
+                .filter_map(Value::as_table)
+                .find(|component| {
+                    component.get("manifest").and_then(Value::as_str) == Some(manifest)
+                })
+                .ok_or("Application Cargo test must select an existing manifest")?
+                .clone();
+            selected.insert("test".into(), Value::Table(selectors.clone()));
+            let mut step = cargo_steps(root, &selected)?
+                .into_iter()
+                .find(|step| step["operation"] == "unit")
+                .ok_or("Application Cargo test is disabled")?;
+            step["suite"] = json!(suite);
+            Ok(step)
+        })
+        .collect()
+}
+
 pub(super) fn test_commands(
     root: &Path,
     tests: Option<&Value>,
@@ -78,14 +237,48 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
     if let Some(key) = entry.keys().find(|key| {
         !matches!(
             key.as_str(),
-            "runner" | "path" | "cwd" | "timeout" | "args" | "sentinel" | "policy" | "pattern"
+            "runner"
+                | "name"
+                | "path"
+                | "cwd"
+                | "timeout"
+                | "args"
+                | "sentinel"
+                | "policy"
+                | "pattern"
         )
     }) {
         return Err(format!("Unsupported native test key {key}").into());
     }
     let runner = text(entry, "runner")?.ok_or("Expected a native test runner")?;
+    if let Some(name) = text(entry, "name")?
+        && (name.is_empty() || name.len() > 128 || name.chars().any(char::is_control))
+    {
+        return Err("Expected a bounded native test name".into());
+    }
     let source = text(entry, "path")?.ok_or("Expected a native test source")?;
-    let cwd = text(entry, "cwd")?.unwrap_or(".");
+    let inferred_project;
+    let cwd = match text(entry, "cwd")? {
+        Some(cwd) => cwd,
+        None if runner == "godot-check" => {
+            let source = root.join(source);
+            inferred_project = source
+                .ancestors()
+                .take_while(|path| path.starts_with(root))
+                .find(|path| path.join("project.godot").is_file())
+                .ok_or("Godot check source must belong to a project")?
+                .strip_prefix(root)?
+                .to_str()
+                .ok_or("Expected a UTF-8 Godot project path")?
+                .to_owned();
+            if inferred_project.is_empty() {
+                "."
+            } else {
+                &inferred_project
+            }
+        }
+        None => ".",
+    };
     if !relative(source) || (cwd != "." && !relative(cwd)) {
         return Err("Test source and working directory must be repository-relative".into());
     }
@@ -93,7 +286,8 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
     let directory = root.join(cwd).canonicalize()?;
     if !program.starts_with(root)
         || !(program.is_file()
-            || matches!(runner, "python-unittest" | "godot-suite") && program.is_dir())
+            || matches!(runner, "python-unittest" | "node-test" | "godot-suite")
+                && program.is_dir())
         || !directory.starts_with(root)
         || !directory.is_dir()
     {
@@ -113,8 +307,8 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
     if arguments.iter().any(|argument| argument.contains('\0')) {
         return Err("Native test arguments cannot contain NUL bytes".into());
     }
-    if runner != "python-unittest" && entry.contains_key("pattern") {
-        return Err("A discovery pattern requires the Python unittest runner".into());
+    if !matches!(runner, "python-unittest" | "node-test") && entry.contains_key("pattern") {
+        return Err("A discovery pattern requires Python unittest or Node test".into());
     }
     let mut argv = match runner {
         "python-unittest"
@@ -151,7 +345,27 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
                 .collect()
         }
         "node-test" if !entry.contains_key("sentinel") && !entry.contains_key("policy") => {
-            vec!["node".to_owned(), "--test".to_owned(), path.to_owned()]
+            let mut command = vec!["node".to_owned(), "--test".to_owned()];
+            command.extend(arguments.iter().map(|value| (*value).to_owned()));
+            let target = match text(entry, "pattern")? {
+                Some(pattern)
+                    if program.is_dir()
+                        && pattern.len() <= 256
+                        && !pattern.is_empty()
+                        && !pattern.contains(['/', '\\', '\0', '\n', '\r']) =>
+                {
+                    Path::new(path).join(pattern)
+                }
+                Some(_) => return Err("Expected a bounded Node test filename pattern".into()),
+                None => PathBuf::from(if path.is_empty() { "." } else { path }),
+            };
+            command.push(
+                target
+                    .to_str()
+                    .ok_or("Expected a UTF-8 test target")?
+                    .to_owned(),
+            );
+            command
         }
         "godot-suite"
             if program.is_dir() && arguments.is_empty() && !entry.contains_key("policy") =>
@@ -183,6 +397,15 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
             }
             godot_test(entry, path)?
         }
+        "godot-check" => {
+            if !program.starts_with(directory) {
+                return Err("Godot checks must stay inside their project directory".into());
+            }
+            godot_check(entry, path)?
+        }
+        "bun-test" if !entry.contains_key("sentinel") && !entry.contains_key("policy") => {
+            vec!["bun".to_owned(), "test".to_owned(), path.to_owned()]
+        }
         "bash" | "python" | "node" | "bun"
             if !entry.contains_key("sentinel") && !entry.contains_key("policy") =>
         {
@@ -195,14 +418,46 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
         }
         _ => return Err(format!("Unsupported native test runner or policy for {runner}").into()),
     };
-    if matches!(runner, "godot" | "godot-suite") {
+    if matches!(runner, "godot" | "godot-suite" | "godot-check") {
         argv.extend(["--timeout".to_owned(), timeout.to_string()]);
         if !arguments.is_empty() {
             argv.push("--".to_owned());
         }
     }
-    argv.extend(arguments.into_iter().map(str::to_owned));
+    if runner != "node-test" {
+        argv.extend(arguments.into_iter().map(str::to_owned));
+    }
     Ok(json!({"argv": argv, "source": source, "cwd": cwd, "timeout_seconds": timeout}))
+}
+
+fn godot_check(entry: &Table, path: &str) -> Result<Vec<String>> {
+    let mut args = vec![
+        "akros",
+        "godot",
+        "check",
+        "--project",
+        ".",
+        "--source",
+        path,
+    ];
+    if let Some(sentinel) = text(entry, "sentinel")? {
+        if sentinel.is_empty() || sentinel.len() > 1024 || sentinel.contains(['\n', '\r']) {
+            return Err("Expected a bounded literal Godot check sentinel".into());
+        }
+        args.extend(["--sentinel", sentinel]);
+    }
+    if let Some(policy) = entry.get("policy") {
+        let policy = policy
+            .as_table()
+            .ok_or("Expected a Godot check policy table")?;
+        if policy.keys().any(|key| key != "deferred_autoloads") {
+            return Err("Unsupported Godot check policy".into());
+        }
+        if super::boolean(policy, "deferred_autoloads")?.unwrap_or(false) {
+            args.extend(["--deferred-autoloads", "true"]);
+        }
+    }
+    Ok(args.into_iter().map(str::to_owned).collect())
 }
 
 fn godot_test(entry: &Table, path: &str) -> Result<Vec<String>> {
@@ -298,6 +553,161 @@ fn path_from(directory: &Path, program: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_cargo_tests_use_the_first_manifest_variant_and_declared_selectors() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        std::fs::create_dir(root.join("api")).unwrap();
+        std::fs::write(root.join("api/Cargo.toml"), "").unwrap();
+        let components: Value = toml::from_str(
+            r#"
+            [[rust]]
+            manifest = "api/Cargo.toml"
+            no_default_features = true
+            environment = { SOURCE_REVISION = "{revision}" }
+
+            [[rust]]
+            manifest = "api/Cargo.toml"
+            features = ["fixture"]
+
+            [[rust_tests]]
+            manifest = "api/Cargo.toml"
+            suite = "integration"
+            selectors = { features = ["integration"], no_default_features = false, lib = true }
+        "#,
+        )
+        .unwrap();
+        let plan = react_native_cargo_tests(root, &components).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0]["suite"], "integration");
+        assert_eq!(
+            plan[0]["environment"],
+            json!({"SOURCE_REVISION":"{revision}"})
+        );
+        assert_eq!(
+            plan[0]["argv"],
+            json!([
+                "cargo",
+                "test",
+                "--locked",
+                "--offline",
+                "--manifest-path",
+                Path::new("api/Cargo.toml"),
+                "--features",
+                "integration",
+                "--lib"
+            ])
+        );
+    }
+
+    #[test]
+    fn game_cargo_plan_preserves_nightly_and_staged_binary_context() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        std::fs::create_dir_all(root.join("app/rust")).unwrap();
+        std::fs::write(root.join("app/rust/Cargo.toml"), "").unwrap();
+        let declaration: Table = toml::from_str(
+            r#"
+            manifest = "app/rust/Cargo.toml"
+            cwd = "app/rust"
+            target = "wasm32-unknown-emscripten"
+            target_directory = ".artifacts/rust-target"
+            toolchain_environment = "RUST_NIGHTLY"
+            build_std = true
+            profile = "release"
+            timeout = 900
+            output_directory = "public/artifacts"
+            output_names = { engine = "engine.wasm" }
+            environment = { RUSTFLAGS = "-C target-feature=+crt-static" }
+        "#,
+        )
+        .unwrap();
+        let plan = cargo_steps(root, &declaration).unwrap();
+        let build = plan
+            .iter()
+            .find(|step| step["operation"] == "build")
+            .unwrap();
+        assert_eq!(build["cwd"], "app/rust");
+        assert_eq!(build["toolchain_environment"], "RUST_NIGHTLY");
+        assert_eq!(
+            build["environment"]["RUSTFLAGS"],
+            "-C target-feature=+crt-static"
+        );
+        assert_eq!(build["timeout_seconds"], 900);
+        assert_eq!(
+            build["output"],
+            json!({"directory":"public/artifacts", "names":{"engine":"engine.wasm"}})
+        );
+        assert_eq!(
+            build["argv"],
+            json!([
+                "cargo",
+                "build",
+                "-Zbuild-std",
+                "--locked",
+                "--offline",
+                "--manifest-path",
+                "Cargo.toml",
+                "--target",
+                "wasm32-unknown-emscripten",
+                "--target-dir",
+                Path::new("../..").join(".artifacts/rust-target"),
+                "--release"
+            ])
+        );
+    }
+
+    #[test]
+    fn game_conversion_preserves_deferred_checks_and_node_discovery() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        std::fs::create_dir(root.join("app")).unwrap();
+        std::fs::write(root.join("app/project.godot"), "").unwrap();
+        std::fs::write(root.join("app/board.gd"), "").unwrap();
+        let tests: Value = toml::from_str(
+            r#"
+            [[unit]]
+            runner = "godot-check"
+            timeout = 180
+            policy = { deferred_autoloads = true }
+            cases = [{ name = "test-board", path = "app/board.gd" }]
+
+            [[unit]]
+            runner = "node-test"
+            path = "app"
+            pattern = "test_*.mjs"
+            args = ["--test-timeout=30000"]
+        "#,
+        )
+        .unwrap();
+        let commands = test_commands(root, Some(&tests)).unwrap();
+        assert_eq!(
+            commands["unit"][0]["argv"],
+            json!([
+                "akros",
+                "godot",
+                "check",
+                "--project",
+                ".",
+                "--source",
+                "board.gd",
+                "--deferred-autoloads",
+                "true",
+                "--timeout",
+                "180"
+            ])
+        );
+        assert_eq!(
+            commands["unit"][1]["argv"],
+            json!([
+                "node",
+                "--test",
+                "--test-timeout=30000",
+                Path::new("app").join("test_*.mjs")
+            ])
+        );
+    }
 
     #[test]
     fn r_stack_native_conversion_preserves_case_order_and_test_deadlines() {

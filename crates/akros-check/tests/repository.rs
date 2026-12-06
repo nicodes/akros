@@ -216,6 +216,21 @@ fn r_check_recognizes_exact_delivery_delegation() {
     repo.write(path, &deploy);
     assert!(repo.findings().is_empty());
 
+    let protected = deploy.replace("publish-packet.yml", "deploy-packet.yml");
+    repo.write(path, &protected);
+    assert!(repo.findings().is_empty());
+    for duplicate in [
+        "    concurrency: deploy-production\n",
+        "    concurrency:\n      group: DEPLOY-PRODUCTION\n      cancel-in-progress: false\n",
+    ] {
+        repo.write(path, format!("{protected}{duplicate}"));
+        assert!(
+            repo.findings()
+                .iter()
+                .any(|finding| finding.rule == Rule::Structure)
+        );
+    }
+
     for changed in [
         deploy.replace("publish-packet.yml", "operations-packet.yml"),
         deploy.replace(&format!("@{pin}"), "@main"),

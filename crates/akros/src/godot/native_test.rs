@@ -12,6 +12,122 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
+const DEFERRED_ENTRY: &str = include_str!("deferred_test.gd");
+
+pub(super) fn game_check(arguments: &[OsString]) -> Result<()> {
+    let separator = arguments.iter().position(|argument| argument == "--");
+    let (flags, trailing) = arguments.split_at(separator.unwrap_or(arguments.len()));
+    let options = options(
+        flags,
+        &[
+            "--project",
+            "--source",
+            "--sentinel",
+            "--forbidden-diagnostics",
+            "--deferred-autoloads",
+            "--timeout",
+        ],
+    )?;
+    let project = Path::new(required(&options, "--project")?).canonicalize()?;
+    let source = Path::new(required(&options, "--source")?).canonicalize()?;
+    let relative = source
+        .strip_prefix(&project)
+        .map_err(|_| "Godot check source must stay inside its project directory")?;
+    if !project.join("project.godot").is_file() || !source.is_file() {
+        return Err("Expected a Godot project and a regular check source".into());
+    }
+    let timeout = options
+        .get("--timeout")
+        .map_or("180", String::as_str)
+        .parse()?;
+    if !(1..=3600).contains(&timeout) {
+        return Err("Godot check timeout must be between 1 and 3600 seconds".into());
+    }
+    let sentinel = options.get("--sentinel").map(String::as_str);
+    if sentinel.is_some_and(|value| !diagnostic_text(value)) {
+        return Err("Godot check sentinel must be bounded and nonempty".into());
+    }
+    let forbidden: Vec<String> = options
+        .get("--forbidden-diagnostics")
+        .map(|value| {
+            if value.len() > 32768 {
+                return Err("Godot diagnostic policy exceeds its size limit".into());
+            }
+            Ok::<_, Box<dyn std::error::Error>>(serde_json::from_str(value)?)
+        })
+        .transpose()?
+        .unwrap_or_default();
+    if forbidden.len() > 64 || forbidden.iter().any(|value| !diagnostic_text(value)) {
+        return Err("Godot check diagnostics must be bounded nonempty strings".into());
+    }
+    let deferred = options
+        .get("--deferred-autoloads")
+        .map_or(Ok(false), |value| value.parse())?;
+    let script = match source.extension().and_then(|suffix| suffix.to_str()) {
+        Some("gd") => true,
+        Some("tscn" | "scn") => false,
+        _ => return Err("Godot checks require a script or scene".into()),
+    };
+    let extra = trailing.get(1..).unwrap_or_default();
+    let profile = tempfile::tempdir()?;
+    let mut command =
+        Command::new(env::var_os("GODOT_BIN").unwrap_or_else(|| OsString::from("godot")));
+    command.arg("--headless").arg("--path").arg(&project);
+    if deferred {
+        if !script || !extra.is_empty() {
+            return Err("Deferred Godot checks require a script and no arguments".into());
+        }
+        let script = profile.path().join("deferred_test.gd");
+        fs::write(&script, DEFERRED_ENTRY)?;
+        let resource = relative
+            .to_str()
+            .ok_or("Expected a UTF-8 Godot resource path")?;
+        command
+            .args(["--script"])
+            .arg(script)
+            .arg("--")
+            .arg(format!("res://{}", resource.replace('\\', "/")));
+    } else {
+        command
+            .args(script.then_some("--script"))
+            .arg(&source)
+            .args(extra);
+    }
+    command
+        .env("XDG_DATA_HOME", profile.path().join("data"))
+        .env("XDG_CONFIG_HOME", profile.path().join("config"))
+        .env("XDG_CACHE_HOME", profile.path().join("cache"));
+    #[cfg(windows)]
+    command
+        .env("APPDATA", profile.path().join("roaming"))
+        .env("LOCALAPPDATA", profile.path().join("local"));
+    let (status, output) = native_output(command, timeout)?;
+    if !status.success() {
+        return Err("Godot check exited unsuccessfully".into());
+    }
+    check_game_output(&output, sentinel, &forbidden)
+}
+
+fn diagnostic_text(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 1024 && !value.contains('\0')
+}
+
+fn check_game_output(output: &str, sentinel: Option<&str>, forbidden: &[String]) -> Result<()> {
+    let ansi = Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]")?;
+    let output = ansi.replace_all(output, "");
+    let failed = Regex::new(r"(?m)SCRIPT ERROR:|^\s*(?:ERROR:|FAIL:)")?;
+    let forbidden = forbidden
+        .iter()
+        .map(|pattern| Regex::new(pattern))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if failed.is_match(&output) || forbidden.iter().any(|pattern| pattern.is_match(&output)) {
+        return Err("Godot check reported a forbidden diagnostic".into());
+    }
+    if sentinel.is_some_and(|value| !output.contains(value)) {
+        return Err("Godot check did not report its sentinel".into());
+    }
+    Ok(())
+}
 
 pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     let separator = arguments.iter().position(|argument| argument == "--");

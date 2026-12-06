@@ -181,7 +181,13 @@ pub fn inspect_conversion(root: &Path) -> Result<Json> {
     let rust = source
         .get("components")
         .and_then(|component| component.get("rust"));
+    let has_application_cargo_tests = stack == "react-native"
+        && source
+            .get("components")
+            .and_then(|component| component.get("rust_tests"))
+            .is_some();
     let mut cargo = BTreeMap::new();
+    let mut cargo_steps = Vec::new();
     if let Some(rust) = rust {
         for (index, item) in rust
             .as_array()
@@ -193,12 +199,38 @@ pub fn inspect_conversion(root: &Path) -> Result<Json> {
             let item = item
                 .as_table()
                 .ok_or_else(|| format!("{location} must be a table"))?;
+            if matches!(stack, "react-native" | "godot-game") {
+                for step in native::cargo_steps(root, item)
+                    .map_err(|error| format!("{location}: {error}"))?
+                {
+                    if has_application_cargo_tests && step["operation"] == "unit" {
+                        continue;
+                    }
+                    if step["cwd"] == "."
+                        && step["environment"].is_null()
+                        && step["toolchain_environment"].is_null()
+                        && step["timeout_seconds"].is_null()
+                        && step["output"].is_null()
+                    {
+                        let operation = step["operation"]
+                            .as_str()
+                            .ok_or("Missing Cargo operation")?;
+                        let argv: Vec<String> = serde_json::from_value(step["argv"].clone())?;
+                        cargo
+                            .entry(operation.to_owned())
+                            .or_insert_with(Vec::new)
+                            .push(argv);
+                    }
+                    cargo_steps.push(step);
+                }
+                continue;
+            }
             for operation in ["fetch", "fmt", "fmt-check", "lint", "unit", "build"] {
                 if let Some(command) = cargo_command(root, item, operation)
                     .map_err(|error| format!("{location}: {error}"))?
                 {
                     cargo
-                        .entry(operation)
+                        .entry(operation.to_owned())
                         .or_insert_with(Vec::new)
                         .push(command);
                 }
@@ -233,7 +265,7 @@ pub fn inspect_conversion(root: &Path) -> Result<Json> {
             .enumerate()
             .map(|(index, package)| {
                 let package = package.as_table().ok_or("Expected a Node package table")?;
-                npm_commands(root, package)
+                node_package_commands(root, package)
                     .map_err(|error| format!("node.packages[{index}]: {error}").into())
             })
             .collect::<Result<Vec<_>>>()?
@@ -241,11 +273,20 @@ pub fn inspect_conversion(root: &Path) -> Result<Json> {
         Vec::new()
     };
     let test_commands = native::test_commands(root, source.get("tests"))?;
-    let named_cargo_tests = named_cargo_tests(root, source.get("components"))?;
+    let named_cargo_tests = if has_application_cargo_tests {
+        native::react_native_cargo_tests(
+            root,
+            source.get("components").ok_or("Missing Cargo components")?,
+        )?
+    } else {
+        named_cargo_tests(root, source.get("components"))?
+    };
+    let application = source.get("components").and_then(|value| value.get("app"));
     Ok(json!({
         "stack": stack, "generated_workflows": generated, "app_workflows": owned,
-        "dependabot": ecosystems, "cargo_argv": cargo, "node_commands": node_commands,
+        "dependabot": ecosystems, "cargo_argv": cargo, "cargo_steps": cargo_steps, "node_commands": node_commands,
         "test_commands": test_commands, "named_cargo_tests": named_cargo_tests,
+        "application": application,
         "merge": {
             "mode": mode, "required_checks": required,
             "max_group_size": policy.get("max_group_size").and_then(Value::as_integer).unwrap_or(10),
@@ -354,7 +395,7 @@ fn named_cargo_tests(root: &Path, components: Option<&Value>) -> Result<Vec<Json
     Ok(output)
 }
 
-fn npm_commands(root: &Path, package: &Table) -> Result<Json> {
+fn node_package_commands(root: &Path, package: &Table) -> Result<Json> {
     const SCRIPTS: &[(&str, &str)] = &[
         ("build", "build"),
         ("typecheck", "lint"),
@@ -366,14 +407,23 @@ fn npm_commands(root: &Path, package: &Table) -> Result<Json> {
     if let Some(key) = package.keys().find(|key| {
         !matches!(
             key.as_str(),
-            "directory" | "manager" | "ignore_scripts" | "test_arguments"
+            "directory" | "manager" | "ignore_scripts" | "test_arguments" | "expo" | "format_paths"
         ) && !SCRIPTS.iter().any(|(field, _)| key == field)
     }) {
         return Err(format!("unsupported Node package key {key}").into());
     }
-    if text(package, "manager")?.unwrap_or("npm") != "npm" {
-        return Err("manager needs a mapping for its install and audit operations".into());
-    }
+    let manager = text(package, "manager")?.unwrap_or("npm");
+    let (mut install, audit) = match manager {
+        "npm" => (
+            vec!["npm", "ci", "--no-audit", "--no-fund"],
+            vec!["npm", "audit", "--audit-level=high"],
+        ),
+        "bun" => (
+            vec!["bun", "install", "--frozen-lockfile"],
+            vec!["bun", "audit", "--json"],
+        ),
+        _ => return Err("manager needs a mapping for its install and audit operations".into()),
+    };
     let directory = text(package, "directory")?.ok_or("Expected a package directory")?;
     if directory != "." && !relative(directory) {
         return Err("Node package directory must stay inside the checkout".into());
@@ -390,7 +440,30 @@ fn npm_commands(root: &Path, package: &Table) -> Result<Json> {
         return Err("Node package.json exceeds 1 MiB".into());
     }
     let manifest: Json = serde_json::from_str(&manifest)?;
-    let mut install = vec!["npm", "ci", "--no-audit", "--no-fund"];
+    let expo = if boolean(package, "expo")?.unwrap_or(false) {
+        if manager != "bun"
+            || manifest["dependencies"]["expo"]
+                .as_str()
+                .is_none_or(str::is_empty)
+            || !(source.join("bun.lock").is_file() || source.join("bun.lockb").is_file())
+        {
+            return Err("The native Expo export requires a locked Bun package with Expo".into());
+        }
+        Some([
+            "bun",
+            "x",
+            "--no-install",
+            "expo",
+            "export",
+            "--platform",
+            "web",
+            "--clear",
+            "--output-dir",
+            "dist",
+        ])
+    } else {
+        None
+    };
     if boolean(package, "ignore_scripts")?.unwrap_or(false) {
         install.push("--ignore-scripts");
     }
@@ -402,10 +475,22 @@ fn npm_commands(root: &Path, package: &Table) -> Result<Json> {
     {
         return Err("test_arguments must be literal values for a defined test script".into());
     }
-    let mut commands = BTreeMap::from([
-        ("setup", vec![install]),
-        ("security", vec![vec!["npm", "audit", "--audit-level=high"]]),
-    ]);
+    let mut commands = BTreeMap::from([("setup", vec![install]), ("security", vec![audit])]);
+    let paths = strings(package, "format_paths")?;
+    if !paths.is_empty() {
+        if paths.iter().any(|path| {
+            !relative(path)
+                || source
+                    .join(path)
+                    .canonicalize()
+                    .map_or(true, |path| !path.starts_with(&source))
+        }) {
+            return Err("Node formatter paths must remain inside the package".into());
+        }
+        let mut format = vec!["prettier", "--write", "--"];
+        format.extend(paths);
+        commands.entry("fmt").or_default().push(format);
+    }
     for (field, task) in SCRIPTS {
         let Some(script) = text(package, field)? else {
             continue;
@@ -418,14 +503,20 @@ fn npm_commands(root: &Path, package: &Table) -> Result<Json> {
         {
             return Err(format!("{field} must select an existing package script").into());
         }
-        let mut argv = vec!["npm", "run", script];
+        let mut argv = vec![manager, "run", script];
         if *field == "test" && !test_arguments.is_empty() {
-            argv.push("--");
+            if manager == "npm" {
+                argv.push("--");
+            }
             argv.extend(&test_arguments);
         }
         commands.entry(task).or_default().push(argv);
     }
-    Ok(json!({"cwd": directory, "commands": commands}))
+    let mut plan = json!({"cwd": directory, "commands": commands});
+    if let Some(argv) = expo {
+        plan["expo_export"] = json!(argv);
+    }
+    Ok(plan)
 }
 
 fn cargo_command(root: &Path, component: &Table, operation: &str) -> Result<Option<Vec<String>>> {
@@ -728,7 +819,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            npm_commands(root, &package).unwrap(),
+            node_package_commands(root, &package).unwrap(),
             json!({
                 "cwd": "app",
                 "commands": {
