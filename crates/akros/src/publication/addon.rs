@@ -352,7 +352,7 @@ mod tests {
             .read_to_string(&mut contents)
             .unwrap();
         assert_eq!(contents, "extends EditorPlugin\n");
-        assert!(super::super::checked_assets(&root.join("first"), None).is_ok());
+        assert!(super::super::checked_assets(&root.join("first"), None, &[]).is_ok());
 
         fs::write(root.join("addon/plugin.gd"), "extends EditorScript\n").unwrap();
         assert!(verify(root, &first, true).is_err());

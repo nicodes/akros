@@ -56,10 +56,7 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     addon::check_version(scratch.path(), &version)?;
 
     let verify = || -> Result<()> {
-        let main = github(&format!("repos/{}/git/ref/heads/main", identity.repository))?;
-        if main["object"]["sha"].as_str() != Some(&identity.sha) {
-            return Err("Main moved after the registry retry was dispatched".into());
-        }
+        identity.require_current_main()?;
         let tag_info = github(&format!("repos/{}/git/ref/tags/{tag}", identity.repository))?;
         if tag_info["ref"].as_str() != Some(&tag_ref)
             || tag_info["object"]["sha"].as_str() != Some(object.trim())

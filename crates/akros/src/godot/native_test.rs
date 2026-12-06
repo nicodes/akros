@@ -1,8 +1,10 @@
 use super::Result;
+use crate::publication::{options, required};
 use regex::Regex;
-use std::collections::BTreeMap;
+use serde::Deserialize;
 use std::env;
 use std::ffi::OsString;
+use std::fs;
 use std::io::{Read, Seek};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -14,47 +16,64 @@ const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     let separator = arguments.iter().position(|argument| argument == "--");
     let (flags, trailing) = arguments.split_at(separator.unwrap_or(arguments.len()));
-    let mut pairs = flags.chunks_exact(2);
-    let mut options = BTreeMap::new();
-    for pair in &mut pairs {
-        let name = pair[0].to_str().ok_or("Expected a UTF-8 test option")?;
-        let value = pair[1]
-            .to_str()
-            .ok_or("Expected a UTF-8 test option value")?;
-        if !matches!(
-            name,
-            "--project" | "--script" | "--sentinel" | "--assertions-regex" | "--timeout"
-        ) || options.insert(name, value).is_some()
-        {
-            return Err(format!("Unexpected or repeated Godot test option {name}").into());
-        }
-    }
-    if !pairs.remainder().is_empty() {
-        return Err("Expected a value for the last Godot test option".into());
-    }
-    let project = Path::new(options.get("--project").copied().unwrap_or(".")).canonicalize()?;
-    let script = Path::new(options.get("--script").ok_or("Expected --script")?).canonicalize()?;
+    let options = options(
+        flags,
+        &[
+            "--project",
+            "--script",
+            "--sentinel",
+            "--sentinel-regex",
+            "--assertions-regex",
+            "--timeout",
+            "--editor",
+            "--allow-error-policy",
+            "--audio-driver",
+        ],
+    )?;
+    let project = Path::new(options.get("--project").map_or(".", String::as_str)).canonicalize()?;
+    let script = Path::new(required(&options, "--script")?).canonicalize()?;
     if !project.is_dir() || !script.is_file() || !script.starts_with(&project) {
         return Err("Expected a regular Godot test script inside the project directory".into());
     }
-    let sentinel = options.get("--sentinel").ok_or("Expected --sentinel")?;
-    if sentinel.is_empty() || sentinel.contains(['\n', '\r']) {
-        return Err("Expected a single-line Godot test sentinel".into());
-    }
+    let success = match (options.get("--sentinel"), options.get("--sentinel-regex")) {
+        (Some(text), None) if !text.is_empty() && !text.contains(['\n', '\r']) => {
+            Success::Exact(text)
+        }
+        (None, Some(pattern)) => Success::Count(assertion_regex(pattern)?),
+        _ => return Err("Expected one literal or positively counted Godot sentinel".into()),
+    };
     let assertions = options
         .get("--assertions-regex")
         .map(|value| assertion_regex(value))
         .transpose()?;
-    let timeout: u64 = options.get("--timeout").copied().unwrap_or("30").parse()?;
+    let timeout: u64 = options
+        .get("--timeout")
+        .map_or("30", String::as_str)
+        .parse()?;
     if !(1..=3600).contains(&timeout) {
         return Err("Godot test timeout must be between 1 and 3600 seconds".into());
     }
 
-    let home = tempfile::tempdir()?;
     let binary = env::var_os("GODOT_BIN").unwrap_or_else(|| OsString::from("godot"));
+    let editor = options
+        .get("--editor")
+        .map_or(Ok(false), |value| value.parse())?;
+    let allowed = options
+        .get("--allow-error-policy")
+        .map(|value| allowed_editor_errors(&binary, editor, value))
+        .transpose()?
+        .unwrap_or_default();
+    let home = tempfile::tempdir()?;
     let mut command = Command::new(binary);
+    if let Some(driver) = options.get("--audio-driver") {
+        if driver.is_empty() || driver.len() > 64 || driver.chars().any(char::is_control) {
+            return Err("Expected a single literal Godot audio driver".into());
+        }
+        command.args(["--audio-driver", driver]);
+    }
     command
         .arg("--headless")
+        .args(editor.then_some("--editor"))
         .arg("--path")
         .arg(&project)
         .arg("--script")
@@ -72,7 +91,98 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     if !status.success() {
         return Err("Godot test exited unsuccessfully".into());
     }
-    check_output(&output, sentinel, assertions.as_ref())
+    check_output(&output, &success, assertions.as_ref(), &allowed)
+}
+
+pub(super) fn suite(arguments: &[OsString]) -> Result<()> {
+    let flags = options(
+        arguments,
+        &["--project", "--directory", "--sentinel-prefix", "--timeout"],
+    )?;
+    let project = flags.get("--project").map_or(".", String::as_str);
+    let directory = Path::new(required(&flags, "--directory")?).canonicalize()?;
+    let prefix = required(&flags, "--sentinel-prefix")?;
+    if prefix.is_empty()
+        || prefix.contains(['\n', '\r'])
+        || !directory.starts_with(Path::new(project).canonicalize()?)
+    {
+        return Err(
+            "Godot suite requires a directory inside the project and an exact sentinel prefix"
+                .into(),
+        );
+    }
+    let mut scripts = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().ends_with("_test.gd") {
+            if !entry.file_type()?.is_file() {
+                return Err("Godot suite scripts must be regular files".into());
+            }
+            scripts.push(entry.path());
+        }
+    }
+    if !(1..=256).contains(&scripts.len()) {
+        return Err("Godot suite requires between 1 and 256 reached test scripts".into());
+    }
+    scripts.sort();
+    for script in &scripts {
+        let label = script
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .ok_or("Expected a UTF-8 Godot test name")?;
+        run(&[
+            "--project".into(),
+            project.into(),
+            "--script".into(),
+            script.as_os_str().into(),
+            "--sentinel".into(),
+            format!("{prefix} {label}").into(),
+            "--timeout".into(),
+            flags.get("--timeout").map_or("30", String::as_str).into(),
+        ])?;
+    }
+    println!("Godot assertions reached: {0}/{0}", scripts.len());
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditorErrorPolicy {
+    version: String,
+    lines: Vec<String>,
+}
+
+fn allowed_editor_errors(binary: &OsString, editor: bool, value: &str) -> Result<Vec<Regex>> {
+    if !editor || value.len() > 8192 {
+        return Err("Error allowances require one bounded editor test policy".into());
+    }
+    let policy: EditorErrorPolicy = serde_json::from_str(value)?;
+    let reviewed = semver::Version::parse(&policy.version)?;
+    if !reviewed.pre.is_empty()
+        || !reviewed.build.is_empty()
+        || !(1..=16).contains(&policy.lines.len())
+    {
+        return Err(
+            "Editor allowances require a stable version and a finite diagnostic list".into(),
+        );
+    }
+    let mut command = Command::new(binary);
+    command.arg("--version");
+    let (status, version) = native_output(command, 15)?;
+    if !status.success() || !version.trim().starts_with(&format!("{reviewed}.stable.")) {
+        return Err("Editor diagnostic policy requires the reviewed Godot version".into());
+    }
+    policy
+        .lines
+        .iter()
+        .map(|line| {
+            if !line.starts_with("^ERROR: ") || !line.ends_with('$') || line.contains(['\n', '\r'])
+            {
+                return Err("Editor allowances require anchored engine diagnostics".into());
+            }
+            Ok(Regex::new(&format!(r"\A(?:{line})\z"))?)
+        })
+        .collect()
 }
 
 pub(super) fn native_output(mut command: Command, timeout: u64) -> Result<(ExitStatus, String)> {
@@ -137,29 +247,50 @@ fn assertion_regex(value: &str) -> Result<Regex> {
     Ok(regex)
 }
 
-fn check_output(output: &str, sentinel: &str, assertions: Option<&Regex>) -> Result<()> {
+enum Success<'a> {
+    Exact(&'a str),
+    Count(Regex),
+}
+
+fn check_output(
+    output: &str,
+    success: &Success<'_>,
+    assertions: Option<&Regex>,
+    allowed: &[Regex],
+) -> Result<()> {
     let ansi = Regex::new(r"\x1b\[[0-9;]*m")?;
     let diagnostics = Regex::new(r"(?:^|\s)(?:ERROR:|FAIL:)")?;
     let output = ansi.replace_all(output, "");
-    if output.lines().any(|line| diagnostics.is_match(line)) {
+    if output.lines().any(|line| {
+        diagnostics.is_match(line) && !allowed.iter().any(|pattern| pattern.is_match(line))
+    }) {
         return Err("Godot test reported an engine error".into());
     }
-    if output.lines().filter(|line| *line == sentinel).count() != 1 {
-        return Err("Godot test must report its exact sentinel once".into());
+    match success {
+        Success::Exact(sentinel) if output.lines().filter(|line| line == sentinel).count() != 1 => {
+            return Err("Godot test must report its exact sentinel once".into());
+        }
+        Success::Count(pattern) => check_count(&output, pattern)?,
+        _ => (),
     }
     if let Some(assertions) = assertions {
-        let mut counts = output.lines().filter_map(|line| assertions.captures(line));
-        if counts
-            .next()
-            .and_then(|capture| capture.get(1).map(|value| value.as_str()))
-            .is_none_or(|value| {
-                !value.bytes().all(|byte| byte.is_ascii_digit())
-                    || value.bytes().all(|byte| byte == b'0')
-            })
-            || counts.next().is_some()
-        {
-            return Err("Godot test must report one positive assertion count".into());
-        }
+        check_count(&output, assertions)?;
+    }
+    Ok(())
+}
+
+fn check_count(output: &str, pattern: &Regex) -> Result<()> {
+    let mut counts = output.lines().filter_map(|line| pattern.captures(line));
+    if counts
+        .next()
+        .and_then(|capture| capture.get(1).map(|value| value.as_str()))
+        .is_none_or(|value| {
+            !value.bytes().all(|byte| byte.is_ascii_digit())
+                || value.bytes().all(|byte| byte == b'0')
+        })
+        || counts.next().is_some()
+    {
+        return Err("Godot test must report one positive assertion count".into());
     }
     Ok(())
 }
@@ -172,7 +303,8 @@ mod tests {
     fn r_stack_godot_native_test_requires_a_unique_success_and_positive_count() {
         let count = assertion_regex(r"^TEST_ASSERTIONS_REACHED:([0-9]+)$").unwrap();
         let valid = "\x1b[32mTEST_ASSERTIONS_REACHED:1\x1b[0m\r\nTEST_FAILURES:0\r\n";
-        assert!(check_output(valid, "TEST_FAILURES:0", Some(&count)).is_ok());
+        let success = Success::Exact("TEST_FAILURES:0");
+        assert!(check_output(valid, &success, Some(&count), &[]).is_ok());
         for invalid in [
             "TEST_ASSERTIONS_REACHED:0\nTEST_FAILURES:0",
             "TEST_ASSERTIONS_REACHED:1\nTEST_ASSERTIONS_REACHED:2\nTEST_FAILURES:0",
@@ -180,7 +312,7 @@ mod tests {
             "TEST_ASSERTIONS_REACHED:1\nTEST_FAILURES:0\n\x1b[31mSCRIPT ERROR: Parse Error\x1b[0m",
             "TEST_ASSERTIONS_REACHED:1\nTEST_FAILURES:2",
         ] {
-            assert!(check_output(invalid, "TEST_FAILURES:0", Some(&count)).is_err());
+            assert!(check_output(invalid, &success, Some(&count), &[]).is_err());
         }
     }
 }

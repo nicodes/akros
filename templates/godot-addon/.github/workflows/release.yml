@@ -50,12 +50,14 @@ jobs:
       - run: mise run setup
       - run: mise run build
       - run: mise run test
+@ADDON_COMPANION_STEP@
       - uses: actions/upload-artifact@v7
         with:
           name: release-assets
           path: |
             @ADDON_ARCHIVE@
             dist/checksums.txt
+@ADDON_RELEASE_FILES@
           if-no-files-found: error
 
   accept:
@@ -81,12 +83,13 @@ jobs:
       - env:
           TAG: ${{ needs.identity.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
-        run: akros release accept --tag "$TAG" --assets release-dist --addon '@ADDON_NAME@'
+        run: akros release accept --tag "$TAG" --assets release-dist --addon '@ADDON_NAME@'@ADDON_PUBLISH_ARGS@
 
   publish:
     needs: [identity, accept]
     runs-on: ubuntu-24.04
     timeout-minutes: @PUBLISH_TIMEOUT@
+@PUBLICATION_ENV@
     permissions:
       contents: write
       attestations: read
@@ -107,12 +110,13 @@ jobs:
         env:
           TAG: ${{ needs.identity.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
-        run: akros release publish --tag "$TAG" --assets release-dist --addon '@ADDON_NAME@'
+        run: akros release publish --tag "$TAG" --assets release-dist --addon '@ADDON_NAME@'@ADDON_PUBLISH_ARGS@
 
   registry:
     needs: [identity, publish]
     runs-on: ubuntu-24.04
     timeout-minutes: @PUBLISH_TIMEOUT@
+@PUBLICATION_ENV@
     permissions:
       contents: read
     steps:

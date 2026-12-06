@@ -173,7 +173,17 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
         Some("plan") => plan(arguments),
         Some("retry") => registry_retry::run(arguments),
         Some("accept" | "publish") => {
-            let options = options(arguments, &["--tag", "--assets", "--addon", "--metadata"])?;
+            let options = options(
+                arguments,
+                &[
+                    "--tag",
+                    "--assets",
+                    "--addon",
+                    "--metadata",
+                    "--addon-checksum",
+                    "--evidence-assets",
+                ],
+            )?;
             let tag = token(required(&options, "--tag")?)?;
             let directory = Path::new(required(&options, "--assets")?);
             let identity = ReleaseIdentity::from_workflow()?;
@@ -184,16 +194,55 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                 }
                 _ => return Err("Expected release.json metadata for a CLI release".into()),
             };
-            let mut verified = verified_assets(directory, &identity, metadata)?;
             let addon_asset = options
                 .get("--addon")
-                .map(|name| addon_asset(name, &verified))
+                .map(|name| {
+                    addon::validate_name(name)?;
+                    Ok::<_, Box<dyn std::error::Error>>(format!("{name}.zip"))
+                })
                 .transpose()?;
+            let checksum = match (
+                addon_asset.as_ref(),
+                options.get("--addon-checksum").map(String::as_str),
+            ) {
+                (Some(archive), Some("true")) => Some(format!("{archive}.sha256")),
+                (_, None) => None,
+                _ => return Err("The add-on checksum option requires an add-on and true".into()),
+            };
+            let mut extras: Vec<_> = match options.get("--evidence-assets") {
+                Some(names) if addon_asset.is_some() => {
+                    names.split(',').map(token).collect::<Result<_>>()?
+                }
+                Some(_) => return Err("Evidence asset names require an add-on release".into()),
+                None => Vec::new(),
+            };
+            extras.extend(checksum.as_deref());
+            let mut verified = verified_assets(directory, &identity, metadata, &extras)?;
             if let Some(asset) = &addon_asset {
+                if verified.len() != 2 + extras.len() || !verified.contains_key(asset) {
+                    return Err(
+                        "Expected one verified add-on archive and its declared companion files"
+                            .into(),
+                    );
+                }
                 addon::verify(&env::current_dir()?, &directory.join(asset), false)?;
+                if let Some(checksum) = checksum {
+                    let companion = directory.join(checksum);
+                    let expected = format!("{}  {asset}\n", verified[asset]);
+                    if companion.metadata()?.len() != expected.len() as u64
+                        || fs::read_to_string(companion)? != expected
+                    {
+                        return Err(
+                            "Published add-on checksum differs from the accepted ZIP".into()
+                        );
+                    }
+                }
                 verified.remove(CHECKSUMS);
             }
             if verb == "publish" {
+                if addon_asset.is_some() {
+                    identity.require_current_main()?;
+                }
                 publish(tag, directory, &verified, &identity)?;
                 if let Some(asset) = addon_asset
                     && let Some(path) = env::var_os("GITHUB_OUTPUT")
@@ -205,15 +254,6 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
         }
         _ => Err("Expected release plan, accept, publish, or retry".into()),
     }
-}
-
-fn addon_asset(name: &str, assets: &BTreeMap<String, String>) -> Result<String> {
-    addon::validate_name(name)?;
-    let filename = format!("{name}.zip");
-    if assets.len() != 2 || !assets.contains_key(&filename) || !assets.contains_key(CHECKSUMS) {
-        return Err("Expected one verified add-on archive and its checksum manifest".into());
-    }
-    Ok(filename)
 }
 
 pub(super) fn options(
@@ -511,14 +551,25 @@ impl ReleaseIdentity {
             sha,
         })
     }
+
+    fn require_current_main(&self) -> Result<()> {
+        let endpoint = format!("repos/{}/git/ref/heads/main", self.repository);
+        let response = command_output(Command::new("gh").args(["api", &endpoint]))?;
+        let main: Value = serde_json::from_str(&response)?;
+        if main["object"]["sha"].as_str() != Some(&self.sha) {
+            return Err("Main moved after release admission".into());
+        }
+        Ok(())
+    }
 }
 
 fn verified_assets(
     directory: &Path,
     identity: &ReleaseIdentity,
     metadata: Option<(&str, &str)>,
+    extras: &[&str],
 ) -> Result<BTreeMap<String, String>> {
-    let assets = checked_assets(directory, metadata)?;
+    let assets = checked_assets(directory, metadata, extras)?;
     for asset in assets.keys() {
         let mut command = Command::new("gh");
         command
@@ -543,6 +594,7 @@ fn verified_assets(
 fn checked_assets(
     directory: &Path,
     metadata: Option<(&str, &str)>,
+    extras: &[&str],
 ) -> Result<BTreeMap<String, String>> {
     let manifest_path = directory.join(CHECKSUMS);
     let manifest_info = manifest_path.symlink_metadata()?;
@@ -589,6 +641,22 @@ fn checked_assets(
             return Err("Release metadata differs from the accepted tag and source".into());
         }
         assets.insert("release.json".to_owned(), hash(&path)?);
+    }
+    if extras.len() > 33 {
+        return Err(
+            "A release can include at most 32 evidence files and one add-on checksum".into(),
+        );
+    }
+    for name in extras {
+        let path = directory.join(name);
+        let info = path.symlink_metadata()?;
+        if assets.contains_key(*name)
+            || !info.is_file()
+            || !(1..=64 * 1024 * 1024).contains(&info.len())
+        {
+            return Err("Release companion files must be unique bounded regular files".into());
+        }
+        assets.insert((*name).to_owned(), hash(&path)?);
     }
     if fs::read_dir(directory)?.count() != assets.len() {
         return Err("Release directory has files outside its verified asset set".into());
@@ -852,7 +920,7 @@ mod tests {
         let digest = hash(&path.join(archive)).unwrap();
         let expected = format!("{digest}  {archive}\n");
         fs::write(path.join(CHECKSUMS), &expected).unwrap();
-        assert_eq!(checked_assets(path, None).unwrap().len(), 2);
+        assert_eq!(checked_assets(path, None, &[]).unwrap().len(), 2);
 
         let revision = "8e500725b8e19ea896755624b66f52d931ebbeba";
         fs::write(
@@ -860,10 +928,10 @@ mod tests {
             json!({"revision": revision, "version": "v0.1.0"}).to_string(),
         )
         .unwrap();
-        assert!(checked_assets(path, None).is_err());
-        assert!(checked_assets(path, Some((revision, "v0.1.1"))).is_err());
+        assert!(checked_assets(path, None, &[]).is_err());
+        assert!(checked_assets(path, Some((revision, "v0.1.1")), &[]).is_err());
         assert_eq!(
-            checked_assets(path, Some((revision, "v0.1.0")))
+            checked_assets(path, Some((revision, "v0.1.0")), &[])
                 .unwrap()
                 .len(),
             3
@@ -871,14 +939,17 @@ mod tests {
         fs::remove_file(path.join("release.json")).unwrap();
 
         fs::write(path.join("extra"), "extra").unwrap();
-        assert!(checked_assets(path, None).is_err());
+        assert!(checked_assets(path, None, &[]).is_err());
+        assert_eq!(checked_assets(path, None, &["extra"]).unwrap().len(), 3);
+        assert!(checked_assets(path, None, &["extra", "extra"]).is_err());
         fs::remove_file(path.join("extra")).unwrap();
+        assert!(checked_assets(path, None, &["extra"]).is_err());
 
         fs::write(path.join(CHECKSUMS), expected.repeat(2)).unwrap();
-        assert!(checked_assets(path, None).is_err());
+        assert!(checked_assets(path, None, &[]).is_err());
         fs::write(path.join(CHECKSUMS), &expected).unwrap();
 
         fs::write(path.join(archive), "modified").unwrap();
-        assert!(checked_assets(path, None).is_err());
+        assert!(checked_assets(path, None, &[]).is_err());
     }
 }
