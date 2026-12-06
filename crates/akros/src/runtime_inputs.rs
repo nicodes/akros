@@ -116,7 +116,7 @@ enum Input {
     Link(PathBuf),
 }
 
-fn checkout_path(root: &Path, name: &str) -> Result<PathBuf> {
+pub(super) fn checkout_path(root: &Path, name: &str) -> Result<PathBuf> {
     let path = Path::new(name);
     if name.is_empty()
         || name.contains(['\\', ':'])
@@ -128,7 +128,7 @@ fn checkout_path(root: &Path, name: &str) -> Result<PathBuf> {
             |part| matches!(part, Component::Normal(name) if name.eq_ignore_ascii_case(".git")),
         )
     {
-        return Err("Runtime source and target paths must stay inside the checkout".into());
+        return Err("Source and target paths must stay inside the checkout".into());
     }
     for parent in path
         .ancestors()
@@ -137,7 +137,7 @@ fn checkout_path(root: &Path, name: &str) -> Result<PathBuf> {
     {
         match root.join(parent).symlink_metadata() {
             Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => return Err("Runtime input parents must be regular directories".into()),
+            Ok(_) => return Err("Checkout path parents must be regular directories".into()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }

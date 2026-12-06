@@ -42,6 +42,19 @@ akros package --tag build --binary example --output dist \
   --archive-files README.md,LICENSE,notices.txt=vendor/NOTICE
 ```
 
+## Komizo delivery packets
+
+Build the application's outputs first. `akros packet build` takes a committed TOML manifest and a fresh output directory. Set `version = 1`, `application` to the committed native Komizo declaration, and `renderer` to a released `tag`, `source` commit, and `sha256` table keyed by `x86_64` or `arm64`. Akros verifies the renderer's checksum and release attestation on Linux.
+
+In `files`, map `static/<name>.tar.gz` to an exported directory and `images/<name>.oci.tar` to an OCI archive. Map each name to its registry path in `repositories`. Give each static member a `static_limits` entry with `max_bytes`, `max_file_bytes`, and `max_files`. The packet carries the native release descriptor and an inventory covering every payload and the renderer identity.
+
+```sh
+akros packet build deploy/packet.toml .artifacts/delivery
+akros packet verify .artifacts/delivery "$(git rev-parse HEAD)"
+```
+
+`verify` checks packet contents and source binding locally. The deployment workflow verifies the inventory's attestation before publication.
+
 ## Migration
 
 Use `akros init --from-cookbook` to inspect a conversion plan. For a supported flat Godot add-on, `akros init --from-cookbook --yes` replaces the generated configuration. Run `mise lock` afterwards to lock the tool versions, then run setup, build, and the repository checks.

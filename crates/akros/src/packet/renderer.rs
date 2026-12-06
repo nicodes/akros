@@ -1,0 +1,170 @@
+//! Select and authenticate a released Komizo workload validator.
+use super::{Result, hash, hex};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const REPOSITORY: &str = "nicodes/komizo";
+const SIGNER: &str = "nicodes/komizo/.github/workflows/release.yml";
+const MAX_BINARY: u64 = 32 << 20;
+const MAX_OUTPUT: u64 = 1 << 20;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Pin {
+    tag: String,
+    source: String,
+    sha256: BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct Receipt {
+    repository: &'static str,
+    tag: String,
+    source: String,
+    asset: String,
+    sha256: String,
+}
+
+pub(super) struct Binary {
+    _directory: tempfile::TempDir,
+    path: PathBuf,
+    pub(super) receipt: Receipt,
+}
+
+impl Binary {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+pub(super) fn fetch(pin: &Pin) -> Result<Binary> {
+    let tag = pin
+        .tag
+        .strip_prefix('v')
+        .ok_or("Renderer needs a release tag")?;
+    let version = Version::parse(tag)?;
+    if !version.pre.is_empty() || !version.build.is_empty() || !hex(&pin.source, 40) {
+        return Err("Expected a stable renderer tag and an exact source SHA".into());
+    }
+    let arch = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "x86_64",
+        ("linux", "aarch64") => "arm64",
+        _ => return Err("Released Komizo renderers require Linux x86_64 or arm64".into()),
+    };
+    let expected = pin
+        .sha256
+        .get(arch)
+        .filter(|digest| hex(digest, 64))
+        .ok_or("Renderer manifest needs an exact SHA-256 for this architecture")?;
+    let asset = format!("komizo-box_Linux_{arch}");
+    let directory = tempfile::tempdir()?;
+    command(
+        Command::new("gh")
+            .args([
+                "release",
+                "download",
+                &pin.tag,
+                "--repo",
+                REPOSITORY,
+                "--pattern",
+                &asset,
+                "--dir",
+            ])
+            .arg(directory.path()),
+    )?;
+    let path = directory.path().join(&asset);
+    let (digest, _) = hash(&path, MAX_BINARY)?;
+    if &digest != expected {
+        return Err("Renderer executable checksum differs from its pin".into());
+    }
+    command(
+        Command::new("gh")
+            .args(["attestation", "verify"])
+            .arg(&path)
+            .args([
+                "--repo",
+                REPOSITORY,
+                "--source-digest",
+                &pin.source,
+                "--source-ref",
+                "refs/heads/main",
+                "--signer-workflow",
+                SIGNER,
+                "--deny-self-hosted-runners",
+            ]),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500))?;
+    }
+    let actual_version = command(Command::new(&path).arg("version"))?;
+    if actual_version != tag {
+        return Err("Renderer executable reports a version different from its pin".into());
+    }
+    Ok(Binary {
+        _directory: directory,
+        path,
+        receipt: Receipt {
+            repository: REPOSITORY,
+            tag: pin.tag.clone(),
+            source: pin.source.clone(),
+            asset,
+            sha256: digest,
+        },
+    })
+}
+
+pub(super) fn validate(binary: &Path, path: &Path, expected: &str) -> Result<()> {
+    let output = command(Command::new(binary).args(["release", "validate"]).arg(path))?;
+    let receipt: Value = serde_json::from_str(&output)?;
+    if receipt["ok"] != true || receipt["release_digest"] != expected {
+        return Err("Komizo renderer did not accept the exact release descriptor".into());
+    }
+    Ok(())
+}
+
+pub(super) fn command(command: &mut Command) -> Result<String> {
+    use std::io::Read;
+    let mut output = tempfile::tempfile()?;
+    let mut child = command
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(format!(
+                    "{} exited with {status}",
+                    command.get_program().to_string_lossy()
+                )
+                .into());
+            }
+            break;
+        }
+        if Instant::now() >= deadline || output.metadata()?.len() > MAX_OUTPUT {
+            let _ = child.kill();
+            child.wait()?;
+            return Err("Packet command exceeded its deadline or output bound".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    use std::io::Seek;
+    output.rewind()?;
+    let mut stdout = String::new();
+    output.take(MAX_OUTPUT + 1).read_to_string(&mut stdout)?;
+    if stdout.len() as u64 > MAX_OUTPUT {
+        return Err("Packet command output exceeds its byte bound".into());
+    }
+    Ok(stdout.trim().to_owned())
+}
