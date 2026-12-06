@@ -136,6 +136,7 @@ pub enum Stack {
     ReactNative,
     GodotGame,
     GodotAddon,
+    GithubActions,
 }
 
 impl Stack {
@@ -145,12 +146,15 @@ impl Stack {
             Self::ReactNative => "react-native",
             Self::GodotGame => "godot-game",
             Self::GodotAddon => "godot-addon",
+            Self::GithubActions => "github-actions",
         }
     }
 
     pub fn required_workflows(self) -> &'static [&'static str] {
         match self {
-            Self::RustCli | Self::GodotAddon => &["ci.yml", "release.yml", "merge.yml"],
+            Self::RustCli | Self::GodotAddon | Self::GithubActions => {
+                &["ci.yml", "release.yml", "merge.yml"]
+            }
             Self::GodotGame | Self::ReactNative => {
                 &["ci.yml", "deploy.yml", "ops.yml", "merge.yml"]
             }

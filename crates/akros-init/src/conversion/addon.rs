@@ -81,8 +81,12 @@ pub(super) fn render(
         ],
         "publication",
     )?;
-    if text(publication, "initial")?.unwrap_or("first") != "first"
-        || text(publication, "mode")?.unwrap_or("bump") != "bump"
+    let initial_version = match text(publication, "initial")?.unwrap_or("first") {
+        "first" => "--first 0.0.1",
+        "bump" => "--baseline 0.0.0",
+        _ => return Err("Invalid initial add-on version policy".into()),
+    };
+    if text(publication, "mode")?.unwrap_or("bump") != "bump"
         || text(publication, "registry_auth")?.unwrap_or("api-key") != "api-key"
     {
         return Err("Add-on conversion requires bump-based releases with a first version and registry API key".into());
@@ -205,6 +209,7 @@ pub(super) fn render(
         .replace("@ADDON_RELEASE_FILES@", &release_files)
         .replace("@ADDON_PUBLISH_ARGS@", &publish_args)
         .replace("@TAG_PREFIX@", prefix)
+        .replace("@INITIAL_VERSION@", initial_version)
         .replace("@VALIDATION_TIMEOUT@", &validation_timeout.to_string())
         .replace("@PUBLISH_TIMEOUT@", &publish_timeout.to_string())
         .replace("@ADDON_ARCHIVE@", archive)
@@ -550,6 +555,7 @@ paths = ['dist']
 runner = 'bash'
 path = 'tests/unit.sh'
 [publication]
+initial = "bump"
 validation_timeout = 22
 "#,
         )
@@ -603,6 +609,8 @@ jobs:
         super::super::apply_conversion(root, &pin).unwrap();
         assert!(!root.join("cookbook.toml").exists());
         assert!(!root.join(".github/workflows/build-and-test.yml").exists());
+        let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+        assert!(release.contains("--baseline 0.0.0 --bump"));
         assert_eq!(
             fs::read_to_string(root.join(".gitattributes")).unwrap(),
             "*.gd text\n"
