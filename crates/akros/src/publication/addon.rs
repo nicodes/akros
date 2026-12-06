@@ -1,9 +1,11 @@
-use super::{CHECKSUMS, Result, hash, hash_reader, token, write_checksums};
+use super::{CHECKSUMS, Result, command_output, hash, hash_reader, token, write_checksums};
 use semver::Version;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 const MAX_MANIFEST: u64 = 1024 * 1024;
 
@@ -48,71 +50,175 @@ pub(super) fn validate_name(name: &str) -> Result<()> {
 }
 
 pub(super) fn package(root: &Path, name: &str, output: &Path, uids: bool) -> Result<PathBuf> {
+    package_layout(root, name, output, uids, false)
+}
+
+pub(super) fn package_layout(
+    root: &Path,
+    name: &str,
+    output: &Path,
+    uids: bool,
+    embedded: bool,
+) -> Result<PathBuf> {
     validate_name(name)?;
     let source = root.join("addon");
-    let names = source_files(root, &source, uids)?;
+    let names = source_files(root, &source, uids, embedded)?;
 
     fs::create_dir_all(output)?;
     if output.canonicalize()?.starts_with(source.canonicalize()?) {
         return Err("Addon archive must be written outside the addon source".into());
     }
-    let staged = tempfile::NamedTempFile::new_in(output)?;
-    let mut zip = zip::ZipWriter::new(staged.reopen()?);
+    let pending = tempfile::tempdir_in(output)?;
+    let filename = format!("{name}.zip");
+    let primary = pending.path().join(&filename);
+    let mut assets = BTreeMap::new();
+    if embedded {
+        let version = embedded_version(root)?;
+        write_zip(
+            &primary,
+            &source,
+            &names,
+            &format!("addons/{name}/"),
+            Some(&version),
+        )?;
+        let registry_name = format!("{name}.gdam.zip");
+        let registry = pending.path().join(&registry_name);
+        write_zip(&registry, &source, &names, "", None)?;
+        assets.insert(registry_name, hash(&registry)?);
+        fs::write(
+            primary.with_extension("zip.sha256"),
+            format!("{}  {filename}\n", hash(&primary)?),
+        )?;
+    } else {
+        write_zip(&primary, &source, &names, "", None)?;
+    }
+    assets.insert(filename.clone(), hash(&primary)?);
+    write_checksums(pending.path(), assets)?;
+    if embedded {
+        verify_layout(root, &primary, uids, true)?;
+    }
+    for file in fs::read_dir(pending.path())? {
+        let file = file?;
+        if file.file_name() != CHECKSUMS {
+            fs::rename(file.path(), output.join(file.file_name()))?;
+        }
+    }
+    fs::rename(pending.path().join(CHECKSUMS), output.join(CHECKSUMS))?;
+    Ok(output.join(filename))
+}
+
+fn write_zip(
+    archive: &Path,
+    source: &Path,
+    names: &BTreeSet<String>,
+    prefix: &str,
+    version: Option<&Version>,
+) -> Result<()> {
+    let mut zip = zip::ZipWriter::new(File::create(archive)?);
+    let mut records = Vec::new();
     for name in names {
-        let path = source.join(&name);
+        let path = source.join(name);
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .unix_permissions(file_mode(&path)?);
+        let entry = archive_path(prefix, name);
+        zip.start_file(&entry, options)?;
         if name == "gdam.toml" {
-            zip.start_file("gdam.json", options)?;
-            zip.write_all(&gdam_json(&source)?)?;
+            let data = gdam_json(source)?;
+            zip.write_all(&data)?;
+            if version.is_some() {
+                records.push(record(
+                    entry,
+                    data.len() as u64,
+                    hash_reader(data.as_slice(), MAX_MANIFEST)?,
+                ));
+            }
         } else {
-            zip.start_file(name, options)?;
-            io::copy(&mut File::open(path)?, &mut zip)?;
+            let bytes = io::copy(&mut File::open(&path)?, &mut zip)?;
+            if version.is_some() {
+                records.push(record(entry, bytes, hash(&path)?));
+            }
         }
     }
+    if let Some(version) = version {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(0o644);
+        zip.start_file("PACKAGE_MANIFEST.json", options)?;
+        serde_json::to_writer_pretty(&mut zip, &manifest(version, records))?;
+        zip.write_all(b"\n")?;
+    }
     zip.finish()?.sync_all()?;
-    let digest = hash(staged.path())?;
-    let filename = format!("{name}.zip");
-    let destination = output.join(&filename);
-    staged.persist(&destination).map_err(|error| error.error)?;
-    write_checksums(output, BTreeMap::from([(filename, digest)]))?;
-    Ok(destination)
+    Ok(())
 }
 
 pub(crate) fn verify(root: &Path, archive: &Path, uids: bool) -> Result<()> {
+    verify_layout(root, archive, uids, false)
+}
+
+pub(super) fn verify_layout(root: &Path, archive: &Path, uids: bool, embedded: bool) -> Result<()> {
     let file = archive
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or("Expected a UTF-8 addon archive name")?;
-    validate_name(
-        file.strip_suffix(".zip")
-            .ok_or("Expected an addon ZIP archive")?,
-    )?;
+    let name = file
+        .strip_suffix(".zip")
+        .ok_or("Expected an addon ZIP archive")?;
+    validate_name(name)?;
     let checksum_path = archive.with_file_name(CHECKSUMS);
     let checksum_info = checksum_path.symlink_metadata()?;
     if !checksum_info.is_file() || checksum_info.len() > 64 * 1024 {
         return Err("Expected a regular addon checksum manifest of at most 64 KiB".into());
     }
-    let checksum = fs::read_to_string(checksum_path)?;
-    if checksum != format!("{}  {file}\n", hash(archive)?) {
+    let primary_checksum = format!("{}  {file}\n", hash(archive)?);
+    let mut expected = primary_checksum.clone();
+    let source = root.join("addon");
+    let names = source_files(root, &source, uids, embedded)?;
+    if embedded {
+        let version = embedded_version(root)?;
+        let registry_name = format!("{name}.gdam.zip");
+        let registry = archive.with_file_name(&registry_name);
+        expected = format!("{}  {registry_name}\n{expected}", hash(&registry)?);
+        let companion = archive.with_extension("zip.sha256");
+        if !companion.symlink_metadata()?.is_file()
+            || companion.metadata()?.len() != primary_checksum.len() as u64
+            || fs::read_to_string(companion)? != primary_checksum
+        {
+            return Err("Embedded add-on checksum companion differs from the archive".into());
+        }
+        verify_zip(&registry, &source, &names, "", None)?;
+        verify_zip(
+            archive,
+            &source,
+            &names,
+            &format!("addons/{name}/"),
+            Some(&version),
+        )?;
+    } else {
+        verify_zip(archive, &source, &names, "", None)?;
+    }
+    if fs::read_to_string(checksum_path)? != expected {
         return Err("Addon checksum differs from the archive".into());
     }
+    Ok(())
+}
 
-    let source = root.join("addon");
-    let names = source_files(root, &source, uids)?;
+fn verify_zip(
+    archive: &Path,
+    source: &Path,
+    names: &BTreeSet<String>,
+    prefix: &str,
+    version: Option<&Version>,
+) -> Result<()> {
     let mut zip = zip::ZipArchive::new(File::open(archive)?)?;
-    if zip.len() != names.len() {
+    if zip.len() != names.len() + usize::from(version.is_some()) {
         return Err("Addon archive entries differ from the closed manifest".into());
     }
+    let mut records = Vec::new();
     for (index, name) in names.iter().enumerate() {
         let entry = zip.by_index(index)?;
-        let expected = if name == "gdam.toml" {
-            "gdam.json"
-        } else {
-            name
-        };
-        if entry.name()? != expected
+        let expected = archive_path(prefix, name);
+        if entry.name()? != expected.as_str()
             || entry
                 .unix_mode()
                 .is_none_or(|mode| mode & 0o170000 != 0o100000)
@@ -120,7 +226,7 @@ pub(crate) fn verify(root: &Path, archive: &Path, uids: bool) -> Result<()> {
             return Err(format!("Invalid addon archive entry for {expected}").into());
         }
         let (size, digest) = if name == "gdam.toml" {
-            let data = gdam_json(&source)?;
+            let data = gdam_json(source)?;
             (
                 data.len() as u64,
                 hash_reader(data.as_slice(), MAX_MANIFEST)?,
@@ -132,8 +238,61 @@ pub(crate) fn verify(root: &Path, archive: &Path, uids: bool) -> Result<()> {
         if entry.size() != size || hash_reader(entry, size)? != digest {
             return Err(format!("Addon archive payload differs for {expected}").into());
         }
+        if version.is_some() {
+            records.push(record(expected, size, digest));
+        }
+    }
+    if let Some(version) = version {
+        let entry = zip.by_index(names.len())?;
+        if entry.name()? != "PACKAGE_MANIFEST.json"
+            || entry
+                .unix_mode()
+                .is_none_or(|mode| mode & 0o170000 != 0o100000)
+            || entry.size() > MAX_MANIFEST
+            || serde_json::from_reader::<_, Value>(entry.take(MAX_MANIFEST + 1))?
+                != manifest(version, records)
+        {
+            return Err("Embedded add-on manifest differs from the packaged source".into());
+        }
     }
     Ok(())
+}
+
+fn archive_path(prefix: &str, name: &str) -> String {
+    let leaf = if name == "gdam.toml" {
+        "gdam.json"
+    } else {
+        name
+    };
+    format!("{prefix}{leaf}")
+}
+
+fn record(path: String, bytes: u64, sha256: String) -> Value {
+    json!({"path": path, "bytes": bytes, "sha256": sha256})
+}
+
+fn manifest(version: &Version, files: Vec<Value>) -> Value {
+    json!({
+        "plugin_version": version.to_string(),
+        "closed": true,
+        "zip_entries": files.len() + 1,
+        "files": files,
+    })
+}
+
+fn embedded_version(root: &Path) -> Result<Version> {
+    let version = plugin_version(root)?;
+    let expected = version.to_string();
+    let package = root.join("package.json");
+    let info = package.symlink_metadata()?;
+    if !info.is_file() || info.len() > MAX_MANIFEST {
+        return Err("Expected a bounded native package.json".into());
+    }
+    let package: Value = serde_json::from_reader(File::open(package)?.take(MAX_MANIFEST + 1))?;
+    if package["version"].as_str() != Some(expected.as_str()) {
+        return Err("Add-on package.json version differs from addon/plugin.cfg".into());
+    }
+    Ok(version)
 }
 
 pub(crate) fn verify_installed(archive: &Path, installed: &Path) -> Result<()> {
@@ -162,13 +321,40 @@ pub(crate) fn verify_installed(archive: &Path, installed: &Path) -> Result<()> {
     Ok(())
 }
 
-fn source_files(root: &Path, source: &Path, uids: bool) -> Result<BTreeSet<String>> {
+fn source_files(
+    root: &Path,
+    source: &Path,
+    uids: bool,
+    embedded: bool,
+) -> Result<BTreeSet<String>> {
     let names = read_manifest(&root.join("package.files"))?;
     let mut files = BTreeSet::new();
     if !source.symlink_metadata()?.is_dir() {
         return Err("Addon source must be a regular directory".into());
     }
-    list_files(source, source, &mut files)?;
+    let gdam = source.join(".gdam");
+    let generated = embedded
+        && root
+            .join("gdam.lock")
+            .symlink_metadata()
+            .is_ok_and(|info| info.is_file());
+    for entry in fs::read_dir(source)? {
+        let path = entry?.path();
+        if generated && path == gdam && path.symlink_metadata()?.is_dir() {
+            let tracked = command_output(Command::new("git").current_dir(root).args([
+                "ls-files",
+                "--",
+                "addon/.gdam",
+            ]))?;
+            if !tracked.is_empty() {
+                return Err(
+                    "The generated .gdam directory may not contain tracked add-on source".into(),
+                );
+            }
+        } else {
+            list_entry(source, &path, &mut files)?;
+        }
+    }
     if files != names {
         return Err("Addon files differ from package.files".into());
     }
@@ -216,20 +402,23 @@ fn read_manifest(path: &Path) -> Result<BTreeSet<String>> {
 
 fn list_files(root: &Path, directory: &Path, files: &mut BTreeSet<String>) -> Result<()> {
     for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            list_files(root, &path, files)?;
-        } else if file_type.is_file() {
-            let relative = path
-                .strip_prefix(root)?
-                .to_str()
-                .ok_or("Addon file path must use UTF-8")?;
-            files.insert(relative.replace(std::path::MAIN_SEPARATOR, "/"));
-        } else {
-            return Err("Addon source contains a symlink or non-regular file".into());
-        }
+        list_entry(root, &entry?.path(), files)?;
+    }
+    Ok(())
+}
+
+fn list_entry(root: &Path, path: &Path, files: &mut BTreeSet<String>) -> Result<()> {
+    let file_type = path.symlink_metadata()?.file_type();
+    if file_type.is_dir() {
+        list_files(root, path, files)?;
+    } else if file_type.is_file() {
+        let relative = path
+            .strip_prefix(root)?
+            .to_str()
+            .ok_or("Addon file path must use UTF-8")?;
+        files.insert(relative.replace(std::path::MAIN_SEPARATOR, "/"));
+    } else {
+        return Err("Addon source contains a symlink or non-regular file".into());
     }
     Ok(())
 }
@@ -368,5 +557,74 @@ mod tests {
         assert!(package(root, "@owner_fixture", &root.join("third"), true).is_err());
         fs::write(root.join("addon/unlisted.txt"), "unlisted").unwrap();
         assert!(package(root, "@owner_fixture", &root.join("fourth"), false).is_err());
+    }
+
+    #[test]
+    fn r_embedded_addon_archives_bind_both_layouts_to_the_same_source() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        fs::create_dir(root.join("addon")).unwrap();
+        fs::write(root.join("package.files"), "gdam.toml\nplugin.cfg\n").unwrap();
+        fs::write(root.join("package.json"), r#"{"version":"0.3.1"}"#).unwrap();
+        fs::write(
+            root.join("addon/plugin.cfg"),
+            "[plugin]\nversion=\"0.3.1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("addon/gdam.toml"),
+            "[addons.\"@owner/dependency\"]\ntag=\"v0.0.4\"\n",
+        )
+        .unwrap();
+        let name = "@owner_fixture";
+        let output = root.join("dist");
+        let primary = package_layout(root, name, &output, true, true).unwrap();
+        let registry = output.join(format!("{name}.gdam.zip"));
+        let companion = primary.with_extension("zip.sha256");
+        assert!(verify_layout(root, &primary, true, true).is_ok());
+        let second = package_layout(root, name, &root.join("second"), true, true).unwrap();
+        assert_eq!(hash(&primary).unwrap(), hash(&second).unwrap());
+
+        let mut archive = zip::ZipArchive::new(File::open(&primary).unwrap()).unwrap();
+        let mut flat = zip::ZipArchive::new(File::open(&registry).unwrap()).unwrap();
+        let provenance: Value =
+            serde_json::from_reader(archive.by_name("PACKAGE_MANIFEST.json").unwrap()).unwrap();
+        assert_eq!(provenance["plugin_version"], "0.3.1");
+        assert_eq!(provenance["zip_entries"], 3);
+        assert_eq!(
+            provenance["files"][0]["path"],
+            "addons/@owner_fixture/gdam.json"
+        );
+        let mut expected = String::new();
+        flat.by_name("gdam.json")
+            .unwrap()
+            .read_to_string(&mut expected)
+            .unwrap();
+        let mut installed = String::new();
+        archive
+            .by_name("addons/@owner_fixture/gdam.json")
+            .unwrap()
+            .read_to_string(&mut installed)
+            .unwrap();
+        assert_eq!(expected, installed);
+        drop(archive);
+        drop(flat);
+
+        fs::copy(&primary, &registry).unwrap();
+        let primary_line = format!("{}  {name}.zip\n", hash(&primary).unwrap());
+        fs::write(
+            output.join(CHECKSUMS),
+            format!(
+                "{}  {name}.gdam.zip\n{primary_line}",
+                hash(&registry).unwrap()
+            ),
+        )
+        .unwrap();
+        assert!(verify_layout(root, &primary, true, true).is_err());
+        package_layout(root, name, &output, true, true).unwrap();
+        fs::write(&companion, "wrong").unwrap();
+        assert!(verify_layout(root, &primary, true, true).is_err());
+        fs::write(root.join("package.json"), r#"{"version":"0.3.2"}"#).unwrap();
+        assert!(package_layout(root, name, &output, true, true).is_err());
     }
 }
