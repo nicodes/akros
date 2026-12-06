@@ -35,6 +35,10 @@ Verify a built add-on against its checksum and the current checkout's `package.f
 akros package --verify-addon dist/@owner_package.zip
 ```
 
+Run `akros godot web-templates` during setup with `--version` and the reviewed `--sha256` pin. Run `akros godot export-web` during build with the fixture project, preset, output path, and required output files.
+
+For add-ons with registry retries enabled, dispatch `release.yml` with both the published tag and the accepted ZIP SHA-256. Akros checks the tag, commit, and downloaded bytes before the publication step.
+
 Use `--archive-files` to select the files shipped alongside a native executable. An entry of the form `name=path` gives a repository file its name in the archive.
 
 ```sh

@@ -72,7 +72,7 @@ pub(super) fn package(root: &Path, name: &str, output: &Path, uids: bool) -> Res
     Ok(destination)
 }
 
-pub(super) fn verify(root: &Path, archive: &Path, uids: bool) -> Result<()> {
+pub(crate) fn verify(root: &Path, archive: &Path, uids: bool) -> Result<()> {
     let file = archive
         .file_name()
         .and_then(|name| name.to_str())
@@ -123,6 +123,32 @@ pub(super) fn verify(root: &Path, archive: &Path, uids: bool) -> Result<()> {
         };
         if entry.size() != size || hash_reader(entry, size)? != digest {
             return Err(format!("Addon archive payload differs for {expected}").into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_installed(archive: &Path, installed: &Path) -> Result<()> {
+    if !installed.symlink_metadata()?.is_dir() {
+        return Err("Expected a real installed add-on directory".into());
+    }
+    let mut names = BTreeSet::new();
+    list_files(installed, installed, &mut names)?;
+    let mut zip = zip::ZipArchive::new(File::open(archive)?)?;
+    if zip.len() != names.len() {
+        return Err("Installed add-on file count differs from the verified ZIP".into());
+    }
+    for index in 0..zip.len() {
+        let entry = zip.by_index(index)?;
+        let name = entry.name()?;
+        let name: &str = name.as_ref();
+        if !names.remove(name) {
+            return Err("Installed add-on contains unexpected or missing files".into());
+        }
+        let path = installed.join(name);
+        let size = entry.size();
+        if path.metadata()?.len() != size || hash(&path)? != hash_reader(entry, size)? {
+            return Err("Installed add-on bytes differ from the verified ZIP".into());
         }
     }
     Ok(())
