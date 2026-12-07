@@ -166,6 +166,7 @@ impl Stack {
 #[serde(default, deny_unknown_fields)]
 pub struct MergePolicy {
     pub mode: MergeMode,
+    pub akros: Option<MergeMode>,
     pub validate_stale: bool,
     pub max_group_size: u8,
     pub sensitive: Vec<String>,
@@ -177,6 +178,7 @@ impl Default for MergePolicy {
     fn default() -> Self {
         Self {
             mode: MergeMode::Auto,
+            akros: None,
             validate_stale: false,
             max_group_size: 10,
             sensitive: Vec::new(),
