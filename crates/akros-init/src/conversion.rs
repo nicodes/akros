@@ -407,7 +407,13 @@ fn node_package_commands(root: &Path, package: &Table) -> Result<Json> {
     if let Some(key) = package.keys().find(|key| {
         !matches!(
             key.as_str(),
-            "directory" | "manager" | "ignore_scripts" | "test_arguments" | "expo" | "format_paths"
+            "directory"
+                | "manager"
+                | "ignore_scripts"
+                | "test_arguments"
+                | "test_paths"
+                | "expo"
+                | "format_paths"
         ) && !SCRIPTS.iter().any(|(field, _)| key == field)
     }) {
         return Err(format!("unsupported Node package key {key}").into());
@@ -468,23 +474,35 @@ fn node_package_commands(root: &Path, package: &Table) -> Result<Json> {
         install.push("--ignore-scripts");
     }
     let test_arguments = strings(package, "test_arguments")?;
+    let test_paths = strings(package, "test_paths")?;
     if test_arguments
         .iter()
         .any(|argument| argument.contains('\0'))
-        || (!test_arguments.is_empty() && !package.contains_key("test"))
+        || (!test_arguments.is_empty() && !package.contains_key("test") && test_paths.is_empty())
     {
-        return Err("test_arguments must be literal values for a defined test script".into());
+        return Err("test_arguments must be literal values for a declared test".into());
     }
     let mut commands = BTreeMap::from([("setup", vec![install]), ("security", vec![audit])]);
+    let local_path = |path: &&str| {
+        relative(path)
+            && source
+                .join(path)
+                .canonicalize()
+                .is_ok_and(|path| path.starts_with(&source))
+    };
+    let native_test_paths: Vec<_> = test_paths.iter().map(|path| format!("./{path}")).collect();
+    if !test_paths.is_empty() {
+        if manager != "bun" || package.contains_key("test") || !test_paths.iter().all(local_path) {
+            return Err("test_paths require Bun and existing paths inside the package".into());
+        }
+        let mut test = vec!["bun", "test"];
+        test.extend(&test_arguments);
+        test.extend(native_test_paths.iter().map(String::as_str));
+        commands.entry("unit").or_default().push(test);
+    }
     let paths = strings(package, "format_paths")?;
     if !paths.is_empty() {
-        if paths.iter().any(|path| {
-            !relative(path)
-                || source
-                    .join(path)
-                    .canonicalize()
-                    .map_or(true, |path| !path.starts_with(&source))
-        }) {
+        if !paths.iter().all(local_path) {
             return Err("Node formatter paths must remain inside the package".into());
         }
         let mut format = vec!["prettier", "--write", "--"];
@@ -830,6 +848,43 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn r_app_conversion_preserves_declared_bun_test_paths() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        fs::create_dir_all(root.join("app/src")).unwrap();
+        fs::create_dir(root.join("other")).unwrap();
+        fs::write(
+            root.join("app/package.json"),
+            br#"{"scripts":{"test":"bun test"}}"#,
+        )
+        .unwrap();
+        let package: Table = toml::from_str(
+            r#"
+            directory = "app"
+            manager = "bun"
+            test_paths = ["src"]
+            test_arguments = ["--timeout", "5000"]
+            "#,
+        )
+        .unwrap();
+        let plan = node_package_commands(root, &package).unwrap();
+        assert_eq!(plan["cwd"], "app");
+        assert_eq!(
+            plan["commands"]["unit"],
+            json!([["bun", "test", "--timeout", "5000", "./src"]]),
+        );
+        for (field, value) in [
+            ("test_paths", Value::Array(vec![Value::from("../other")])),
+            ("manager", Value::from("npm")),
+            ("test", Value::from("test")),
+        ] {
+            let mut invalid = package.clone();
+            invalid.insert(field.to_owned(), value);
+            assert!(node_package_commands(root, &invalid).is_err());
+        }
     }
 
     #[test]

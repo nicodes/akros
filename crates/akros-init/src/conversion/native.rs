@@ -260,6 +260,7 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
     let inferred_project;
     let cwd = match text(entry, "cwd")? {
         Some(cwd) => cwd,
+        None if runner == "playwright" => "app",
         None if runner == "godot-check" => {
             let source = root.join(source);
             inferred_project = source
@@ -286,8 +287,10 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
     let directory = root.join(cwd).canonicalize()?;
     if !program.starts_with(root)
         || !(program.is_file()
-            || matches!(runner, "python-unittest" | "node-test" | "godot-suite")
-                && program.is_dir())
+            || matches!(
+                runner,
+                "python-unittest" | "node-test" | "bun-test" | "godot-suite"
+            ) && program.is_dir())
         || !directory.starts_with(root)
         || !directory.is_dir()
     {
@@ -295,12 +298,22 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
     }
     let path = path_from(&directory, &program);
     let path = path.to_str().ok_or("Expected a UTF-8 test program path")?;
+    let maximum_timeout = if matches!(runner, "godot" | "godot-suite" | "godot-check") {
+        3600
+    } else {
+        10_800
+    };
     let timeout = match entry.get("timeout") {
         Some(value) => value
             .as_integer()
-            .filter(|value| (1..=3600).contains(value))
-            .ok_or("Test timeout must be a whole number between 1 and 3600 seconds")?,
+            .filter(|value| (1..=maximum_timeout).contains(value))
+            .ok_or_else(|| {
+                format!(
+                    "Test timeout must be a whole number between 1 and {maximum_timeout} seconds"
+                )
+            })?,
         None if matches!(runner, "godot" | "godot-suite") => 30,
+        None if runner == "playwright" => 900,
         None => 300,
     };
     let arguments = strings(entry, "args")?;
@@ -404,7 +417,32 @@ fn command(root: &Path, entry: &Table) -> Result<Json> {
             godot_check(entry, path)?
         }
         "bun-test" if !entry.contains_key("sentinel") && !entry.contains_key("policy") => {
-            vec!["bun".to_owned(), "test".to_owned(), path.to_owned()]
+            let target = if path.is_empty() { "." } else { path };
+            vec!["bun".to_owned(), "test".to_owned(), target.to_owned()]
+        }
+        "playwright"
+            if arguments.is_empty()
+                && !entry.contains_key("sentinel")
+                && !entry.contains_key("policy")
+                && program.starts_with(&directory)
+                && directory.join("package.json").is_file()
+                && matches!(
+                    program.extension().and_then(|ext| ext.to_str()),
+                    Some("ts" | "js" | "mjs")
+                ) =>
+        {
+            [
+                "bun",
+                "x",
+                "--no-install",
+                "playwright",
+                "test",
+                "--config",
+                path,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
         }
         "bash" | "python" | "node" | "bun"
             if !entry.contains_key("sentinel") && !entry.contains_key("policy") =>
@@ -717,12 +755,23 @@ mod tests {
             std::fs::write(root.join(path), "").unwrap();
         }
         std::fs::create_dir(root.join("app")).unwrap();
-        std::fs::write(root.join("app/browser.mjs"), "").unwrap();
+        std::fs::create_dir(root.join("app/integration")).unwrap();
+        for path in [
+            "app/browser.mjs",
+            "app/playwright.config.ts",
+            "app/package.json",
+        ] {
+            std::fs::write(root.join(path), "").unwrap();
+        }
         let tests: Value = toml::from_str(
             r#"
             [[integration]]
             runner = "python"
             cases = [{ path = "first.py" }, { path = "second.py", args = ["{binary}"] }]
+
+            [[integration]]
+            runner = "bun-test"
+            path = "app/integration"
 
             [[unit]]
             runner = "godot"
@@ -736,6 +785,16 @@ mod tests {
             path = "app/browser.mjs"
             cwd = "app"
             timeout = 120
+
+            [[e2e]]
+            runner = "playwright"
+            path = "app/playwright.config.ts"
+            cwd = "app"
+
+            [[e2e]]
+            runner = "python"
+            path = "first.py"
+            timeout = 5400
         "#,
         )
         .unwrap();
@@ -745,6 +804,7 @@ mod tests {
             [
                 json!({"argv": ["python3", "first.py"], "source": "first.py", "cwd": ".", "timeout_seconds": 300}),
                 json!({"argv": ["python3", "second.py", "{binary}"], "source": "second.py", "cwd": ".", "timeout_seconds": 300}),
+                json!({"argv": ["bun", "test", "app/integration"], "source": "app/integration", "cwd": ".", "timeout_seconds": 300}),
             ]
         );
         assert_eq!(
@@ -758,7 +818,9 @@ mod tests {
         assert_eq!(
             commands["e2e"],
             [
-                json!({"argv": ["node", "--test", "browser.mjs"], "source": "app/browser.mjs", "cwd": "app", "timeout_seconds": 120})
+                json!({"argv": ["node", "--test", "browser.mjs"], "source": "app/browser.mjs", "cwd": "app", "timeout_seconds": 120}),
+                json!({"argv": ["bun", "x", "--no-install", "playwright", "test", "--config", "playwright.config.ts"], "source": "app/playwright.config.ts", "cwd": "app", "timeout_seconds": 900}),
+                json!({"argv": ["python3", "first.py"], "source": "first.py", "cwd": ".", "timeout_seconds": 5400}),
             ]
         );
     }
