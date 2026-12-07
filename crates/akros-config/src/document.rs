@@ -10,9 +10,29 @@ pub fn read_yaml(root: &Path, path: &str) -> Result<serde_json::Value, Error> {
     parse_yaml(path, &read_document(root, path)?)
 }
 
-pub(crate) fn parse_yaml(path: &str, source: &str) -> Result<serde_json::Value, Error> {
+pub fn parse_yaml(path: &str, source: &str) -> Result<serde_json::Value, Error> {
     serde_saphyr::from_str::<serde_json::Value>(source)
         .map_err(|error| Error::new(path, error.to_string()))
+}
+
+/// Whether this workflow accepts the given string inputs without extra required values.
+pub fn accepts_dispatch_inputs(document: &serde_json::Value, supplied: &[&str]) -> bool {
+    let Some(inputs) = document
+        .pointer("/on/workflow_dispatch/inputs")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return false;
+    };
+    supplied.iter().all(|name| {
+        inputs
+            .get(*name)
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|input| input.get("type").is_none_or(|value| value == "string"))
+    }) && inputs.iter().all(|(name, input)| {
+        input.get("required").and_then(serde_json::Value::as_bool) != Some(true)
+            || supplied.contains(&name.as_str())
+            || input.get("default").is_some_and(|value| !value.is_null())
+    })
 }
 
 fn read_document(root: &Path, path: &str) -> Result<String, Error> {

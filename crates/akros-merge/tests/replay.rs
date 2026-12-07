@@ -1,5 +1,6 @@
 use akros_config::MergePolicy;
 use akros_merge::{Engine, GitHub, State};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -20,6 +21,9 @@ struct Replay {
     rebase_comment_hours: Option<i64>,
     proposed_validation: Option<&'static str>,
     wrong_tree: bool,
+    ci_inputs: Option<&'static str>,
+    deploy_inputs: Option<&'static str>,
+    reject_dispatch: bool,
     writes: Vec<(String, Value)>,
 }
 
@@ -54,6 +58,14 @@ impl GitHub for Replay {
                             }})
                         );
                     }
+                    if self.reject_dispatch {
+                        return Err("GitHub rejected workflow inputs (HTTP 422)".into());
+                    }
+                    Ok(Value::Null)
+                }
+                ("POST", "/actions/workflows/18/dispatches") => {
+                    assert!(self.merged);
+                    assert_eq!(body, json!({"ref": "main", "inputs": {"source": MERGE}}));
                     Ok(Value::Null)
                 }
                 ("POST", "/issues") => Ok(Value::Null),
@@ -84,6 +96,20 @@ impl GitHub for Replay {
             }
             "/actions/workflows/ci.yml" => {
                 json!({"id": 17, "state": "active", "path": ".github/workflows/ci.yml"})
+            }
+            "/actions/workflows/deploy.yml" => {
+                json!({"id": 18, "state": "active", "path": ".github/workflows/deploy.yml"})
+            }
+            "/contents/.github/workflows/ci.yml" | "/contents/.github/workflows/deploy.yml" => {
+                assert!(endpoint.ends_with(&format!("?ref={BASE}")));
+                let inputs = if route.ends_with("ci.yml") {
+                    self.ci_inputs.unwrap_or("source: {}, head: {}, pr: {}")
+                } else {
+                    self.deploy_inputs.unwrap_or("source: {}")
+                };
+                let yaml = format!("on:\n  workflow_dispatch:\n    inputs: {{{inputs}}}\n");
+                json!({"type": "file", "path": route.trim_start_matches("/contents/"),
+                    "encoding": "base64", "content": STANDARD.encode(yaml)})
             }
             "/actions/workflows/17/runs" => {
                 let pr = endpoint.contains("event=pull_request");
@@ -269,6 +295,62 @@ fn r_merge_final_only_a_verified_tree_dispatches_final_source_ci() {
     assert_eq!(report.state, State::DeliveryError);
     assert_eq!(replay.writes.len(), 2);
     assert_eq!(replay.writes[1].0, "/issues");
+}
+
+#[test]
+fn r_merge_checks_both_dispatch_contracts_before_merging() {
+    let policy = MergePolicy::default();
+    for (ci_inputs, deploy_inputs, expected) in [
+        (Some(""), None, Some("ci.yml")),
+        (
+            None,
+            Some("production: {required: true}"),
+            Some("deploy.yml"),
+        ),
+        (None, None, None),
+    ] {
+        let mut replay = Replay {
+            ci_inputs,
+            deploy_inputs,
+            ..Replay::default()
+        };
+        let report = Engine::new(&mut replay, REPO, &policy)
+            .unwrap()
+            .apply(7, BASE, true)
+            .unwrap();
+        if let Some(path) = expected {
+            assert_eq!(report.state, State::Blocked);
+            assert!(report.reason.contains(path));
+            assert!(replay.writes.is_empty());
+        } else {
+            assert_eq!(report.state, State::Merged);
+            assert_eq!(replay.writes[1].0, "/actions/workflows/17/dispatches");
+            assert_eq!(replay.writes[2].0, "/actions/workflows/18/dispatches");
+        }
+    }
+}
+
+#[test]
+fn r_merge_stale_dispatch_reports_incompatible_inputs() {
+    let policy = MergePolicy {
+        validate_stale: true,
+        ..MergePolicy::default()
+    };
+    for (ci_inputs, reject_dispatch, writes) in [(Some("source: {}"), false, 0), (None, true, 1)] {
+        let mut replay = Replay {
+            behind: true,
+            ci_inputs,
+            reject_dispatch,
+            ..Replay::default()
+        };
+        let report = Engine::new(&mut replay, REPO, &policy)
+            .unwrap()
+            .apply(7, BASE, false)
+            .unwrap();
+        assert_eq!(report.state, State::Blocked);
+        assert!(report.reason.contains("ci.yml"));
+        assert_eq!(replay.writes.len(), writes);
+    }
 }
 
 #[test]

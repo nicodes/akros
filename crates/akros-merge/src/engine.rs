@@ -1,8 +1,9 @@
 mod stale;
 
-use crate::api::{get, pages};
+use crate::api::{get, http_status, pages};
 use crate::{BotCommit, Change, GitHub, Result, Tier, classify, verified_updates};
-use akros_config::MergePolicy;
+use akros_config::{MergePolicy, accepts_dispatch_inputs, parse_yaml};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +12,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const BOT: &str = "dependabot[bot]";
 const BASE: &str = "main";
+const FINAL_SOURCE_INPUTS: &[&str] = &["source"];
+const PROPOSED_MERGE_INPUTS: &[&str] = &["source", "pr", "head"];
 const PAUSE_TITLE: &str = "akros: main is red — merges paused";
 const PAUSE_MARKER: &str = "<!-- akros:main-paused -->";
 
@@ -419,6 +422,36 @@ impl<'a, G: GitHub> Engine<'a, G> {
         }))
     }
 
+    fn workflow_accepts(
+        &mut self,
+        workflow: &Workflow,
+        revision: &str,
+        inputs: &[&str],
+    ) -> Result<bool> {
+        let file: Value = get(
+            self.github,
+            &format!(
+                "repos/{}/contents/{}?ref={revision}",
+                self.repository, workflow.path
+            ),
+        )?;
+        if file["type"] != "file" || file["path"] != workflow.path || file["encoding"] != "base64" {
+            return Err("GitHub did not return the exact workflow file".into());
+        }
+        let encoded = file["content"]
+            .as_str()
+            .ok_or("Missing workflow contents")?;
+        let decoded = STANDARD.decode(
+            encoded
+                .bytes()
+                .filter(|byte| !byte.is_ascii_whitespace())
+                .collect::<Vec<_>>(),
+        )?;
+        let source = std::str::from_utf8(&decoded)?;
+        let document = parse_yaml(&workflow.path, source)?;
+        Ok(accepts_dispatch_inputs(&document, inputs))
+    }
+
     fn merge_ready(&mut self, evaluation: &mut Evaluation, deploy: bool) -> Result<()> {
         let repository = self.repository;
         let number = evaluation.number;
@@ -451,6 +484,15 @@ impl<'a, G: GitHub> Engine<'a, G> {
             if workflow.state != "active" || workflow.path != format!(".github/workflows/{name}") {
                 evaluation.state = State::Blocked;
                 evaluation.reason = "A required final-source workflow is inactive or mismatched";
+                return Ok(());
+            }
+            if !self.workflow_accepts(&workflow, &evaluation.base, FINAL_SOURCE_INPUTS)? {
+                evaluation.state = State::Blocked;
+                evaluation.reason = if name == "ci.yml" {
+                    "Add a source input to workflow_dispatch in ci.yml for final-source validation"
+                } else {
+                    "Add a source input to workflow_dispatch in deploy.yml for final-source delivery"
+                };
                 return Ok(());
             }
             workflows.push(workflow.id);
@@ -543,7 +585,7 @@ impl<'a, G: GitHub> Engine<'a, G> {
             let path = format!("repos/{repository}/actions/workflows/{workflow}/dispatches");
             let body = json!({"ref": BASE, "inputs": {"source": sha}});
             let mut last_error = None;
-            for _ in 0..3 {
+            for attempt in 0..3 {
                 if self.main()? != sha {
                     return Err("Main moved after the verified merge".into());
                 }
@@ -552,7 +594,17 @@ impl<'a, G: GitHub> Engine<'a, G> {
                         last_error = None;
                         break;
                     }
-                    Err(error) => last_error = Some(error),
+                    Err(error) => {
+                        if http_status(error.as_ref()).is_some_and(|status| {
+                            (400..500).contains(&status) && !matches!(status, 408 | 429)
+                        }) {
+                            return Err(error);
+                        }
+                        last_error = Some(error);
+                        if attempt < 2 {
+                            (self.sleep)(Duration::from_secs(1 << attempt));
+                        }
+                    }
                 }
             }
             if let Some(error) = last_error {
