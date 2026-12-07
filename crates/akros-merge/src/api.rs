@@ -99,6 +99,12 @@ pub(crate) fn get<T: DeserializeOwned>(github: &mut impl GitHub, path: &str) -> 
     Ok(serde_json::from_value(github.request("GET", path, None)?)?)
 }
 
+pub(crate) fn http_status(error: &dyn std::error::Error) -> Option<u16> {
+    let message = error.to_string();
+    let (_, status) = message.rsplit_once("(HTTP ")?;
+    status.strip_suffix(')')?.parse().ok()
+}
+
 pub(crate) fn pages<T: DeserializeOwned>(
     github: &mut impl GitHub,
     path: &str,

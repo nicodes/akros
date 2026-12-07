@@ -1,4 +1,7 @@
-use super::{Engine, Evaluation, Job, Pull, Run, State, Workflow, get, pages, valid_sha};
+use super::{
+    Engine, Evaluation, Job, PROPOSED_MERGE_INPUTS, Pull, Run, State, Workflow, get, http_status,
+    pages, valid_sha,
+};
 use crate::{GitHub, Result};
 use serde_json::json;
 
@@ -90,6 +93,11 @@ impl<G: GitHub> Engine<'_, G> {
 
     pub(super) fn dispatch_validation(&mut self, evaluation: &mut Evaluation) -> Result<()> {
         let workflow = self.validation_workflow()?;
+        if !self.workflow_accepts(&workflow, &evaluation.base, PROPOSED_MERGE_INPUTS)? {
+            evaluation.state = State::Blocked;
+            evaluation.reason = "Declare source, pr, and head under workflow_dispatch.inputs in ci.yml for proposed merge validation";
+            return Ok(());
+        }
         let fresh: Pull = get(
             self.github,
             &format!("repos/{}/pulls/{}", self.repository, evaluation.number),
@@ -111,14 +119,21 @@ impl<G: GitHub> Engine<'_, G> {
                 "head": evaluation.head,
             },
         });
-        self.github.request(
+        if let Err(error) = self.github.request(
             "POST",
             &format!(
                 "repos/{}/actions/workflows/{}/dispatches",
                 self.repository, workflow.id
             ),
             Some(&payload),
-        )?;
+        ) {
+            if http_status(error.as_ref()) != Some(422) {
+                return Err(error);
+            }
+            evaluation.state = State::Blocked;
+            evaluation.reason = "GitHub rejected the proposed merge dispatch. Check ci.yml workflow_dispatch inputs";
+            return Ok(());
+        }
         evaluation.state = State::ValidationRequested;
         evaluation.reason = "Dispatched validation for the exact proposed merge";
         Ok(())
