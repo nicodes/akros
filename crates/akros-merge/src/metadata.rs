@@ -68,15 +68,15 @@ pub fn verified_updates(
     if commit.sha != head || !is_bot || !signature.verified || signature.reason != "valid" {
         return Err("A verified Dependabot signature on the current head is required");
     }
-    if !commit
+    if commit
         .committer
         .as_ref()
-        .is_some_and(|committer| committer.login == SIGNER)
-        || !commit
+        .is_none_or(|committer| committer.login != SIGNER)
+        || commit
             .commit
             .committer
             .as_ref()
-            .is_some_and(|committer| committer.email == SIGNER_EMAIL)
+            .is_none_or(|committer| committer.email != SIGNER_EMAIL)
     {
         return Err("Dependabot commits must be signed by GitHub's web-flow committer");
     }
