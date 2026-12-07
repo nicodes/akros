@@ -1,9 +1,9 @@
 mod asset;
 
-use akros_config::Pin;
+use akros_config::{Pin, ReleaseTag};
 use std::env;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 const BUILD_SHA: &str = match option_env!("AKROS_BUILD_SHA") {
@@ -38,8 +38,35 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
             None
         };
     };
-    let pin = match read_pin(root) {
+    let authored = match Pin::load(root) {
         Ok(pin) => pin,
+        Err(error) => return failure(78, error),
+    };
+    let pin = match development_target(
+        &authored,
+        BUILD_SHA,
+        env::var_os("CI").is_some(),
+        env::var_os("AKROS_DEV").is_some_and(|value| value == "1"),
+        env::var("AKROS_PIN_SHA").ok().as_deref(),
+        env::var("AKROS_PIN_TAG").ok().as_deref(),
+    ) {
+        Ok(Some(pin)) => {
+            if pin != authored {
+                eprintln!("warning: using the Akros development release override");
+            }
+            pin
+        }
+        Ok(None) => {
+            eprintln!("warning: using the locally built Akros override");
+            if which {
+                let path = match env::current_exe() {
+                    Ok(path) => path,
+                    Err(error) => return failure(69, error),
+                };
+                println!("development {} {}", BUILD_SHA, path.display());
+            }
+            return (which || fetch).then_some(ExitCode::SUCCESS);
+        }
         Err(error) => return failure(78, error),
     };
     if BUILD_SHA == pin.sha() {
@@ -81,7 +108,14 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
             );
         }
         if let Err(error) = asset::install(&cache, &pin) {
-            return failure(77, error);
+            return failure(
+                if asset::download_failed(error.as_ref()) {
+                    69
+                } else {
+                    77
+                },
+                error,
+            );
         }
     }
     if fetch {
@@ -97,17 +131,26 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
     delegate(command)
 }
 
-fn read_pin(root: &Path) -> Result<Pin, akros_config::Error> {
-    let pin = Pin::load(root)?;
-    if env::var_os("CI").is_none()
-        && env::var_os("AKROS_DEV").is_some_and(|value| value == "1")
-        && let Ok(override_sha) = env::var("AKROS_PIN_SHA")
-        && override_sha != pin.sha()
-    {
-        eprintln!("warning: using the Akros development pin override");
-        return Pin::from_release(&override_sha, pin.tag().clone());
+fn development_target(
+    authored: &Pin,
+    build: &str,
+    ci: bool,
+    enabled: bool,
+    sha: Option<&str>,
+    tag: Option<&str>,
+) -> Result<Option<Pin>, Box<dyn std::error::Error>> {
+    let Some(sha) = sha.filter(|sha| !ci && enabled && *sha != authored.sha()) else {
+        return Ok(Some(authored.clone()));
+    };
+    if build == sha {
+        Pin::from_release(sha, authored.tag().clone())?;
+        return Ok(None);
     }
-    Ok(pin)
+    let tag = tag.ok_or(
+        "Set AKROS_PIN_TAG to the matching release or use a local Akros build at the override SHA",
+    )?;
+    let pin = Pin::from_release(sha, ReleaseTag::parse(tag)?)?;
+    Ok(Some(pin))
 }
 
 fn cache_dir() -> Result<PathBuf, &'static str> {
@@ -140,5 +183,56 @@ fn delegate(mut command: Command) -> Option<ExitCode> {
     match command.status() {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(error) => failure(69, error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_development_override_uses_the_local_build_or_an_explicit_release() {
+        let authored =
+            Pin::from_release(&"1".repeat(40), ReleaseTag::parse("v0.0.1").unwrap()).unwrap();
+        let developer_sha = "2".repeat(40);
+        assert_eq!(
+            development_target(
+                &authored,
+                &developer_sha,
+                false,
+                true,
+                Some(&developer_sha),
+                None
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            development_target(&authored, "", false, true, Some(&developer_sha), None).is_err()
+        );
+        let release = development_target(
+            &authored,
+            "",
+            false,
+            true,
+            Some(&developer_sha),
+            Some("v0.0.2"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(release.tag().as_str(), "v0.0.2");
+        assert_eq!(release.sha(), developer_sha);
+        assert_eq!(
+            development_target(
+                &authored,
+                &developer_sha,
+                true,
+                true,
+                Some(&developer_sha),
+                None
+            )
+            .unwrap(),
+            Some(authored)
+        );
     }
 }

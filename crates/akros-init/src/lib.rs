@@ -11,7 +11,7 @@ use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Item, Table};
 
 pub use conversion::{apply_conversion, inspect_conversion};
-pub use release::resolve;
+pub use release::{resolve, resolve_with};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

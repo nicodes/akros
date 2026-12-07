@@ -19,7 +19,7 @@ pub fn resolve(requested: Option<&str>) -> Result<Pin> {
     })
 }
 
-fn resolve_with(
+pub fn resolve_with(
     requested: Option<&str>,
     mut api: impl FnMut(&str) -> Result<Value>,
 ) -> Result<Pin> {

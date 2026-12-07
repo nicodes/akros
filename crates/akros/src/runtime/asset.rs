@@ -1,4 +1,5 @@
 use akros_config::Pin;
+use akros_merge::{Gh, GitHub};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +17,21 @@ const MAX_METADATA: u64 = 1024 * 1024;
 pub(super) const BINARY_NAME: &str = if cfg!(windows) { "akros.exe" } else { "akros" };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Debug)]
+struct DownloadError(Box<dyn std::error::Error>);
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for DownloadError {}
+
+pub(super) fn download_failed(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<DownloadError>()
+}
 
 #[derive(Deserialize, Serialize)]
 struct Receipt {
@@ -62,7 +78,12 @@ pub(super) fn install(cache: &Path, pin: &Pin) -> Result<()> {
         return Ok(());
     }
 
-    let resolved = akros_init::resolve(Some(pin.tag().as_str()))?;
+    let mut github_api = Gh;
+    let resolved = akros_init::resolve_with(Some(pin.tag().as_str()), |path| {
+        github_api
+            .request("GET", path, None)
+            .map_err(|error| DownloadError(error).into())
+    })?;
     if resolved.sha() != pin.sha() {
         return Err(format!(
             "Tag {} does not point at pinned commit {}",
@@ -89,7 +110,7 @@ pub(super) fn install(cache: &Path, pin: &Pin) -> Result<()> {
             "--dir",
         ])
         .arg(download.path());
-    github(command)?;
+    github(command).map_err(DownloadError)?;
     let archive = download.path().join(&name);
     let checksums = read_small_text(&download.path().join(CHECKSUMS))?;
     let digest = hash_file(&archive)?;
