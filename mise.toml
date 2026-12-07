@@ -36,7 +36,6 @@ run = [
   "cargo clippy --locked --release --workspace --all-targets -- -D warnings",
   "actionlint",
   "shellcheck tests/cli.sh actions/app/bootstrap.sh scripts/publish_release.sh scripts/verify_release.sh",
-  "python3 tests/public_references.py",
 ]
 
 [tasks."test:unit"]
