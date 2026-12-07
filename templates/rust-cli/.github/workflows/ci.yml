@@ -20,6 +20,7 @@ on:
         type: string
 
 permissions: {}
+cache-mode: read
 
 concurrency:
   group: ci-${{ inputs.head || github.event.pull_request.number || github.ref }}

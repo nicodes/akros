@@ -40,15 +40,30 @@ runs:
         MISE_AUTO_INSTALL: 'false'
         MISE_EXEC_AUTO_INSTALL: 'false'
         MISE_TASK_RUN_AUTO_INSTALL: 'false'
-    - name: Cache Cargo downloads
-      if: inputs.task == 'setup' && contains(format(' {0} ', inputs.cache), ' cargo ')
+    - name: Cache Cargo downloads after a trusted CI push
+      if: >-
+        inputs.task == 'setup' && contains(format(' {0} ', inputs.cache), ' cargo ') &&
+        github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+        github.workflow_ref == format('{0}/.github/workflows/ci.yml@refs/heads/main', github.repository)
       uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry/cache
           ~/.cargo/registry/index
           ~/.cargo/git/db
-        key: akros-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '**/Cargo.lock') }}
+        key: akros-ci-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '**/Cargo.lock') }}
+    - name: Restore Cargo downloads in CI validation
+      if: >-
+        inputs.task == 'setup' && contains(format(' {0} ', inputs.cache), ' cargo ') &&
+        contains(fromJSON('["pull_request","merge_group","workflow_dispatch"]'), github.event_name) &&
+        startsWith(github.workflow_ref, format('{0}/.github/workflows/ci.yml@', github.repository))
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/index
+          ~/.cargo/git/db
+        key: akros-ci-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '**/Cargo.lock') }}
     - name: Attest the caller's assets
       if: inputs.task == 'attest'
       uses: actions/attest@v4

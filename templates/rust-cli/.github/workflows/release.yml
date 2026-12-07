@@ -9,6 +9,7 @@ on:
         default: patch
 
 permissions: {}
+cache-mode: none
 
 concurrency:
   group: release

@@ -2,4 +2,4 @@ version = 1
 stack = "rust-cli"
 
 [merge]
-validate_stale = true
+validate_stale = false

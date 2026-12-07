@@ -33,6 +33,10 @@ const TEMPLATES: &[(&str, &str)] = &[
         include_str!("../../../templates/rust-cli/.github/dependabot.yml"),
     ),
     (
+        ".github/actionlint.yaml",
+        include_str!("../../../templates/rust-cli/.github/actionlint.yaml"),
+    ),
+    (
         ".github/workflows/ci.yml",
         include_str!("../../../templates/rust-cli/.github/workflows/ci.yml"),
     ),

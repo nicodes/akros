@@ -65,8 +65,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.akros
-        with:
-          cache: cargo
       - name: Prepare musl toolchain
         if: runner.os == 'Linux'
         run: |
