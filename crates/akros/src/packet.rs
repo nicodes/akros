@@ -586,21 +586,27 @@ fn instantiate_preview(workload: &mut Value, instance: &str) -> Result<()> {
                 continue;
             };
             for value in environment.values_mut() {
-                let Some(template) = value
-                    .as_str()
-                    .and_then(|value| value.strip_prefix("https://"))
-                else {
+                let Some(origins) = value.as_str().filter(|origins| {
+                    origins
+                        .split(',')
+                        .any(|origin| origin.trim().starts_with("https://{instance}"))
+                }) else {
                     continue;
                 };
-                if template.starts_with("{instance}") {
+                let mut rendered = Vec::new();
+                for origin in origins.split(',').map(str::trim) {
+                    let template = origin
+                        .strip_prefix("https://")
+                        .ok_or("Preview service origins require HTTPS")?;
                     let host = preview_host(template, instance)?;
                     if !hosts.contains(&host) {
                         return Err(
                             "Preview service origin differs from its declared routes".into()
                         );
                     }
-                    *value = Value::String(format!("https://{host}"));
+                    rendered.push(format!("https://{host}"));
                 }
+                *value = Value::String(rendered.join(","));
             }
         }
     }
@@ -660,6 +666,7 @@ mod tests {
             "services": {"api": {"environment": {
                 "VALUE": "{instance}",
                 "APP_ORIGIN": "https://{instance}.preview.example",
+                "ALLOWED_ORIGINS": "https://{instance}.preview.example, https://{instance}-api.preview.example",
                 "ISSUER": "https://auth.example",
             }}},
         });
@@ -677,6 +684,7 @@ mod tests {
             json!({
                 "VALUE": "{instance}",
                 "APP_ORIGIN": "https://pr-42.preview.example",
+                "ALLOWED_ORIGINS": "https://pr-42.preview.example,https://pr-42-api.preview.example",
                 "ISSUER": "https://auth.example",
             })
         );
@@ -687,6 +695,10 @@ mod tests {
         for origin in [
             "https://{instance}.other.example",
             "https://{instance}.preview.example/extra",
+            "https://{instance}.preview.example,https://{instance}.other.example",
+            "https://production.example,https://{instance}.preview.example",
+            "https://{instance}.preview.example,http://{instance}-api.preview.example",
+            "https://{instance}.preview.example,",
         ] {
             let mut invalid = declared.clone();
             invalid["services"]["api"]["environment"]["APP_ORIGIN"] = json!(origin);
