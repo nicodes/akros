@@ -22,9 +22,6 @@ pub struct Change {
 }
 
 pub fn classify(policy: &MergePolicy, updates: &[Dependency], changes: &[Change]) -> Tier {
-    if policy.mode == MergeMode::Review {
-        return Tier::Review("Repository dependency policy requires review");
-    }
     if updates.is_empty() || updates.len() > usize::from(policy.max_group_size) {
         return Tier::Review("Dependency group is empty or exceeds the reviewed limit");
     }
@@ -36,7 +33,13 @@ pub fn classify(policy: &MergePolicy, updates: &[Dependency], changes: &[Change]
         && change.filename == PIN_PATH
         && let Some(pin) = exact_pin_change(change)
     {
-        return Tier::Akros(pin);
+        return match policy.akros.unwrap_or(policy.mode) {
+            MergeMode::Auto => Tier::Akros(pin),
+            MergeMode::Review => Tier::Review("Repository policy requires review of Akros updates"),
+        };
+    }
+    if policy.mode == MergeMode::Review {
+        return Tier::Review("Repository dependency policy requires review");
     }
     if changes.iter().any(|change| {
         protected(&change.filename) || change.previous_filename.as_deref().is_some_and(protected)
@@ -239,7 +242,11 @@ mod tests {
 
     #[test]
     fn r_merge_files_akros_exception_is_the_one_pin_line_only() {
-        let policy = MergePolicy::default();
+        let policy = MergePolicy {
+            mode: MergeMode::Review,
+            akros: Some(MergeMode::Auto),
+            ..MergePolicy::default()
+        };
         let mut file = change(PIN_PATH);
         let updates = [update(ACTION, "0.0.2", "version-update:semver-major")];
         let previous = "1".repeat(40);
@@ -255,6 +262,22 @@ mod tests {
                     .unwrap()
             )
         );
+        assert!(matches!(
+            classify(
+                &MergePolicy {
+                    mode: MergeMode::Review,
+                    ..MergePolicy::default()
+                },
+                &updates,
+                std::slice::from_ref(&file),
+            ),
+            Tier::Review(_)
+        ));
+        let routine = [update("example", "1.2.3", "version-update:semver-patch")];
+        assert!(matches!(
+            classify(&policy, &routine, &[change("Cargo.lock")]),
+            Tier::Review(_)
+        ));
         file.patch = Some(diff + "+      run: echo unsafe\n");
         assert!(matches!(
             classify(&policy, &updates, &[file]),
