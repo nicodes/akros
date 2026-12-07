@@ -4,6 +4,7 @@ mod api;
 mod engine;
 mod metadata;
 mod policy;
+mod release;
 
 pub use api::{Gh, GitHub};
 pub use engine::{Engine, Evaluation, State};

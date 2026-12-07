@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Tier {
     Routine,
-    Akros,
+    Akros(Pin),
     Review(&'static str),
 }
 
@@ -34,9 +34,9 @@ pub fn classify(policy: &MergePolicy, updates: &[Dependency], changes: &[Change]
     if let ([update], [change]) = (updates, changes)
         && update.dependency_name == ACTION
         && change.filename == PIN_PATH
-        && exact_pin_change(change)
+        && let Some(pin) = exact_pin_change(change)
     {
-        return Tier::Akros;
+        return Tier::Akros(pin);
     }
     if changes.iter().any(|change| {
         protected(&change.filename) || change.previous_filename.as_deref().is_some_and(protected)
@@ -142,24 +142,22 @@ fn protected(path: &str) -> bool {
         )
 }
 
-fn exact_pin_change(change: &Change) -> bool {
+fn exact_pin_change(change: &Change) -> Option<Pin> {
     if change.status != "modified"
         || change.previous_filename.is_some()
         || change.additions != 1
         || change.deletions != 1
     {
-        return false;
+        return None;
     }
-    let Some(patch) = &change.patch else {
-        return false;
-    };
+    let patch = change.patch.as_ref()?;
     let mut old = patch.lines().filter_map(|line| line.strip_prefix('-'));
     let mut new = patch.lines().filter_map(|line| line.strip_prefix('+'));
     let (Some(before), Some(after)) = (old.next(), new.next()) else {
-        return false;
+        return None;
     };
     if old.next().is_some() || new.next().is_some() {
-        return false;
+        return None;
     }
     let parse_line = |line: &str| {
         Pin::parse(&format!(
@@ -168,15 +166,16 @@ fn exact_pin_change(change: &Change) -> bool {
         ))
     };
     let (Ok(old), Ok(new)) = (parse_line(before), parse_line(after)) else {
-        return false;
+        return None;
     };
-    old.sha() != new.sha()
+    (old.sha() != new.sha()
         && old.tag() != new.tag()
         && before.replacen(old.sha(), new.sha(), 1).replacen(
             old.tag().as_str(),
             new.tag().as_str(),
             1,
-        ) == after
+        ) == after)
+        .then_some(new)
 }
 
 #[cfg(test)]
@@ -251,7 +250,10 @@ mod tests {
         file.patch = Some(diff.clone());
         assert_eq!(
             classify(&policy, &updates, std::slice::from_ref(&file)),
-            Tier::Akros
+            Tier::Akros(
+                Pin::from_release(&next, akros_config::ReleaseTag::parse("v0.0.2").unwrap())
+                    .unwrap()
+            )
         );
         file.patch = Some(diff + "+      run: echo unsafe\n");
         assert!(matches!(
