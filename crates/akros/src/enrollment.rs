@@ -92,6 +92,11 @@ pub(super) fn template(path: &OsStr) -> Result<()> {
 pub(super) fn finish(result: Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.is::<clap::Error>() => {
+            let error = error.downcast::<clap::Error>().unwrap();
+            let _ = error.print();
+            ExitCode::from(if error.use_stderr() { 64 } else { 0 })
+        }
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::FAILURE

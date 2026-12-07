@@ -8,7 +8,11 @@ use std::io::Write;
 use std::process::Command;
 
 pub(super) fn run(arguments: &[OsString]) -> Result<()> {
-    let flags = options(arguments, &["--tag-prefix", "--tag", "--sha256", "--addon"])?;
+    let flags = options(
+        "akros release retry",
+        arguments,
+        &["--tag-prefix", "--tag", "--sha256", "--addon"],
+    )?;
     let tag = token(required(&flags, "--tag")?)?;
     let prefix = token(required(&flags, "--tag-prefix")?)?;
     let digest = required(&flags, "--sha256")?;

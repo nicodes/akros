@@ -14,7 +14,11 @@ const MAX_TEMPLATES: u64 = 4 << 30;
 const DATA: &str = ".artifacts/godot-data";
 
 pub(super) fn setup(arguments: &[OsString]) -> Result<()> {
-    let flags = options(arguments, &["--version", "--sha256"])?;
+    let flags = options(
+        "akros godot web-templates",
+        arguments,
+        &["--version", "--sha256"],
+    )?;
     let version = Version::parse(required(&flags, "--version")?)?;
     if !version.pre.is_empty() || !version.build.is_empty() {
         return Err("Expected an exact stable Godot version".into());
@@ -118,6 +122,7 @@ fn extract_web(file: File, directory: &Path) -> Result<()> {
 
 pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     let flags = options(
+        "akros godot export-web",
         arguments,
         &[
             "--project",

@@ -18,6 +18,7 @@ pub(super) fn game_check(arguments: &[OsString]) -> Result<()> {
     let separator = arguments.iter().position(|argument| argument == "--");
     let (flags, trailing) = arguments.split_at(separator.unwrap_or(arguments.len()));
     let options = options(
+        "akros godot test",
         flags,
         &[
             "--project",
@@ -133,6 +134,7 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     let separator = arguments.iter().position(|argument| argument == "--");
     let (flags, trailing) = arguments.split_at(separator.unwrap_or(arguments.len()));
     let options = options(
+        "akros godot suite",
         flags,
         &[
             "--project",
@@ -212,6 +214,7 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
 
 pub(super) fn suite(arguments: &[OsString]) -> Result<()> {
     let flags = options(
+        "akros godot shard",
         arguments,
         &["--project", "--directory", "--sentinel-prefix", "--timeout"],
     )?;
