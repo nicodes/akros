@@ -1,6 +1,7 @@
 use super::{DEPENDABOT, Pin, Result, Stack, read_yaml, relative, strings};
 use serde_json::{Value as Json, json};
 use std::path::Path;
+use std::process::Command;
 use toml::{Table, Value};
 use toml_edit::{Array, DocumentMut, Item, value};
 
@@ -107,7 +108,71 @@ pub(super) fn render_dependabot(root: &Path, pin: &Pin, stack: Stack) -> Result<
             .ok_or("Missing Cargo update policy in the Rust CLI template")?;
         updates.push(cargo.clone());
     }
+    if stack == Stack::RustCli {
+        repair_cargo_directories(root, updates)?;
+    }
     Ok(serde_saphyr::to_string(&dependabot)?)
+}
+
+fn repair_cargo_directories(root: &Path, updates: &mut [Json]) -> Result<()> {
+    let locks = Command::new("git")
+        .current_dir(root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "Cargo.lock",
+            ":(glob)**/Cargo.lock",
+        ])
+        .output()?;
+    if !locks.status.success() {
+        return Err("Cannot inventory the repository's Cargo roots".into());
+    }
+    let locks = String::from_utf8(locks.stdout)?;
+    let directories: std::collections::BTreeSet<_> = locks
+        .split('\0')
+        .filter_map(|path| path.strip_suffix("/Cargo.lock"))
+        .filter(|directory| root.join(directory).join("Cargo.toml").is_file())
+        .collect();
+    for update in updates
+        .iter_mut()
+        .filter(|update| update["package-ecosystem"] == "cargo")
+    {
+        if let Some(directory) = update.get_mut("directory") {
+            repair_cargo_directory(root, directory, &directories);
+        }
+        if let Some(entries) = update.get_mut("directories").and_then(Json::as_array_mut) {
+            for entry in entries {
+                repair_cargo_directory(root, entry, &directories);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn repair_cargo_directory(
+    root: &Path,
+    entry: &mut Json,
+    directories: &std::collections::BTreeSet<&str>,
+) {
+    let Some(relative) = entry.as_str().and_then(|path| path.strip_prefix('/')) else {
+        return;
+    };
+    if relative.contains(['*', '?', '[', '{'])
+        || !super::relative(relative)
+        || root.join(relative).join("Cargo.toml").is_file()
+    {
+        return;
+    }
+    let mut candidates = directories
+        .iter()
+        .filter(|directory| Path::new(directory).ends_with(relative));
+    if let Some(candidate) = candidates.next().filter(|_| candidates.next().is_none()) {
+        *entry = json!(format!("/{candidate}"));
+    }
 }
 
 fn legacy_glob(value: &str) -> bool {

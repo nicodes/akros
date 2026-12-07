@@ -1,5 +1,6 @@
-use crate::{Check, Rule};
+use crate::{Check, Rule, Scope};
 use akros_config::read_toml;
+use std::collections::BTreeSet;
 use toml::{Table, Value};
 
 const MISE_PATH: &str = "mise.toml";
@@ -13,7 +14,7 @@ const REQUIRED: &[&str] = &[
     "test:security",
 ];
 
-pub(super) fn check(check: &mut Check<'_>) {
+pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
     let mise = match read_toml(check.root, MISE_PATH) {
         Ok(mise) => mise,
         Err(error) => {
@@ -31,9 +32,10 @@ pub(super) fn check(check: &mut Check<'_>) {
     if table_path(&mise, &["settings", "task", "run_auto_install"]).and_then(Value::as_bool)
         != Some(false)
     {
-        check.report(
+        check.report_required(
             Rule::NoBuild,
             MISE_PATH,
+            1,
             "Set settings.task.run_auto_install to false",
         );
     }
@@ -47,6 +49,18 @@ pub(super) fn check(check: &mut Check<'_>) {
         );
     }
     check_tools(check, &mise);
+    for path in paths {
+        if ["mise-tasks/", ".mise/tasks/", ".config/mise/tasks/"]
+            .iter()
+            .any(|directory| path.starts_with(directory))
+        {
+            check.report(
+                Rule::TaskShape,
+                path,
+                "File tasks require an inspectable task declaration",
+            );
+        }
+    }
 }
 
 fn check_tasks(check: &mut Check<'_>, tasks: &Table) {
@@ -76,6 +90,19 @@ fn check_tasks(check: &mut Check<'_>, tasks: &Table) {
     }
     let test_dependencies = task_dependencies(tasks, "test");
     for (name, task) in tasks {
+        if task.get("file").is_some()
+            || task.get("wait_for").is_some_and(|targets| {
+                task_references(Some(targets), true)
+                    .iter()
+                    .any(|target| !tasks.contains_key(*target))
+            })
+        {
+            check.report(
+                Rule::TaskShape,
+                MISE_PATH,
+                format!("Use an inspectable file or wait_for task definition in {name}"),
+            );
+        }
         let commands = strings(task.get("run").or_else(|| task.as_str().map(|_| task)));
         let dependencies = task_dependencies(tasks, name);
         let no_command = commands
@@ -95,23 +122,17 @@ fn check_tasks(check: &mut Check<'_>, tasks: &Table) {
             *dependency == "build" || dependency.starts_with("build:") || *dependency == "setup"
         }) || commands.iter().any(|command| is_build_or_install(command))
         {
-            check.report(
+            check.report_scoped(
                 Rule::NoBuild,
                 MISE_PATH,
+                1,
+                Some(Scope::Task(name)),
                 format!("Move the build or install out of the {name} test task"),
             );
         }
         if name != "test"
             && !matches!(name.as_str(), "test:integration" | "test:e2e")
             && !test_dependencies.contains(&name.as_str())
-            && !tasks
-                .get("test")
-                .and_then(|task| task.get("run"))
-                .is_some_and(|run| {
-                    strings(Some(run))
-                        .iter()
-                        .any(|command| command.split_ascii_whitespace().any(|word| word == name))
-                })
         {
             check.report(
                 Rule::Tasks,
@@ -126,7 +147,14 @@ fn task_dependencies<'a>(tasks: &'a Table, name: &'a str) -> Vec<&'a str> {
     let mut pending = vec![name];
     let mut result = Vec::new();
     while let Some(name) = pending.pop() {
-        for dependency in strings(tasks.get(name).and_then(|task| task.get("depends"))) {
+        let Some(task) = tasks.get(name) else {
+            continue;
+        };
+        let dependencies = ["depends", "depends_post"]
+            .into_iter()
+            .flat_map(|key| task_references(task.get(key), true));
+        let invoked = task_references(task.get("run"), false);
+        for dependency in dependencies.chain(invoked) {
             if !result.contains(&dependency) {
                 result.push(dependency);
                 pending.push(dependency);
@@ -134,6 +162,40 @@ fn task_dependencies<'a>(tasks: &'a Table, name: &'a str) -> Vec<&'a str> {
         }
     }
     result
+}
+
+fn task_references(value: Option<&Value>, dependencies: bool) -> Vec<&str> {
+    match value {
+        Some(Value::Array(values)) => values
+            .iter()
+            .flat_map(|value| task_references(Some(value), dependencies))
+            .collect(),
+        Some(Value::Table(fields)) => fields
+            .get("task")
+            .and_then(Value::as_str)
+            .into_iter()
+            .collect(),
+        Some(Value::String(command)) if dependencies => command
+            .split_ascii_whitespace()
+            .next()
+            .into_iter()
+            .collect(),
+        Some(Value::String(command)) => mise_invocation(command).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn mise_invocation(command: &str) -> Option<&str> {
+    let mut parts = command.split_ascii_whitespace();
+    if parts.next()? != "mise" || !matches!(parts.next()?, "run" | "r") {
+        return None;
+    }
+    let name = parts.next()?.trim_matches(['\'', '"']);
+    (!name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b":_-".contains(&byte)))
+    .then_some(name)
 }
 
 fn strings(value: Option<&Value>) -> Vec<&str> {
@@ -205,8 +267,23 @@ fn check_tools(check: &mut Check<'_>, mise: &Value) {
     }
     match read_toml(check.root, LOCK_PATH) {
         Ok(lock) => {
-            for name in tools.keys() {
-                if table_path(&lock, &["tools", name]).is_none() {
+            for (name, spec) in tools {
+                if let Some(locked) = table_path(&lock, &["tools", name]) {
+                    for version in versions(spec) {
+                        if version.starts_with("ref:") || version.starts_with("path:") {
+                            continue;
+                        }
+                        if !versions(locked).iter().any(|locked| {
+                            locked.trim_start_matches('v') == version.trim_start_matches('v')
+                        }) {
+                            check.report(
+                                Rule::MiseVersion,
+                                LOCK_PATH,
+                                format!("Lock {name} to the declared version {version}"),
+                            );
+                        }
+                    }
+                } else {
                     check.report(
                         Rule::Mise,
                         LOCK_PATH,
@@ -216,5 +293,14 @@ fn check_tools(check: &mut Check<'_>, mise: &Value) {
             }
         }
         Err(error) => check.report(Rule::Mise, LOCK_PATH, format!("Run mise lock ({error})")),
+    }
+}
+
+fn versions(value: &Value) -> Vec<&str> {
+    match value {
+        Value::Array(values) => values.iter().flat_map(versions).collect(),
+        Value::Table(table) => table.get("version").map_or_else(Vec::new, versions),
+        Value::String(version) => vec![version],
+        _ => Vec::new(),
     }
 }

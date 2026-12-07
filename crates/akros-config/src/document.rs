@@ -11,8 +11,13 @@ pub fn read_yaml(root: &Path, path: &str) -> Result<serde_json::Value, Error> {
 }
 
 pub fn parse_yaml(path: &str, source: &str) -> Result<serde_json::Value, Error> {
-    serde_saphyr::from_str::<serde_json::Value>(source)
-        .map_err(|error| Error::new(path, error.to_string()))
+    serde_saphyr::from_str::<serde_json::Value>(source).map_err(|error| {
+        let line = error.location().map(|location| location.line() as usize);
+        Error {
+            line,
+            ..Error::new(path, error.to_string())
+        }
+    })
 }
 
 /// Whether this workflow accepts the given string inputs without extra required values.

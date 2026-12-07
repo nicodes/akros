@@ -1,5 +1,5 @@
-use crate::{Check, Rule};
-use akros_config::read_yaml;
+use crate::{Check, Rule, Scope};
+use akros_config::{accepts_dispatch_inputs, read_yaml};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
@@ -36,15 +36,42 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
             && (name.ends_with(".yml") || name.ends_with(".yaml"))
         {
             check_workflow(check, path, name);
+        } else if path.starts_with(".github/actions/")
+            && (path.ends_with("/action.yml") || path.ends_with("/action.yaml"))
+        {
+            match read_yaml(check.root, path) {
+                Ok(document) => {
+                    if references_akros(&document) {
+                        check.report(Rule::NoReuse, path, "Use the repository's Akros action pin");
+                    }
+                    for step in document["runs"]["steps"].as_array().into_iter().flatten() {
+                        if let Some(action) = step["uses"].as_str() {
+                            check_use(check, path, action);
+                        }
+                    }
+                }
+                Err(error) => check.report_at(
+                    Rule::Parse,
+                    path,
+                    error.line().unwrap_or(1),
+                    error.to_string(),
+                ),
+            }
         }
     }
+    check_merge_coverage(check, paths);
 }
 
 fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
     let document = match read_yaml(check.root, path) {
         Ok(document) => document,
         Err(error) => {
-            check.report(Rule::Structure, path, error.to_string());
+            check.report_at(
+                Rule::Parse,
+                path,
+                error.line().unwrap_or(1),
+                error.to_string(),
+            );
             return;
         }
     };
@@ -60,7 +87,14 @@ fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
             "Use a read-only pull_request workflow",
         );
     }
-    if document
+    if triggers.contains("pull_request") && grants_write(&document["permissions"]) {
+        check.report_required(
+            Rule::Permissions,
+            path,
+            1,
+            "Pull request workflows must be read-only",
+        );
+    } else if document
         .get("permissions")
         .and_then(Value::as_object)
         .is_none_or(|permissions| !permissions.is_empty())
@@ -96,9 +130,77 @@ fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
     }
     if owned {
         check_triggers(check, path, name, &document, &triggers);
+        check_dispatch(check, path, name, &document);
     }
     for (job_name, job) in jobs {
         check_job(check, path, name, job_name, job, owned, &triggers);
+    }
+}
+
+fn check_merge_coverage(check: &mut Check<'_>, paths: &BTreeSet<String>) {
+    let path = ".github/workflows/merge.yml";
+    if check.config.merge.required_checks.is_empty() {
+        return;
+    }
+    let Ok(merge) = read_yaml(check.root, path) else {
+        return;
+    };
+    let watched: BTreeSet<_> = merge
+        .pointer("/on/workflow_run/workflows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let required = check.config.merge.required_checks.clone();
+    for workflow in paths
+        .iter()
+        .filter(|workflow| workflow.starts_with(ROOT) && *workflow != path)
+    {
+        let Ok(document) = read_yaml(check.root, workflow) else {
+            continue;
+        };
+        let name = document["name"].as_str().unwrap_or(workflow);
+        if watched.contains(name) {
+            continue;
+        }
+        if let Some(jobs) = document["jobs"].as_object() {
+            for (id, job) in jobs {
+                let display = job["name"].as_str().unwrap_or(id);
+                for required in &required {
+                    if display == required
+                        || display.contains("${{")
+                            && display.split('\'').any(|literal| literal == required)
+                    {
+                        check.report(
+                            Rule::MergeChecks,
+                            path,
+                            format!("Watch {name} for the required check {required}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_dispatch(check: &mut Check<'_>, path: &str, name: &str, document: &Value) {
+    if matches!(name, "ci.yml" | "deploy.yml") && !accepts_dispatch_inputs(document, &["source"]) {
+        check.report(
+            Rule::Dispatch,
+            path,
+            "Allow a dispatch with the exact source SHA and no other required inputs",
+        );
+    }
+    if name == "ci.yml"
+        && check.config.merge.validate_stale
+        && !accepts_dispatch_inputs(document, &["source", "pr", "head"])
+    {
+        check.report(
+            Rule::Dispatch,
+            path,
+            "Declare source, pr, and head inputs for proposed merge validation",
+        );
     }
 }
 
@@ -177,10 +279,21 @@ fn check_job(
     triggers: &BTreeSet<&str>,
 ) {
     let permissions = job.get("permissions").and_then(Value::as_object);
-    if permissions.is_none_or(|permissions| !valid_permissions(workflow, permissions, triggers)) {
-        check.report(
+    if triggers.contains("pull_request") && grants_write(&job["permissions"]) {
+        check.report_required(
             Rule::Permissions,
             path,
+            1,
+            format!("Pull request job {name} must be read-only"),
+        );
+    } else if permissions
+        .is_none_or(|permissions| !valid_permissions(workflow, permissions, triggers))
+    {
+        check.report_scoped(
+            Rule::Permissions,
+            path,
+            1,
+            Some(Scope::Job(name)),
             format!("Declare least-privilege permissions for {name}"),
         );
     }
@@ -189,7 +302,14 @@ fn check_job(
             .values()
             .any(|scope| scope.as_str() == Some("write"))
     });
-    check_secrets(check, path, workflow, name, job);
+    check_secrets(
+        check,
+        path,
+        workflow,
+        name,
+        job,
+        triggers.contains("pull_request"),
+    );
     check_runners(check, path, name, job);
     if let Some(action) = job.get("uses").and_then(Value::as_str) {
         check_use(check, path, action);
@@ -423,9 +543,9 @@ fn references_akros(document: &Value) -> bool {
     match document {
         Value::Object(object) => object.iter().any(|(key, value)| {
             (key == "uses"
-                && value
-                    .as_str()
-                    .is_some_and(|reference| reference.starts_with("nicodes/akros/")))
+                && value.as_str().is_some_and(|reference| {
+                    reference.to_ascii_lowercase().starts_with("nicodes/akros/")
+                }))
                 || references_akros(value)
         }),
         Value::Array(values) => values.iter().any(references_akros),
@@ -433,11 +553,19 @@ fn references_akros(document: &Value) -> bool {
     }
 }
 
-fn check_secrets(check: &mut Check<'_>, path: &str, workflow: &str, name: &str, job: &Value) {
-    let named_allowed = matches!(
-        workflow,
-        "release.yml" | "deploy.yml" | "ops.yml" | "preview.yml"
-    );
+fn check_secrets(
+    check: &mut Check<'_>,
+    path: &str,
+    workflow: &str,
+    name: &str,
+    job: &Value,
+    pull_request: bool,
+) {
+    let named_allowed = !pull_request
+        && matches!(
+            workflow,
+            "release.yml" | "deploy.yml" | "ops.yml" | "preview.yml"
+        );
     if secret_reference(job, named_allowed) {
         check.report(
             Rule::Secrets,
@@ -451,17 +579,65 @@ fn secret_reference(node: &Value, named_allowed: bool) -> bool {
     match node {
         Value::Object(object) => object.iter().any(|(key, value)| {
             (key == "secrets" && (!named_allowed || value.as_str() == Some("inherit")))
+                || (key == "if"
+                    && value.as_str().is_some_and(|expression| {
+                        !expression.contains("${{") && secret_expression(expression, named_allowed)
+                    }))
                 || secret_reference(value, named_allowed)
         }),
         Value::Array(values) => values
             .iter()
             .any(|value| secret_reference(value, named_allowed)),
-        Value::String(value) => {
-            let value = value.to_ascii_lowercase();
-            value.contains("secrets[") || !named_allowed && value.contains("secrets.")
-        }
+        Value::String(value) => value
+            .split("${{")
+            .skip(1)
+            .any(|expression| secret_expression(expression, named_allowed)),
         _ => false,
     }
+}
+
+fn secret_expression(expression: &str, named_allowed: bool) -> bool {
+    let bytes = expression.as_bytes();
+    let mut position = 0;
+    let mut previous = None;
+    let mut quoted = false;
+    while let Some(&byte) = bytes.get(position) {
+        if byte == b'\'' {
+            quoted = !quoted;
+            position += 1;
+            continue;
+        }
+        if !quoted && bytes[position..].starts_with(b"}}") {
+            break;
+        }
+        if quoted || byte.is_ascii_whitespace() {
+            position += 1;
+            continue;
+        }
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+            let start = position;
+            let length = bytes[start..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                .count();
+            position += length;
+            if previous != Some(b'.') && bytes[start..position].eq_ignore_ascii_case(b"secrets") {
+                let next = expression[position..].trim_start();
+                if !named_allowed
+                    || next
+                        .strip_prefix('.')
+                        .and_then(|name| name.trim_start().bytes().next())
+                        .is_none_or(|first| !first.is_ascii_alphabetic() && first != b'_')
+                {
+                    return true;
+                }
+            }
+        } else {
+            position += 1;
+        }
+        previous = Some(byte);
+    }
+    false
 }
 
 fn check_runners(check: &mut Check<'_>, path: &str, name: &str, job: &Value) {
@@ -486,12 +662,21 @@ fn check_runners(check: &mut Check<'_>, path: &str, name: &str, job: &Value) {
         _ => false,
     };
     if !valid {
-        check.report(
+        check.report_scoped(
             Rule::Runners,
             path,
+            1,
+            Some(Scope::Job(name)),
             format!("Set {name} to an allowed runner and opt in to Blacksmith where installed"),
         );
     }
+}
+
+fn grants_write(permissions: &Value) -> bool {
+    permissions == "write-all"
+        || permissions
+            .as_object()
+            .is_some_and(|scopes| scopes.values().any(|scope| scope == "write"))
 }
 
 fn allowed_runner(check: &Check<'_>, runner: &str) -> bool {

@@ -27,6 +27,18 @@ pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
         for path in akros_init::apply_conversion(&root, &pin)? {
             println!("{}", path.strip_prefix(&root)?.display());
         }
+        let findings = akros_check::check(&root)?;
+        for finding in &findings {
+            eprintln!("{finding}");
+        }
+        if findings
+            .iter()
+            .any(|finding| finding.severity == akros_check::Severity::Error)
+        {
+            return Err(
+                "Conversion files were written and still need the fixes listed above".into(),
+            );
+        }
         return Ok(());
     }
     let mut stack = None;

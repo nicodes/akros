@@ -23,6 +23,7 @@ fn r_stack_rust_cli_scaffold_matches_the_checker() {
     );
     fs::create_dir(root.join("tests")).unwrap();
     fs::write(root.join("tests/smoke.txt"), "Example app test\n").unwrap();
+    fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
     let written = akros_init::initialize(root, Stack::RustCli, &pin(), false).unwrap();
     assert_eq!(written.len(), 8);
     fs::write(
