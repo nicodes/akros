@@ -112,7 +112,11 @@ fn check(github: bool) -> ExitCode {
                     println!("{finding}");
                 }
             }
-            ExitCode::from(u8::from(!findings.is_empty()))
+            ExitCode::from(u8::from(
+                findings
+                    .iter()
+                    .any(|finding| finding.severity == akros_check::Severity::Error),
+            ))
         }
         Err(error) => {
             eprintln!("error: {error}");

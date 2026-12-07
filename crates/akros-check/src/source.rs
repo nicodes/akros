@@ -78,6 +78,7 @@ fn check_dependabot(check: &mut Check<'_>, paths: &BTreeSet<String>) {
         );
         return;
     };
+    crate::dependency_paths::check(check, paths, updates, DEPENDABOT);
     let ecosystem = |name| {
         updates.iter().filter(move |entry| {
             entry.get("package-ecosystem").and_then(Value::as_str) == Some(name)
@@ -169,24 +170,18 @@ fn check_dockerfile(check: &mut Check<'_>, path: &str) {
             continue;
         }
         let Some(image) = words.find(|word| !word.starts_with("--")) else {
-            check.report(
-                Rule::Images,
-                path,
-                format!("Line {}: specify a FROM image", line + 1),
-            );
+            check.report_at(Rule::Images, path, line + 1, "Specify a FROM image");
             continue;
         };
         if image != "scratch"
             && !stages.contains(image.to_ascii_lowercase().as_str())
             && !official_digest(image)
         {
-            check.report(
+            check.report_at(
                 Rule::Images,
                 path,
-                format!(
-                    "Line {}: use an official upstream image pinned by digest for {image}",
-                    line + 1
-                ),
+                line + 1,
+                format!("Use an official upstream image pinned by digest for {image}"),
             );
         }
         if words

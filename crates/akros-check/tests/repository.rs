@@ -1,4 +1,4 @@
-use akros_check::{Finding, check, find_root};
+use akros_check::{Finding, Severity, check, find_root};
 use akros_config::Rule;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -66,6 +66,7 @@ fn r_check_all_valid_rust_cli_configuration() {
 fn r_check_requires_bun_updates_for_nested_lockfiles() {
     let repo = Repository::new();
     repo.write("app/bun.lock", "{}\n");
+    repo.write("app/package.json", "{}\n");
     assert!(repo.findings().iter().any(|finding| {
         finding.rule == Rule::Dependabot && finding.message.contains("bun ecosystem")
     }));
@@ -77,6 +78,159 @@ fn r_check_requires_bun_updates_for_nested_lockfiles() {
         ),
     );
     assert!(repo.findings().is_empty());
+}
+
+#[test]
+fn repository_rules_warn_about_dispatch_inputs_and_missing_dependency_directories() {
+    let repo = Repository::new();
+    repo.write("crates/api/Cargo.toml", "[workspace]\n");
+    repo.write("crates/api/Cargo.lock", "version = 4\n");
+    repo.write(
+        ".github/dependabot.yml",
+        format!("{DEPENDABOT}\n  - package-ecosystem: cargo\n    directory: /api\n"),
+    );
+    repo.write(
+        ".github/workflows/ci.yml",
+        CI.replace("    inputs: {source: {type: string}}\n", ""),
+    );
+    let findings = repo.findings();
+    assert_eq!(findings.len(), 3);
+    assert!(
+        findings
+            .iter()
+            .all(|finding| finding.severity == Severity::Warning)
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.rule == Rule::Dispatch)
+    );
+    let missing = findings
+        .iter()
+        .find(|finding| finding.message.contains("/api has no manifest"))
+        .unwrap();
+    assert!(
+        missing
+            .annotation()
+            .starts_with("::warning file=.github/dependabot.yml,line=1,title=C-DEPS-PATHS::")
+    );
+    assert!(missing.to_string().contains("(fix: "));
+
+    repo.write(".github/workflows/ci.yml", CI);
+    repo.write(
+        ".github/dependabot.yml",
+        format!("{DEPENDABOT}\n  - package-ecosystem: cargo\n    directories: [/crates/*]\n"),
+    );
+    assert!(repo.findings().is_empty());
+}
+
+#[test]
+fn repository_policy_reports_action_pins_and_the_whole_secrets_context() {
+    let repo = Repository::new();
+    repo.write(
+        ".github/actions/example/action.yml",
+        "runs:\n  using: composite\n  steps:\n    - uses: NiCoDeS/Akros/actions/app@main\n",
+    );
+    repo.write(
+        ".github/workflows/release.yml",
+        RELEASE.replace(
+            "permissions: {}",
+            "permissions: {}\nenv:\n  CONTEXT: ${{ toJSON(secrets) }}",
+        ),
+    );
+    let findings = repo.findings();
+    assert!(findings.iter().any(|finding| finding.rule == Rule::Secrets));
+    for rule in [Rule::NoReuse, Rule::Sha] {
+        assert!(findings.iter().any(|finding| {
+            finding.rule == rule && finding.path == ".github/actions/example/action.yml"
+        }));
+    }
+}
+
+#[test]
+fn repository_policy_preserves_hard_invariants_through_exemptions() {
+    let repo = Repository::new();
+    repo.write(
+        "akros.toml",
+        r#"version = 1
+stack = "rust-cli"
+[[check.allow]]
+rule = "C-STRUCT"
+path = ".github/workflows/release.yml"
+reason = "Publication test fixture."
+[[check.allow]]
+rule = "C-PERMS"
+path = ".github/workflows/ci.yml"
+job = "test"
+reason = "Permission test fixture."
+[[check.allow]]
+rule = "C-NOBUILD"
+path = "mise.toml"
+task = "test"
+reason = "Task test fixture."
+"#,
+    );
+    repo.write(".github/workflows/release.yml", "name: [");
+    repo.write(
+        ".github/workflows/ci.yml",
+        CI.replace("contents: read", "contents: write"),
+    );
+    repo.write(
+        "mise.toml",
+        MISE.replace("run_auto_install = false", "run_auto_install = true"),
+    );
+    let findings = repo.findings();
+    for rule in [Rule::Parse, Rule::Permissions, Rule::NoBuild] {
+        assert!(findings.iter().any(|finding| finding.rule == rule));
+    }
+}
+
+#[test]
+fn repository_policy_compares_mise_versions_with_the_lock() {
+    let repo = Repository::new();
+    repo.write("mise.lock", LOCK.replace("2.83.0", "2.82.0"));
+    let findings = repo.findings();
+    assert!(
+        findings
+            .iter()
+            .any(|finding| { finding.rule == Rule::MiseVersion && finding.message.contains("gh") })
+    );
+}
+
+#[test]
+fn repository_policy_follows_actual_mise_task_invocations() {
+    let repo = Repository::new();
+    repo.write(
+        "mise.toml",
+        MISE.replace(
+            r#"depends = ["test:lint", "test:unit", "test:security"]"#,
+            "depends_post = ['test:unit', 'test:security']\nrun = [{task = 'test:lint'}, {task = 'build'}]",
+        ),
+    );
+    let findings = repo.findings();
+    assert!(
+        findings.iter().any(|finding| finding.rule == Rule::NoBuild),
+        "{findings:?}"
+    );
+    assert!(!findings.iter().any(|finding| finding.rule == Rule::Tasks));
+}
+
+#[test]
+fn repository_policy_warns_when_merge_does_not_watch_required_checks() {
+    let repo = Repository::new();
+    repo.write(
+        "akros.toml",
+        "version = 1\nstack = 'rust-cli'\n[merge]\nrequired_checks = ['Documents']\n",
+    );
+    repo.write(
+        ".github/workflows/documents.yml",
+        "name: docs\non: pull_request\npermissions: {}\njobs:\n  docs:\n    name: Documents\n    permissions: {}\n    runs-on: ubuntu-24.04\n    steps: [{run: 'test -f README.md'}]\n",
+    );
+    assert!(
+        repo.findings()
+            .iter()
+            .any(|finding| finding.rule == Rule::MergeChecks)
+    );
 }
 
 #[test]
@@ -206,7 +360,7 @@ fn r_check_recognizes_exact_delivery_delegation() {
     let repo = Repository::new();
     let pin = "13d3902afee594cac69f8a7a5a61980a6e2894a3";
     let deploy = format!(
-        "on: [push, workflow_dispatch]\n\
+        "on:\n  push:\n  workflow_dispatch:\n    inputs: {{source: {{type: string}}}}\n\
          permissions: {{}}\n\
          jobs:\n  publish:\n    permissions: {{packages: write}}\n    \
          uses: nicodes/komizo-actions/.github/workflows/publish-packet.yml@{pin}\n    \
@@ -235,10 +389,7 @@ fn r_check_recognizes_exact_delivery_delegation() {
         deploy.replace("publish-packet.yml", "operations-packet.yml"),
         deploy.replace(&format!("@{pin}"), "@main"),
         deploy.replace(&format!("komizo-ref: {pin}"), "komizo-ref: main"),
-        deploy.replace(
-            "push, workflow_dispatch",
-            "push, workflow_dispatch, pull_request",
-        ),
+        deploy.replace("  push:\n", "  push:\n  pull_request:\n"),
     ] {
         repo.write(path, changed);
         assert!(
@@ -464,6 +615,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   push: {branches: [main]}
   workflow_dispatch:
+    inputs: {source: {type: string}}
 permissions: {}
 jobs:
   test:

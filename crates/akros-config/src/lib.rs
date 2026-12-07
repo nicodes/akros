@@ -20,6 +20,7 @@ const MAX_FILE_BYTES: u64 = 1024 * 1024;
 pub struct Error {
     location: String,
     message: String,
+    line: Option<usize>,
 }
 
 impl Error {
@@ -27,7 +28,12 @@ impl Error {
         Self {
             location: location.into(),
             message: message.into(),
+            line: None,
         }
+    }
+
+    pub fn line(&self) -> Option<usize> {
+        self.line
     }
 }
 
@@ -118,10 +124,15 @@ impl Config {
         let mut unique = BTreeSet::new();
         for (index, exemption) in self.check.allow.iter().enumerate() {
             exemption.validate(index)?;
-            if !unique.insert((exemption.rule, &exemption.path)) {
+            if !unique.insert((
+                exemption.rule,
+                &exemption.path,
+                &exemption.job,
+                &exemption.task,
+            )) {
                 return Err(Error::new(
                     format!("{CONFIG_PATH}:check.allow[{index}]"),
-                    "duplicate rule and path",
+                    "duplicate rule, path, and scope",
                 ));
             }
         }
@@ -208,6 +219,8 @@ pub struct Exemption {
     pub rule: Rule,
     pub path: String,
     pub reason: String,
+    pub job: Option<String>,
+    pub task: Option<String>,
 }
 
 impl Exemption {
@@ -223,6 +236,18 @@ impl Exemption {
             return Err(Error::new(
                 format!("{location}.path"),
                 "expected a repository-relative path",
+            ));
+        }
+        if self.job.as_deref().is_some_and(|job| {
+            job.trim().is_empty() || !self.path.starts_with(".github/workflows/")
+        }) || self
+            .task
+            .as_deref()
+            .is_some_and(|task| task.trim().is_empty() || self.path != "mise.toml")
+        {
+            return Err(Error::new(
+                &location,
+                "scope a workflow exemption to a job or a Mise exemption to a task",
             ));
         }
         if self.reason.trim().is_empty() {
@@ -268,12 +293,24 @@ pub enum Rule {
     Runners,
     #[serde(rename = "C-DEPENDABOT")]
     Dependabot,
+    #[serde(rename = "C-DISPATCH")]
+    Dispatch,
+    #[serde(rename = "C-PARSE")]
+    Parse,
+    #[serde(rename = "C-DEPS-PATHS")]
+    DependabotPaths,
     #[serde(rename = "C-IMAGES")]
     Images,
     #[serde(rename = "C-ZERO")]
     Zero,
     #[serde(rename = "C-MISE")]
     Mise,
+    #[serde(rename = "C-MISE-VERSION")]
+    MiseVersion,
+    #[serde(rename = "C-TASK-SHAPE")]
+    TaskShape,
+    #[serde(rename = "C-MERGE-CHECKS")]
+    MergeChecks,
     #[serde(rename = "C-DOC")]
     Documentation,
 }
@@ -296,9 +333,15 @@ impl Rule {
             Self::Structure => "C-STRUCT",
             Self::Runners => "C-RUNNERS",
             Self::Dependabot => "C-DEPENDABOT",
+            Self::Dispatch => "C-DISPATCH",
+            Self::Parse => "C-PARSE",
+            Self::DependabotPaths => "C-DEPS-PATHS",
             Self::Images => "C-IMAGES",
             Self::Zero => "C-ZERO",
             Self::Mise => "C-MISE",
+            Self::MiseVersion => "C-MISE-VERSION",
+            Self::TaskShape => "C-TASK-SHAPE",
+            Self::MergeChecks => "C-MERGE-CHECKS",
             Self::Documentation => "C-DOC",
         }
     }
@@ -306,7 +349,12 @@ impl Rule {
     pub fn exemptible(self) -> bool {
         matches!(
             self,
-            Self::NoBuild | Self::Permissions | Self::Structure | Self::Runners | Self::Images
+            Self::NoBuild
+                | Self::Permissions
+                | Self::Structure
+                | Self::Runners
+                | Self::Images
+                | Self::DependabotPaths
         )
     }
 }

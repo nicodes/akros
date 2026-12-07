@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod dependency_paths;
 mod documentation;
 mod source;
 mod tasks;
@@ -12,31 +13,57 @@ use std::path::Path;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Finding {
     pub rule: Rule,
+    pub severity: Severity,
     pub path: String,
+    pub line: usize,
     pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl Severity {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+        }
+    }
 }
 
 impl fmt::Display for Finding {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "error {} {}: {}",
+            "{} {} {}:{}: {} (fix: {})",
+            self.severity.as_str(),
             self.rule.id(),
             self.path,
-            self.message
+            self.line,
+            self.message,
+            self.fix()
         )
     }
 }
 
 impl Finding {
+    pub fn fix(&self) -> &'static str {
+        explain(self.rule.id()).expect("every check rule has a fix")
+    }
+
     pub fn annotation(&self) -> String {
         let path = annotation_escape(&self.path)
             .replace(':', "%3A")
             .replace(',', "%2C");
         format!(
-            "::error file={path},title={}::{}",
+            "::{} file={path},line={},title={}::{}",
+            self.severity.as_str(),
+            self.line,
             self.rule.id(),
-            annotation_escape(&self.message)
+            annotation_escape(&format!("{} (fix: {})", self.message, self.fix()))
         )
     }
 }
@@ -117,6 +144,15 @@ pub fn explain(id: &str) -> Option<&'static str> {
             "Update GitHub Actions daily, group Akros separately, and enable the manifest ecosystems in use.",
         ),
         (
+            Rule::Dispatch,
+            "Declare the string workflow_dispatch inputs used by the merge robot.",
+        ),
+        (Rule::Parse, "Correct the workflow YAML syntax."),
+        (
+            Rule::DependabotPaths,
+            "Point each update at a manifest directory and give each lockfile one update owner.",
+        ),
+        (
             Rule::Images,
             "Use official upstream images pinned by digest.",
         ),
@@ -127,6 +163,18 @@ pub fn explain(id: &str) -> Option<&'static str> {
         (
             Rule::Mise,
             "Declare the Akros binary and GitHub CLI in Mise and lock the configured tools.",
+        ),
+        (
+            Rule::MiseVersion,
+            "Update mise.lock for the exact tool versions in mise.toml. The Mise Akros version bootstraps the action pin.",
+        ),
+        (
+            Rule::TaskShape,
+            "Declare the task body and its invoked tasks in the Mise configuration.",
+        ),
+        (
+            Rule::MergeChecks,
+            "Watch the named validation workflows in merge.yml so the robot sees required checks finish.",
         ),
         (
             Rule::Documentation,
@@ -147,8 +195,8 @@ pub fn check(root: &Path) -> Result<Vec<Finding>, Box<dyn std::error::Error>> {
     };
 
     check.pin();
-    tasks::check(&mut check);
     let paths = source::paths(root)?;
+    tasks::check(&mut check, &paths);
     workflow::check(&mut check, &paths);
     source::check(&mut check, &paths);
     documentation::check(&mut check);
@@ -162,20 +210,56 @@ struct Check<'a> {
     findings: Vec<Finding>,
 }
 
+enum Scope<'a> {
+    Job(&'a str),
+    Task(&'a str),
+}
+
 impl Check<'_> {
     fn report(&mut self, rule: Rule, path: &str, message: impl Into<String>) {
-        if self
-            .config
-            .check
-            .allow
-            .iter()
-            .any(|entry| entry.rule == rule && entry.path == path)
-        {
+        self.report_at(rule, path, 1, message);
+    }
+
+    fn report_at(&mut self, rule: Rule, path: &str, line: usize, message: impl Into<String>) {
+        self.report_scoped(rule, path, line, None, message);
+    }
+
+    fn report_scoped(
+        &mut self,
+        rule: Rule,
+        path: &str,
+        line: usize,
+        scope: Option<Scope<'_>>,
+        message: impl Into<String>,
+    ) {
+        if self.config.check.allow.iter().any(|entry| {
+            entry.rule == rule
+                && entry.path == path
+                && match (&scope, &entry.job, &entry.task) {
+                    (_, None, None) => true,
+                    (Some(Scope::Job(name)), Some(job), None) => name == job,
+                    (Some(Scope::Task(name)), None, Some(task)) => name == task,
+                    _ => false,
+                }
+        }) {
             return;
         }
+        self.report_required(rule, path, line, message);
+    }
+
+    fn report_required(&mut self, rule: Rule, path: &str, line: usize, message: impl Into<String>) {
         self.findings.push(Finding {
             rule,
+            severity: match rule {
+                Rule::Dispatch
+                | Rule::DependabotPaths
+                | Rule::MiseVersion
+                | Rule::TaskShape
+                | Rule::MergeChecks => Severity::Warning,
+                _ => Severity::Error,
+            },
             path: path.to_owned(),
+            line,
             message: message.into(),
         });
     }

@@ -42,6 +42,7 @@ name = "akros-check"
 version = "0.0.0"
 dependencies = [
  "akros-config",
+ "globset",
  "serde_json",
  "sha2",
  "toml",
