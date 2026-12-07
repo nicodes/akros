@@ -24,7 +24,7 @@ fn r_stack_rust_cli_scaffold_matches_the_checker() {
     fs::create_dir(root.join("tests")).unwrap();
     fs::write(root.join("tests/smoke.txt"), "Example app test\n").unwrap();
     let written = akros_init::initialize(root, Stack::RustCli, &pin(), false).unwrap();
-    assert_eq!(written.len(), 7);
+    assert_eq!(written.len(), 8);
     fs::write(
         root.join("mise.lock"),
         r#"[[tools."github:nicodes/akros"]]
@@ -56,6 +56,48 @@ version = "0.23.0"
     } else if let Ok(status) = command {
         assert!(status.success());
     }
+}
+
+#[test]
+fn validation_and_publication_have_separate_cache_access() {
+    let ci: serde_json::Value = serde_saphyr::from_str(include_str!(
+        "../../../templates/rust-cli/.github/workflows/ci.yml"
+    ))
+    .unwrap();
+    let release: serde_json::Value = serde_saphyr::from_str(include_str!(
+        "../../../templates/rust-cli/.github/workflows/release.yml"
+    ))
+    .unwrap();
+    assert_eq!(ci["cache-mode"], "read");
+    assert_eq!(release["cache-mode"], "none");
+
+    let composite: serde_json::Value =
+        serde_saphyr::from_str(include_str!("../../../actions/app/action.yml")).unwrap();
+    let cache_steps: Vec<_> = composite["runs"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|action| action.starts_with("actions/cache"))
+        })
+        .collect();
+    let [save, restore] = cache_steps.as_slice() else {
+        panic!("expected separate cache save and restore steps");
+    };
+    assert_eq!(save["uses"], "actions/cache@v6");
+    assert_eq!(restore["uses"], "actions/cache/restore@v6");
+    let save_condition = save["if"].as_str().unwrap();
+    assert!(save_condition.contains("github.event_name == 'push'"));
+    assert!(save_condition.contains("github.ref == 'refs/heads/main'"));
+    assert!(save_condition.contains("/.github/workflows/ci.yml@refs/heads/main"));
+    assert!(!save_condition.contains("||"));
+    let restore_condition = restore["if"].as_str().unwrap();
+    assert!(restore_condition.contains("github.event_name"));
+    assert!(restore_condition.contains("/.github/workflows/ci.yml@"));
+    assert!(!restore_condition.contains("||"));
+    assert_eq!(restore["with"]["key"], save["with"]["key"]);
 }
 
 #[test]

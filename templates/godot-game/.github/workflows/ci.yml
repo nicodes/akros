@@ -12,6 +12,7 @@ on:
         required: false
 
 permissions: {}
+cache-mode: read
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
