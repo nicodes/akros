@@ -102,6 +102,47 @@ fn validation_and_publication_have_separate_cache_access() {
 }
 
 #[test]
+fn rendered_scaffolds_cover_all_enrolled_stacks() {
+    for stack in [
+        Stack::GodotGame,
+        Stack::GodotAddon,
+        Stack::ReactNative,
+        Stack::GithubActions,
+    ] {
+        let fixture = tempdir().unwrap();
+        let root = fixture.path();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::create_dir(root.join("tests")).unwrap();
+        fs::write(root.join("tests/smoke.txt"), "Example test fixture\n").unwrap();
+        if stack == Stack::ReactNative {
+            fs::create_dir(root.join("app")).unwrap();
+            fs::write(root.join("app/package.json"), "{}\n").unwrap();
+            fs::write(root.join("app/bun.lock"), "{}\n").unwrap();
+        }
+        akros_init::initialize(root, stack, &pin(), false).unwrap();
+        let mise = akros_config::read_toml(root, "mise.toml").unwrap();
+        let mut locks = String::new();
+        for (name, spec) in mise["tools"].as_table().unwrap() {
+            let version = spec
+                .as_str()
+                .or_else(|| spec.get("version").and_then(toml::Value::as_str))
+                .unwrap();
+            locks.push_str(&format!("[[tools.{name:?}]]\nversion = {version:?}\n"));
+        }
+        fs::write(root.join("mise.lock"), locks).unwrap();
+        let findings = akros_check::check(root).unwrap();
+        assert!(findings.is_empty(), "{}: {findings:#?}", stack.as_str());
+    }
+}
+
+#[test]
 fn r_stack_rust_cli_init_preserves_existing_mise_and_refuses_collisions() {
     let fixture = tempdir().unwrap();
     let root = fixture.path();

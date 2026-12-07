@@ -1,0 +1,21 @@
+name: Release validation
+on: workflow_dispatch
+
+permissions: {}
+cache-mode: none
+
+jobs:
+  validate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+      - run: mise run setup
+      - run: mise run build
+      - run: mise run test

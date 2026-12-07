@@ -17,7 +17,7 @@ const HELP: &str = "Usage: akros <command>
 Commands:
   check     Check the current repository
   clean     Remove declared generated outputs
-  init      Scaffold an app with --stack rust-cli
+  init      Scaffold an app with --stack <stack>
   template  Display a current stack template
   merge     Check or reconcile dependency updates
   package   Archive a built application

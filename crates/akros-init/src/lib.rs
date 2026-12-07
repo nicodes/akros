@@ -55,13 +55,55 @@ pub fn template(stack: Stack, path: &str, pin: &Pin) -> Result<String> {
         (Stack::GodotGame, ".github/workflows/ci.yml") => {
             include_str!("../../../templates/godot-game/.github/workflows/ci.yml")
         }
-        (Stack::RustCli, _) => TEMPLATES
+        (Stack::GodotGame | Stack::GodotAddon, "mise.toml") => {
+            include_str!("../../../templates/godot-game/mise.toml")
+        }
+        (Stack::ReactNative, "mise.toml") => {
+            include_str!("../../../templates/react-native/mise.toml")
+        }
+        (Stack::GithubActions, "mise.toml") => {
+            include_str!("../../../templates/github-actions/mise.toml")
+        }
+        (Stack::GodotGame | Stack::ReactNative, ".github/workflows/deploy.yml") => {
+            include_str!("../../../templates/delivery/deploy.yml")
+        }
+        (Stack::GodotGame | Stack::ReactNative, ".github/workflows/ops.yml") => {
+            include_str!("../../../templates/delivery/ops.yml")
+        }
+        (Stack::GithubActions | Stack::GodotAddon, ".github/workflows/release.yml") => {
+            include_str!("../../../templates/github-actions/release.yml")
+        }
+        _ => TEMPLATES
             .iter()
             .find_map(|(name, source)| (*name == path).then_some(*source))
-            .ok_or_else(|| format!("no rust-cli template for {path}"))?,
-        _ => return Err(format!("no {} template for {path}", stack.as_str()).into()),
+            .ok_or_else(|| format!("no {} template for {path}", stack.as_str()))?,
     };
-    Ok(source
+    let mut rendered = source.to_owned();
+    if path == "akros.toml" {
+        rendered = rendered.replace(
+            "stack = \"rust-cli\"",
+            &format!("stack = \"{}\"", stack.as_str()),
+        );
+    }
+    if path == ".github/dependabot.yml" && stack != Stack::RustCli {
+        let mut document: serde_json::Value = serde_saphyr::from_str(source)?;
+        let updates = document["updates"]
+            .as_array_mut()
+            .ok_or("Missing update entries")?;
+        updates.retain(|entry| entry["package-ecosystem"] != "cargo");
+        if stack == Stack::ReactNative {
+            updates.push(serde_json::json!({
+                "package-ecosystem": "bun",
+                "directory": "/app",
+                "schedule": {"interval": "weekly"},
+            }));
+        }
+        rendered = serde_saphyr::to_string(&document)?;
+    }
+    if path == ".github/workflows/ci.yml" && stack != Stack::RustCli {
+        rendered = rendered.replace("        with:\n          cache: cargo\n", "");
+    }
+    Ok(rendered
         .replace("@AKROS_SHA@", pin.sha())
         .replace("@AKROS_TAG@", pin.tag().as_str())
         .replace(
@@ -71,14 +113,22 @@ pub fn template(stack: Stack, path: &str, pin: &Pin) -> Result<String> {
 }
 
 pub fn initialize(root: &Path, stack: Stack, pin: &Pin, force: bool) -> Result<Vec<PathBuf>> {
+    let workflows = stack
+        .required_workflows()
+        .iter()
+        .map(|name| format!(".github/workflows/{name}"));
     let planned = TEMPLATES
         .iter()
-        .map(|(relative, _)| {
-            let path = root.join(relative);
-            let existed = read_existing(root, relative)?;
-            let generated = template(stack, relative, pin)?;
+        .filter_map(|(path, _)| {
+            (!path.starts_with(".github/workflows/")).then_some((*path).to_owned())
+        })
+        .chain(workflows)
+        .map(|relative| {
+            let path = root.join(&relative);
+            let existed = read_existing(root, &relative)?;
+            let generated = template(stack, &relative, pin)?;
             let contents = match &existed {
-                Some(previous) if *relative == "mise.toml" => {
+                Some(previous) if relative == "mise.toml" => {
                     merge_mise(std::str::from_utf8(&previous.contents)?, &generated)?
                 }
                 Some(_) if !force => {

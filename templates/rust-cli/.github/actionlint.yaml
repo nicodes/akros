@@ -5,3 +5,9 @@ paths:
   .github/workflows/release.yml:
     ignore:
       - '^unexpected key "cache-mode" for "workflow" section'
+  .github/workflows/deploy.yml:
+    ignore:
+      - '^unexpected key "cache-mode" for "workflow" section'
+  .github/workflows/ops.yml:
+    ignore:
+      - '^unexpected key "cache-mode" for "workflow" section'
