@@ -1,4 +1,4 @@
-use akros_config::MergePolicy;
+use akros_config::{ACTION, MergePolicy};
 use akros_merge::{Engine, GitHub, State};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -24,6 +24,8 @@ struct Replay {
     ci_inputs: Option<&'static str>,
     deploy_inputs: Option<&'static str>,
     reject_dispatch: bool,
+    unrecognized_signer: bool,
+    akros_release: Option<&'static str>,
     writes: Vec<(String, Value)>,
 }
 
@@ -34,6 +36,24 @@ impl GitHub for Replay {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, Box<dyn std::error::Error>> {
+        if let Some(release) = self.akros_release
+            && let Some(endpoint) = path.strip_prefix("repos/nicodes/akros/")
+        {
+            assert_eq!(method, "GET");
+            return match endpoint {
+                "releases/tags/v0.0.2" => Ok(json!({
+                    "tag_name": "v0.0.2", "draft": false, "prerelease": false,
+                    "immutable": release != "mutable", "published_at": "2026-12-01T00:00:00Z"
+                })),
+                "git/ref/tags/v0.0.2" => Ok(json!({"object": {
+                    "type": "tag", "sha": TREE
+                }})),
+                endpoint if endpoint == format!("git/tags/{TREE}") => Ok(json!({"object": {
+                    "type": "commit", "sha": if release == "different-sha" { BASE } else { MERGE }
+                }})),
+                _ => Err("unexpected release endpoint".into()),
+            };
+        }
         let endpoint = path
             .strip_prefix("repos/owner/app")
             .ok_or("unexpected repository")?;
@@ -88,9 +108,16 @@ impl GitHub for Replay {
             }),
             "/pulls/7/commits" => json!([{
                 "sha": HEAD, "author": {"login": "dependabot[bot]"},
+                "committer": {"login": if self.unrecognized_signer { "contributor" } else { "web-flow" }},
                 "commit": {"verification": {"verified": true, "reason": "valid"},
-                    "message": "Update example\n---\nupdated-dependencies:\n- dependency-name: example\n  dependency-version: 1.2.3\n  update-type: version-update:semver-patch\n...\n"}
+                    "committer": {"email": "noreply@github.com"},
+                    "message": format!("Update dependency\n---\nupdated-dependencies:\n- dependency-name: {}\n  dependency-version: 1.2.3\n  update-type: version-update:semver-patch\n...\n",
+                        if self.akros_release.is_some() { ACTION } else { "example" })}
             }]),
+            "/pulls/7/files" if self.akros_release.is_some() => {
+                json!([{"filename": ".akros/action.yml", "status": "modified", "additions": 1, "deletions": 1,
+                    "patch": format!("@@ -2 +2 @@\n-    - uses: {ACTION}@{BASE}  # v0.0.1\n+    - uses: {ACTION}@{MERGE}  # v0.0.2\n")}])
+            }
             "/pulls/7/files" => {
                 json!([{"filename": "Cargo.lock", "status": "modified", "additions": 2, "deletions": 2}])
             }
@@ -169,6 +196,44 @@ impl GitHub for Replay {
             _ => return Err(format!("unexpected read {route}").into()),
         };
         Ok(value)
+    }
+}
+
+#[test]
+fn r_merge_excludes_unrecognized_committers() {
+    let policy = MergePolicy::default();
+    let mut replay = Replay {
+        unrecognized_signer: true,
+        ..Replay::default()
+    };
+    let report = Engine::new(&mut replay, REPO, &policy)
+        .unwrap()
+        .apply(7, BASE, false)
+        .unwrap();
+    assert_eq!(report.state, State::Excluded);
+    assert!(report.reason.contains("web-flow"));
+    assert!(replay.writes.is_empty());
+}
+
+#[test]
+fn r_merge_requires_the_pin_to_match_its_immutable_release() {
+    let policy = MergePolicy::default();
+    for (release, state, reason) in [
+        ("different-sha", State::Review, "SHA does not match"),
+        ("mutable", State::Review, "published, immutable release"),
+        ("matching", State::Ready, "passed dependency validation"),
+    ] {
+        let mut replay = Replay {
+            akros_release: Some(release),
+            ..Replay::default()
+        };
+        let report = Engine::new(&mut replay, REPO, &policy)
+            .unwrap()
+            .inspect(7)
+            .unwrap();
+        assert_eq!(report.state, state);
+        assert!(report.reason.contains(reason), "{}", report.reason);
+        assert!(replay.writes.is_empty());
     }
 }
 

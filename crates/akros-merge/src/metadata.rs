@@ -2,16 +2,19 @@ use serde::Deserialize;
 
 const MAX_BYTES: usize = 65_536;
 const BOT: &str = "dependabot[bot]";
+const SIGNER: &str = "web-flow";
+const SIGNER_EMAIL: &str = "noreply@github.com";
 
 #[derive(Debug, Deserialize)]
 pub struct BotCommit {
     pub sha: String,
-    author: Option<Author>,
+    author: Option<Identity>,
+    committer: Option<Identity>,
     commit: CommitData,
 }
 
 #[derive(Debug, Deserialize)]
-struct Author {
+struct Identity {
     login: String,
 }
 
@@ -19,6 +22,12 @@ struct Author {
 struct CommitData {
     message: String,
     verification: Verification,
+    committer: Option<Committer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Committer {
+    email: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,6 +67,18 @@ pub fn verified_updates(
     let signature = &commit.commit.verification;
     if commit.sha != head || !is_bot || !signature.verified || signature.reason != "valid" {
         return Err("A verified Dependabot signature on the current head is required");
+    }
+    if !commit
+        .committer
+        .as_ref()
+        .is_some_and(|committer| committer.login == SIGNER)
+        || !commit
+            .commit
+            .committer
+            .as_ref()
+            .is_some_and(|committer| committer.email == SIGNER_EMAIL)
+    {
+        return Err("Dependabot commits must be signed by GitHub's web-flow committer");
     }
     parse_metadata(&commit.commit.message)
 }

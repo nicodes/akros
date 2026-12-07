@@ -253,8 +253,14 @@ impl<'a, G: GitHub> Engine<'a, G> {
             Err(reason) => return Ok(report(State::Excluded, reason)),
         };
         let changes: Vec<Change> = pages(self.github, &format!("{endpoint}/files"), None)?;
-        if let Tier::Review(reason) = classify(self.policy, &updates, &changes) {
-            return Ok(report(State::Review, reason));
+        match classify(self.policy, &updates, &changes) {
+            Tier::Review(reason) => return Ok(report(State::Review, reason)),
+            Tier::Akros(pin) => {
+                if let Err(reason) = crate::release::verify(self.github, &pin)? {
+                    return Ok(report(State::Review, reason));
+                }
+            }
+            Tier::Routine => {}
         }
 
         for delay in [2, 4, 8] {
