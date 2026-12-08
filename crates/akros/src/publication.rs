@@ -974,7 +974,16 @@ fn publish(
     {
         return Err("Published release tag differs from the attested source commit".into());
     }
-    Ok(())
+    let release = published_release(tag, identity)?;
+    check_resume_release(&release, tag, &identity.sha, assets)
+}
+
+fn published_release(tag: &str, identity: &ReleaseIdentity) -> Result<Value> {
+    let release = command_output(Command::new("gh").args([
+        "api",
+        &format!("repos/{}/releases/tags/{tag}", identity.repository),
+    ]))?;
+    Ok(serde_json::from_str(&release)?)
 }
 
 fn verify_published_assets(
@@ -983,10 +992,7 @@ fn verify_published_assets(
     identity: &ReleaseIdentity,
 ) -> Result<()> {
     let verify = || -> Result<()> {
-        let release: Value = serde_json::from_str(&command_output(Command::new("gh").args([
-            "api",
-            &format!("repos/{}/releases/tags/{tag}", identity.repository),
-        ]))?)?;
+        let release = published_release(tag, identity)?;
         check_resume_release(&release, tag, &identity.sha, assets)
     };
     verify()?;
@@ -1025,6 +1031,7 @@ fn check_resume_release(
     if release["tag_name"].as_str() != Some(tag)
         || release["draft"].as_bool() != Some(false)
         || release["prerelease"].as_bool() != Some(false)
+        || release["immutable"].as_bool() != Some(true)
         || release["target_commitish"].as_str() != Some(source)
         || remote.len() != assets.len()
         || assets.iter().any(|(name, digest)| {
@@ -1039,18 +1046,17 @@ fn check_resume_release(
                 != 1
         })
     {
-        return Err("The published release differs from the accepted source or assets".into());
+        return Err(
+            "The published release must be immutable and match the accepted source and assets"
+                .into(),
+        );
     }
     Ok(())
 }
 
 fn hash(path: &Path) -> Result<String> {
     const LIMIT: u64 = 1024 * 1024 * 1024;
-    let metadata = path.symlink_metadata()?;
-    if !metadata.is_file() || metadata.len() > LIMIT {
-        return Err("Expected a regular release file no larger than 1 GiB".into());
-    }
-    hash_reader(File::open(path)?, LIMIT)
+    hash_reader(crate::regular_file::open(path, LIMIT)?, LIMIT)
 }
 
 pub(super) fn hash_reader(input: impl Read, limit: u64) -> Result<String> {
@@ -1083,7 +1089,7 @@ mod tests {
             ("@owner_addon.zip.sha256".into(), "b".repeat(64)),
         ]);
         let original = json!({
-            "tag_name": "v0.0.2", "draft": false, "prerelease": false, "target_commitish": "exact",
+            "tag_name": "v0.0.2", "draft": false, "prerelease": false, "immutable": true, "target_commitish": "exact",
             "assets": [
                 {"name":"@owner_addon.zip", "digest":format!("sha256:{}", "a".repeat(64))},
                 {"name":"@owner_addon.zip.sha256", "digest":format!("sha256:{}", "b".repeat(64))}
@@ -1092,6 +1098,9 @@ mod tests {
         assert!(check_resume_release(&original, "v0.0.2", "exact", &assets).is_ok());
         let mut changed = original.clone();
         changed["assets"][1]["digest"] = json!(format!("sha256:{}", "c".repeat(64)));
+        assert!(check_resume_release(&changed, "v0.0.2", "exact", &assets).is_err());
+        changed = original.clone();
+        changed["immutable"] = json!(false);
         assert!(check_resume_release(&changed, "v0.0.2", "exact", &assets).is_err());
         assert!(check_resume_release(&original, "v0.0.2", "another source", &assets).is_err());
     }

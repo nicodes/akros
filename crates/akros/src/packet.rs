@@ -39,6 +39,7 @@ struct Manifest {
     #[serde(default)]
     serving: BTreeMap<String, String>,
     stateful_contract: Option<String>,
+    stateful_contract_source: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -112,16 +113,19 @@ fn build(
     if manifest.version != 1 || manifest.files.len() > MEMBERS - 2 {
         return Err("Expected a version 1 manifest with a bounded file list".into());
     }
-    git(
-        root,
-        &[
-            "ls-files",
-            "--error-unmatch",
-            "--",
-            manifest_path,
-            &manifest.application,
-        ],
-    )?;
+    let tracked = [
+        "--literal-pathspecs",
+        "ls-files",
+        "--error-unmatch",
+        "--",
+        manifest_path,
+        &manifest.application,
+    ]
+    .into_iter()
+    .chain(manifest.serving.values().map(String::as_str))
+    .chain(manifest.stateful_contract_source.as_deref())
+    .collect::<Vec<_>>();
+    git(root, &tracked)?;
     let revision = git(root, &["rev-parse", "HEAD"])?;
     let source = source(root, &revision)?;
     let destination = checkout_path(root, destination)?;
@@ -255,6 +259,16 @@ fn verify(path: &Path, source: &str) -> Result<String> {
                 || artifact["size_bytes"] != entry.size)
         {
             return Err("Static archive differs from its release descriptor".into());
+        }
+        if kind == Kind::Image {
+            let repository = artifact["reference"]
+                .as_str()
+                .and_then(|reference| reference.split_once('@'))
+                .map(|(repository, _)| repository)
+                .ok_or("Image artifact needs a registry repository")?;
+            if oci::descriptor(&path.join(&member), repository, &release["source"])? != *artifact {
+                return Err("OCI image differs from its release descriptor".into());
+            }
         }
         expected_payloads.insert(member);
     }
@@ -391,11 +405,7 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
 }
 
 fn regular(path: &Path, limit: u64) -> Result<File> {
-    let metadata = path.symlink_metadata()?;
-    if !metadata.is_file() || metadata.len() > limit {
-        return Err(format!("Expected a bounded regular file at {}", path.display()).into());
-    }
-    Ok(File::open(path)?)
+    Ok(crate::regular_file::open(path, limit)?)
 }
 
 fn copy(source: &Path, target: &Path, limit: u64) -> Result<()> {
@@ -537,11 +547,97 @@ fn descriptor(
         return Err("Registry repositories or limits differ from the packet artifacts".into());
     }
     let mut release = json!({"kind": "komizo.release", "version": 1, "application": application["application"], "workload": workload, "source": source, "artifacts": artifacts});
-    if let Some(contract) = &manifest.stateful_contract {
-        release["stateful_contract"] =
-            serde_json::from_slice(&read(&checkout_path(root, contract)?, DOCUMENT_BYTES)?)?;
+    let declared_contract = manifest
+        .stateful_contract_source
+        .as_deref()
+        .map(|path| stateful_contract(root, revision, path))
+        .transpose()?;
+    let generated_contract = manifest
+        .stateful_contract
+        .as_deref()
+        .map(|path| -> Result<Value> {
+            Ok(serde_json::from_slice(&read(
+                &checkout_path(root, path)?,
+                DOCUMENT_BYTES,
+            )?)?)
+        })
+        .transpose()?;
+    if let Some(contract) = generated_contract.as_ref() {
+        if contract["source_revision"] != source["revision"] {
+            return Err("Generated stateful contract must identify the exact packet source".into());
+        }
+        if declared_contract
+            .as_ref()
+            .is_some_and(|expected| expected != contract)
+        {
+            return Err("Generated stateful contract differs from its tracked declaration".into());
+        }
+    }
+    if let Some(contract) = declared_contract.or(generated_contract) {
+        release["stateful_contract"] = contract;
     }
     Ok(release)
+}
+
+fn stateful_contract(root: &Path, revision: &str, path: &str) -> Result<Value> {
+    let bytes = tracked_bytes(root, revision, path, 32 << 10)?;
+    let mut contract = serde_json::to_value(akros_config::parse_toml(
+        path,
+        std::str::from_utf8(&bytes)?,
+    )?)?;
+    if contract["version"] != 1
+        || contract.get("source_revision").is_some()
+        || contract["recovery_action"] != "forward_only"
+    {
+        return Err("Tracked stateful contract must be version 1 and forward-only".into());
+    }
+    let steps = contract["migrations"]
+        .as_array_mut()
+        .filter(|steps| (1..=128).contains(&steps.len()))
+        .ok_or("Tracked stateful contract needs between 1 and 128 migrations")?;
+    for step in steps {
+        let fields = step.as_object_mut().ok_or("Expected a migration table")?;
+        let path = fields
+            .remove("source_path")
+            .ok_or("Missing tracked migration source")?;
+        let path = path.as_str().ok_or("Expected a migration path")?;
+        let content = tracked_bytes(root, revision, path, DOCUMENT_BYTES)?;
+        let digest = format!("{:x}", Sha256::digest(content));
+        if fields.get("sha256").and_then(Value::as_str) != Some(digest.as_str()) {
+            return Err(
+                format!("Migration source differs from its declared digest: {path}").into(),
+            );
+        }
+    }
+    contract["source_revision"] = json!(revision);
+    Ok(contract)
+}
+
+fn tracked_bytes(root: &Path, revision: &str, path: &str, limit: u64) -> Result<Vec<u8>> {
+    let checkout_file = checkout_path(root, path)?;
+    git(
+        root,
+        &[
+            "--literal-pathspecs",
+            "ls-files",
+            "--error-unmatch",
+            "--",
+            path,
+        ],
+    )?;
+    let object = format!("{revision}:{path}");
+    let size = git(root, &["cat-file", "-s", &object])?.parse::<u64>()?;
+    if size > limit {
+        return Err("Tracked packet input exceeds its byte limit".into());
+    }
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(["cat-file", "blob", &object])
+        .output()?;
+    if !output.status.success() || output.stdout != read(&checkout_file, limit)? {
+        return Err(format!("Packet input differs from its tracked source: {path}").into());
+    }
+    Ok(output.stdout)
 }
 
 fn instantiate_preview(workload: &mut Value, instance: &str) -> Result<()> {
@@ -651,6 +747,46 @@ fn static_descriptor(repository: &str, entry: &Entry) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stateful_contract_requires_committed_migration_bytes() {
+        let checkout = tempfile::tempdir().unwrap();
+        let root = checkout.path();
+        git(root, &["init", "--quiet"]).unwrap();
+        let sql = b"SELECT 1;\n";
+        fs::write(root.join("initial.sql"), sql).unwrap();
+        let expected = format!("{:x}", Sha256::digest(sql));
+        fs::write(
+            root.join("stateful.toml"),
+            format!(
+                "version = 1\nrecovery_action = 'forward_only'\n[[migrations]]\n\
+                 identity = 'initial'\nsource_path = 'initial.sql'\nsha256 = '{expected}'\n"
+            ),
+        )
+        .unwrap();
+        git(root, &["add", "--", "initial.sql", "stateful.toml"]).unwrap();
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "-m",
+                "Record migration",
+            ],
+        )
+        .unwrap();
+        let revision = git(root, &["rev-parse", "HEAD"]).unwrap();
+        let contract = stateful_contract(root, &revision, "stateful.toml").unwrap();
+        assert_eq!(contract["source_revision"], revision);
+        assert_eq!(contract["migrations"][0]["sha256"], expected);
+        assert!(contract["migrations"][0].get("source_path").is_none());
+        fs::write(root.join("initial.sql"), b"SELECT 2;\n").unwrap();
+        assert!(stateful_contract(root, &revision, "stateful.toml").is_err());
+    }
 
     #[test]
     fn r_preview_routes_bind_readiness_and_service_origins_to_the_instance() {

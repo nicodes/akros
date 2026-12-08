@@ -105,7 +105,7 @@ pub(super) fn fetch(pin: &Pin) -> Result<Binary> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o500))?;
     }
-    let actual_version = command(Command::new(&path).arg("version"))?;
+    let actual_version = command(renderer(&path).arg("version"))?;
     if actual_version != tag {
         return Err("Renderer executable reports a version different from its pin".into());
     }
@@ -123,12 +123,23 @@ pub(super) fn fetch(pin: &Pin) -> Result<Binary> {
 }
 
 pub(super) fn validate(binary: &Path, path: &Path, expected: &str) -> Result<()> {
-    let output = command(Command::new(binary).args(["release", "validate"]).arg(path))?;
+    let output = command(renderer(binary).args(["release", "validate"]).arg(path))?;
     let receipt: Value = serde_json::from_str(&output)?;
     if receipt["ok"] != true || receipt["release_digest"] != expected {
         return Err("Komizo renderer did not accept the exact release descriptor".into());
     }
     Ok(())
+}
+
+fn renderer(path: &Path) -> Command {
+    let mut command = Command::new(path);
+    command.env_clear();
+    for name in ["PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
 }
 
 pub(super) fn command(command: &mut Command) -> Result<String> {
