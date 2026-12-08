@@ -26,6 +26,10 @@ struct Replay {
     reject_dispatch: bool,
     unrecognized_signer: bool,
     akros_release: Option<&'static str>,
+    mergeability_pending: usize,
+    pull_reads: usize,
+    deny_workflow_permission: bool,
+    age_days: Option<i64>,
     writes: Vec<(String, Value)>,
 }
 
@@ -64,6 +68,9 @@ impl GitHub for Replay {
             return match (method, route) {
                 ("PUT", "/pulls/7/merge") => {
                     assert_eq!(body, json!({"sha": HEAD, "merge_method": "merge"}));
+                    if self.deny_workflow_permission {
+                        return Err("GitHub denied workflow permission (HTTP 403)".into());
+                    }
                     self.merged = true;
                     Ok(json!({"merged": true, "sha": MERGE}))
                 }
@@ -90,6 +97,7 @@ impl GitHub for Replay {
                 }
                 ("POST", "/issues") => Ok(Value::Null),
                 ("POST", "/issues/7/comments") => Ok(Value::Null),
+                ("POST", "/issues/7/labels") => Ok(Value::Null),
                 _ => Err(format!("unexpected write {method} {route}").into()),
             };
         }
@@ -99,13 +107,20 @@ impl GitHub for Replay {
             "/git/ref/heads/main" => {
                 json!({"object": {"sha": if self.merged { MERGE } else { BASE }}})
             }
-            "/pulls/7" => json!({
-                "number": 7, "state": "open", "draft": self.draft, "user": {"login": "dependabot[bot]"},
-                "base": {"ref": "main", "sha": BASE, "repo": repository},
-                "head": {"ref": "dependabot/cargo/example", "sha": HEAD, "repo": repository},
-                "mergeable": true, "mergeable_state": "clean",
-                "created_at": (OffsetDateTime::now_utc() - time::Duration::days(1)).format(&Rfc3339).unwrap()
-            }),
+            "/pulls/7" => {
+                self.pull_reads += 1;
+                let mergeable = (self.pull_reads > self.mergeability_pending).then_some(true);
+                json!({
+                    "number": 7, "state": "open", "draft": self.draft, "user": {"login": "dependabot[bot]"},
+                    "base": {"ref": "main", "sha": BASE, "repo": repository},
+                    "head": {"ref": "dependabot/cargo/example", "sha": HEAD, "repo": repository},
+                    "mergeable": mergeable, "mergeable_state": "clean",
+                    "created_at": (OffsetDateTime::now_utc() - time::Duration::days(self.age_days.unwrap_or(1)))
+                        .format(&Rfc3339).unwrap()
+                })
+            }
+            "/labels" => json!([{"name": "akros:review"}]),
+            "/issues/7/labels" => json!([]),
             "/pulls/7/commits" => json!([{
                 "sha": HEAD, "author": {"login": "dependabot[bot]"},
                 "committer": {"login": if self.unrecognized_signer { "contributor" } else { "web-flow" }},
@@ -196,6 +211,67 @@ impl GitHub for Replay {
             _ => return Err(format!("unexpected read {route}").into()),
         };
         Ok(value)
+    }
+}
+
+#[test]
+fn r_merge_retries_pending_mergeability() {
+    let policy = MergePolicy::default();
+    let mut replay = Replay {
+        mergeability_pending: 1,
+        ..Replay::default()
+    };
+    let report = Engine::new(&mut replay, REPO, &policy)
+        .unwrap()
+        .inspect(7)
+        .unwrap();
+    assert_eq!(report.state, State::Ready);
+    assert_eq!(replay.pull_reads, 3);
+    assert!(replay.writes.is_empty());
+}
+
+#[test]
+fn r_merge_labels_workflow_permission_denials_and_expired_rebases_for_review() {
+    let policy = MergePolicy::default();
+    for (mut replay, reason) in [
+        (
+            Replay {
+                deny_workflow_permission: true,
+                ..Replay::default()
+            },
+            "workflow permission",
+        ),
+        (
+            Replay {
+                behind: true,
+                age_days: Some(31),
+                ..Replay::default()
+            },
+            "over 30 days old",
+        ),
+    ] {
+        let report = Engine::new(&mut replay, REPO, &policy)
+            .unwrap()
+            .apply(7, BASE, false)
+            .unwrap();
+        assert_eq!(report.state, State::Review);
+        assert!(report.reason.contains(reason));
+        assert!(!replay.merged);
+        let [label, comment] = &replay.writes[replay.writes.len() - 2..] else {
+            panic!("expected a review label and comment");
+        };
+        assert_eq!(
+            label,
+            &(
+                "/issues/7/labels".into(),
+                json!({"labels": ["akros:review"]})
+            )
+        );
+        assert_eq!(comment.0, "/issues/7/comments");
+        let text = comment.1["body"].as_str().unwrap();
+        assert!(text.contains(reason));
+        assert!(text.contains(&format!("<!-- akros:review:{HEAD} -->")));
+        assert!(!text.contains("@dependabot rebase"));
     }
 }
 
