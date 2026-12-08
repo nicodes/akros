@@ -23,4 +23,9 @@ updates:
     groups:
       routine-updates:
         patterns: ["*"]
+        exclude-patterns: ["*auth*", "*clerk*", "*crypto*", "*jsonwebtoken*", "*pocketbase*", "*sqlx*", "*postgres*", "*migration*", "*diesel*"]
         update-types: [minor, patch]
+      security-fixes:
+        applies-to: security-updates
+        patterns: ["*"]
+        exclude-patterns: ["*auth*", "*clerk*", "*crypto*", "*jsonwebtoken*", "*pocketbase*", "*sqlx*", "*postgres*", "*migration*", "*diesel*"]

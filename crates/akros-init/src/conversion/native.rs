@@ -1,4 +1,5 @@
-use super::{Result, relative, strings, text};
+use super::render::{render_config, render_dependabot};
+use super::{DEPENDABOT, Pin, Result, Stack, relative, remove_generated, strings, text};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,82 @@ if not suite.countTestCases():
     sys.exit('Python unittest matched no tests')
 sys.exit(not unittest.TextTestRunner().run(suite).wasSuccessful())";
 use toml::{Table, Value};
+use toml_edit::{DocumentMut, value};
+
+pub(super) fn render(
+    root: &Path,
+    plan: &Json,
+    pin: &Pin,
+    stack: Stack,
+) -> Result<BTreeMap<&'static str, String>> {
+    let mise = crate::read_existing(root, "mise.toml")?
+        .ok_or("Author native Mise tasks before applying this conversion")?;
+    let source = remove_generated(std::str::from_utf8(&mise.contents)?, "TASKS")?;
+    let mut mise: DocumentMut = source.parse()?;
+    for task in ["help", "setup", "build", "test"] {
+        if mise
+            .get("tasks")
+            .and_then(|tasks| tasks.get(task))
+            .is_none()
+        {
+            return Err(format!("Author the native Mise {task} task before converting").into());
+        }
+    }
+    if source.to_ascii_lowercase().contains("nicodes/cookbook") {
+        return Err(
+            "Replace remaining legacy Mise entries with native tasks before converting".into(),
+        );
+    }
+    if mise
+        .get("tools")
+        .and_then(|tools| tools.get("github:nicodes/akros"))
+        .is_none()
+    {
+        mise["tools"]["github:nicodes/akros"] = value(pin.tag().as_str().trim_start_matches('v'));
+    }
+    mise["settings"]["task"]["run_auto_install"] = value(false);
+    let mut files = BTreeMap::from([
+        ("mise.toml", mise.to_string()),
+        ("akros.toml", render_config(plan, stack)?),
+        (DEPENDABOT, render_dependabot(root, pin, stack, plan)?),
+    ]);
+    if crate::read_existing(root, ".akros/action.yml")?.is_some() && Pin::load(root)? != *pin {
+        return Err("The existing Akros action pin differs from the requested release".into());
+    }
+    for path in [".akros/action.yml", ".github/actionlint.yaml"] {
+        if crate::read_existing(root, path)?.is_none() {
+            files.insert(path, crate::template(stack, path, pin)?);
+        }
+    }
+    for (path, scaffold) in [
+        (".github/workflows/ci.yml", true),
+        (".github/workflows/merge.yml", true),
+        (".github/workflows/deploy.yml", false),
+        (".github/workflows/ops.yml", false),
+    ] {
+        match crate::read_existing(root, path)? {
+            Some(workflow) => {
+                let workflow = std::str::from_utf8(&workflow.contents)?.to_ascii_lowercase();
+                if workflow.contains("nicodes/cookbook") || workflow.contains("nicodes/tools/") {
+                    return Err(format!(
+                        "Replace the legacy integration in {path} before converting"
+                    )
+                    .into());
+                }
+            }
+            None if scaffold => {
+                files.insert(path, crate::template(stack, path, pin)?);
+            }
+            None => {
+                return Err(format!(
+                    "Author {path} for the application's delivery policy before converting"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(files)
+}
 
 pub(super) fn cargo_steps(root: &Path, component: &Table) -> Result<Vec<Json>> {
     let mut cargo = component.clone();
