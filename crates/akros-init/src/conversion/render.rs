@@ -16,7 +16,7 @@ pub(super) fn render_config(plan: &Json, stack: Stack) -> Result<String> {
             .as_i64()
             .ok_or("Missing group size")?,
     );
-    config["merge"]["validate_stale"] = value(true);
+    config["merge"]["validate_stale"] = value(false);
     for key in ["required_checks", "sensitive", "managed"] {
         let values = json_strings(&merge[key])?;
         let values: Array = values
@@ -36,7 +36,12 @@ pub(super) fn render_config(plan: &Json, stack: Stack) -> Result<String> {
     Ok(config)
 }
 
-pub(super) fn render_dependabot(root: &Path, pin: &Pin, stack: Stack) -> Result<String> {
+pub(super) fn render_dependabot(
+    root: &Path,
+    pin: &Pin,
+    stack: Stack,
+    plan: &Json,
+) -> Result<String> {
     let mut dependabot = read_yaml(root, DEPENDABOT)?;
     let updates = dependabot["updates"]
         .as_array_mut()
@@ -76,6 +81,9 @@ pub(super) fn render_dependabot(root: &Path, pin: &Pin, stack: Stack) -> Result<
         .as_object_mut()
         .ok_or("Expected a Dependabot update object")?
         .remove("directory");
+    if current["groups"].is_null() {
+        current["groups"] = json!({});
+    }
     let groups = current["groups"]
         .as_object_mut()
         .ok_or("Expected named Dependabot groups")?;
@@ -93,20 +101,50 @@ pub(super) fn render_dependabot(root: &Path, pin: &Pin, stack: Stack) -> Result<
         "akros".to_owned(),
         replacement["updates"][0]["groups"]["akros"].clone(),
     );
+    let cargo_defaults = &replacement["updates"][1];
     if stack == Stack::RustCli
         && !updates
             .iter()
             .any(|entry| entry["package-ecosystem"] == "cargo")
     {
-        let cargo = replacement["updates"]
-            .as_array()
-            .and_then(|entries| {
-                entries
-                    .iter()
-                    .find(|entry| entry["package-ecosystem"] == "cargo")
-            })
-            .ok_or("Missing Cargo update policy in the Rust CLI template")?;
-        updates.push(cargo.clone());
+        updates.push(cargo_defaults.clone());
+    }
+    let managed = json_strings(&plan["merge"]["managed"])?;
+    let sensitive = json_strings(&plan["merge"]["sensitive"])?;
+    for update in updates
+        .iter_mut()
+        .filter(|entry| entry["package-ecosystem"] == "cargo")
+    {
+        if update["groups"].is_null() {
+            update["groups"] = json!({});
+        }
+        let groups = update["groups"]
+            .as_object_mut()
+            .ok_or("Expected named Cargo groups")?;
+        for name in ["routine-updates", "security-fixes"] {
+            let defaults = &cargo_defaults["groups"][name];
+            let group = groups.entry(name).or_insert_with(|| defaults.clone());
+            if group["exclude-patterns"].is_null() {
+                group["exclude-patterns"] = json!([]);
+            }
+            let excludes = group["exclude-patterns"]
+                .as_array_mut()
+                .ok_or("Expected group exclusions")?;
+            for pattern in defaults["exclude-patterns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Json::as_str)
+                .chain(managed.iter().copied())
+                .chain(sensitive.iter().copied())
+                .filter(|pattern| !legacy_glob(pattern))
+            {
+                let pattern = json!(pattern);
+                if !excludes.contains(&pattern) {
+                    excludes.push(pattern);
+                }
+            }
+        }
     }
     if stack == Stack::RustCli {
         repair_cargo_directories(root, updates)?;

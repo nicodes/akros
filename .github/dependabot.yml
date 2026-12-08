@@ -4,7 +4,23 @@ updates:
     directory: /
     schedule:
       interval: daily
+    cooldown:
+      default-days: 3
+    groups:
+      github-maintained:
+        patterns: ["actions/*"]
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 3
+    groups:
+      routine-updates:
+        patterns: ["*"]
+        exclude-patterns: ["sha2", "rustls*", "ring"]
+        update-types: [minor, patch]
+      security-fixes:
+        applies-to: security-updates
+        patterns: ["*"]
+        exclude-patterns: ["sha2", "rustls*", "ring"]

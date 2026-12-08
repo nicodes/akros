@@ -84,4 +84,4 @@ akros packet verify .artifacts/delivery "$(git rev-parse HEAD)"
 
 ## Migration
 
-Use `akros init --from-cookbook` to inspect a conversion plan. For a supported flat Godot add-on, `akros init --from-cookbook --yes` replaces the generated configuration. Run `mise lock` afterwards to lock the tool versions, then run setup, build, and the repository checks.
+Use `akros init --from-cookbook` to inspect a conversion plan. `akros init --from-cookbook --yes` applies supported Rust CLI and flat Godot add-on conversions. Godot games and React Native applications supply their native Mise tasks and delivery workflows before applying the conversion. Akros preserves those tasks and delivery policies and replaces the legacy integration. Run `mise lock` afterwards to lock the tool versions, then run setup, build, and the repository checks.
