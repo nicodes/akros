@@ -1,6 +1,7 @@
 use akros_merge::{Gh, GitHub};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -63,12 +64,9 @@ impl GitHubArtifacts for Gh {
 }
 
 fn run(command: &mut Command) -> Result<()> {
-    let output = command.env("GH_PROMPT_DISABLED", "1").output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let diagnostics = String::from_utf8_lossy(&output.stderr);
-        let message: String = diagnostics.trim().chars().take(500).collect();
-        Err(format!("GitHub CLI failed: {message}").into())
-    }
+    crate::process_output::bounded(
+        command.env("GH_PROMPT_DISABLED", "1"),
+        Duration::from_secs(90),
+    )?;
+    Ok(())
 }

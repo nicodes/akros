@@ -5,6 +5,7 @@ mod enrollment;
 mod github_artifacts;
 mod godot;
 mod packet;
+mod process_output;
 mod publication;
 mod reconciliation;
 mod regular_file;
