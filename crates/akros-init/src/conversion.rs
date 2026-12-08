@@ -25,15 +25,13 @@ pub fn apply_conversion(root: &Path, pin: &Pin) -> Result<Vec<PathBuf>> {
     let generated = plan["generated_workflows"]
         .as_array()
         .ok_or("Missing generated workflow inventory")?;
-    let replacement =
-        match plan["stack"].as_str() {
-            Some("godot-addon") => addon::render(root, source, &plan, pin)?,
-            Some("rust-cli") => rust_cli::render(root, source, &plan, pin)?,
-            _ => return Err(
-                "Applying the conversion currently supports Rust CLI and Godot add-on repositories"
-                    .into(),
-            ),
-        };
+    let replacement = match plan["stack"].as_str() {
+        Some("godot-addon") => addon::render(root, source, &plan, pin)?,
+        Some("rust-cli") => rust_cli::render(root, source, &plan, pin)?,
+        Some("react-native") => native::render(root, &plan, pin, Stack::ReactNative)?,
+        Some("godot-game") => native::render(root, &plan, pin, Stack::GodotGame)?,
+        _ => return Err("The inspected recipe has no Akros conversion".into()),
+    };
     for path in generated {
         let path = path.as_str().ok_or("Expected a generated workflow path")?;
         if !matches!(
@@ -815,6 +813,57 @@ fn push_repeated(argv: &mut Vec<String>, flag: &str, values: Vec<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_conversion_preserves_owned_delivery_and_task_sources() {
+        let pin = Pin::from_release(
+            "0123456789abcdef0123456789abcdef01234567",
+            akros_config::ReleaseTag::parse("v0.0.1").unwrap(),
+        )
+        .unwrap();
+        for stack in [Stack::GodotGame, Stack::ReactNative] {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            fs::create_dir_all(root.join(".github/workflows")).unwrap();
+            fs::write(
+                root.join(OLD_SOURCE),
+                format!("version = 1\nrecipe = {:?}\n", stack.as_str()),
+            )
+            .unwrap();
+            fs::write(root.join(OLD_POLICY), "mode = 'merge-on-green'\n").unwrap();
+            fs::write(root.join(DEPENDABOT), "version: 2\nupdates:\n  - package-ecosystem: github-actions\n    directory: /\n    schedule:\n      interval: daily\n").unwrap();
+            fs::write(
+                root.join("mise.toml"),
+                crate::template(stack, "mise.toml", &pin).unwrap(),
+            )
+            .unwrap();
+            let source = "# Generated cookbook caller.\nname: Previous\n";
+            let legacy = root.join(".github/workflows/build-and-test.yml");
+            fs::write(&legacy, source).unwrap();
+            let deploy = ".github/workflows/deploy.yml";
+            let ops = ".github/workflows/ops.yml";
+            assert!(
+                apply_conversion(root, &pin)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(deploy)
+            );
+            assert_eq!(fs::read_to_string(&legacy).unwrap(), source);
+            for path in [deploy, ops] {
+                let workflow = crate::template(stack, path, &pin).unwrap();
+                fs::write(root.join(path), workflow).unwrap();
+            }
+            apply_conversion(root, &pin).unwrap();
+            assert_eq!(Pin::load(root).unwrap(), pin);
+            assert!(root.join(".github/workflows/ci.yml").is_file());
+            assert!(!legacy.exists());
+            assert_eq!(
+                fs::read_to_string(root.join(deploy)).unwrap(),
+                crate::template(stack, deploy, &pin).unwrap()
+            );
+            assert!(!root.join(OLD_SOURCE).exists());
+        }
+    }
 
     #[test]
     fn r_stack_rust_conversion_keeps_npm_working_directory_and_arguments() {
