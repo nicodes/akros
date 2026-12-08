@@ -1,6 +1,7 @@
 //! Freeze a native Komizo release and its selected payloads before publication.
 mod oci;
 mod renderer;
+mod serving;
 mod static_files;
 
 use regex::Regex;
@@ -105,28 +106,14 @@ fn build(
     destination: &str,
     instance: Option<&str>,
 ) -> Result<()> {
-    let manifest_file = checkout_path(root, manifest_path)?;
-    if !manifest_file.symlink_metadata()?.is_file() {
-        return Err("Packet manifest must be a regular file".into());
-    }
-    let manifest: Manifest = akros_config::read_toml(root, manifest_path)?.try_into()?;
+    let revision = git(root, &["rev-parse", "HEAD"])?;
+    let manifest_bytes = tracked_bytes(root, &revision, manifest_path, DOCUMENT_BYTES)?;
+    let manifest: Manifest =
+        akros_config::parse_toml(manifest_path, std::str::from_utf8(&manifest_bytes)?)?
+            .try_into()?;
     if manifest.version != 1 || manifest.files.len() > MEMBERS - 2 {
         return Err("Expected a version 1 manifest with a bounded file list".into());
     }
-    let tracked = [
-        "--literal-pathspecs",
-        "ls-files",
-        "--error-unmatch",
-        "--",
-        manifest_path,
-        &manifest.application,
-    ]
-    .into_iter()
-    .chain(manifest.serving.values().map(String::as_str))
-    .chain(manifest.stateful_contract_source.as_deref())
-    .collect::<Vec<_>>();
-    git(root, &tracked)?;
-    let revision = git(root, &["rev-parse", "HEAD"])?;
     let source = source(root, &revision)?;
     let destination = checkout_path(root, destination)?;
     let parent = destination.parent().ok_or("Packet output needs a parent")?;
@@ -460,11 +447,14 @@ fn descriptor(
     files: &BTreeMap<String, Entry>,
     instance: Option<&str>,
 ) -> Result<Value> {
-    let path = checkout_path(root, &manifest.application)?;
-    if !path.symlink_metadata()?.is_file() {
-        return Err("Application declaration must be a regular file".into());
-    }
-    let application = serde_json::to_value(akros_config::read_toml(root, &manifest.application)?)?;
+    let revision = source["revision"]
+        .as_str()
+        .ok_or("Missing source revision")?;
+    let bytes = tracked_bytes(root, revision, &manifest.application, DOCUMENT_BYTES)?;
+    let application = serde_json::to_value(akros_config::parse_toml(
+        &manifest.application,
+        std::str::from_utf8(&bytes)?,
+    )?)?;
     if application["kind"] != "komizo.application"
         || application["version"] != 1
         || application
@@ -486,18 +476,48 @@ fn descriptor(
                 .as_str()
                 .ok_or("Missing workload asset identity")?;
             assets.insert(name.to_owned());
-            if let Some(serving) = manifest.serving.get(name) {
-                let body = read(&checkout_path(root, serving)?, DOCUMENT_BYTES)?;
-                record["serving"] = serde_json::from_slice(&body)?;
+            if let Some(path) = manifest.serving.get(name) {
+                let selected = checkout_path(root, path)?;
+                let entry = git(
+                    root,
+                    &[
+                        "--literal-pathspecs",
+                        "ls-tree",
+                        "--name-only",
+                        revision,
+                        "--",
+                        path,
+                    ],
+                )?;
+                record["serving"] = if entry.is_empty() {
+                    let body = read(&selected, DOCUMENT_BYTES)?;
+                    let generated: Value = serde_json::from_slice(&body)?;
+                    let archive = format!("static/{name}.tar.gz");
+                    if !files
+                        .get(&archive)
+                        .is_some_and(|entry| entry.kind == Kind::Static)
+                    {
+                        return Err(
+                            "Generated serving metadata requires a static packet member".into()
+                        );
+                    }
+                    let expected = serving::bind_inline_hashes(
+                        record["serving"].clone(),
+                        &packet.join(archive),
+                    )?;
+                    if expected != generated {
+                        return Err("Generated serving metadata differs from the tracked policy and packaged scripts".into());
+                    }
+                    generated
+                } else {
+                    serde_json::from_slice(&tracked_bytes(root, revision, path, DOCUMENT_BYTES)?)?
+                };
             }
         }
     }
     if manifest.serving.keys().any(|name| !assets.contains(name)) {
         return Err("Serving metadata refers to an undeclared asset".into());
     }
-    let revision = source["revision"]
-        .as_str()
-        .ok_or("Missing source revision")?;
     if let Some(assertions) = workload.get_mut("readiness").and_then(Value::as_array_mut) {
         for assertion in assertions {
             if let Some(contains) = assertion.get("contains").and_then(Value::as_str) {

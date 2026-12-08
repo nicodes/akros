@@ -77,6 +77,8 @@ In `files`, map `static/<name>.tar.gz` to an exported directory and `images/<nam
 
 For stateful delivery, set `stateful_contract_source` to a committed TOML declaration. Each migration includes its repository-relative `source_path` and SHA-256. Akros checks the declaration and migration bytes against the exact commit and adds that commit to the packet contract. When the packet also names an existing generated `stateful_contract` JSON file, both representations must produce the same contract.
 
+Serving metadata may point to a committed file. If the build emits the serving JSON, Akros requires a tracked CSP template containing `__APP_SCRIPT_HASHES__`. It expands that placeholder from the packaged HTML and compares the entire generated serving policy with the result.
+
 ```sh
 akros packet build deploy/packet.toml .artifacts/delivery
 akros packet verify .artifacts/delivery "$(git rev-parse HEAD)"

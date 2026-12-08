@@ -25,6 +25,7 @@ dependencies = [
  "akros-config",
  "akros-init",
  "akros-merge",
+ "base64 0.22.1",
  "clap",
  "flate2",
  "regex",
