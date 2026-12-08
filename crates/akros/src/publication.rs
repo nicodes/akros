@@ -2,6 +2,8 @@ pub(super) mod addon;
 mod pe;
 mod registry_retry;
 
+use crate::github_artifacts::GitHubArtifacts;
+use akros_merge::{Gh, GitHub};
 use flate2::{Compression, GzBuilder};
 use semver::Version;
 use serde_json::{Value, json};
@@ -328,13 +330,16 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                 let notes =
                     notes.unwrap_or_else(|| format!("Release built from {}.", identity.sha));
                 publish(
+                    &mut Gh,
                     tag,
                     directory,
                     &verified,
                     &identity,
-                    resume,
                     &notes,
-                    current_main,
+                    PublishOptions {
+                        resume,
+                        current_main,
+                    },
                 )?;
                 if let Some(asset) = registry_asset.or(addon_asset)
                     && let Some(path) = env::var_os("GITHUB_OUTPUT")
@@ -714,9 +719,12 @@ impl ReleaseIdentity {
     }
 
     fn require_current_main(&self) -> Result<()> {
+        self.require_main_with(&mut Gh)
+    }
+
+    fn require_main_with(&self, github: &mut impl GitHub) -> Result<()> {
         let endpoint = format!("repos/{}/git/ref/heads/main", self.repository);
-        let response = command_output(Command::new("gh").args(["api", &endpoint]))?;
-        let main: Value = serde_json::from_str(&response)?;
+        let main = github.request("GET", &endpoint, None)?;
         if main["object"]["sha"].as_str() != Some(&self.sha) {
             return Err("Main moved after release admission".into());
         }
@@ -733,22 +741,12 @@ fn verified_assets(
 ) -> Result<BTreeMap<String, String>> {
     let assets = checked_assets(directory, metadata, extras, manifest_extras)?;
     for asset in assets.keys() {
-        let mut command = Command::new("gh");
-        command
-            .args(["attestation", "verify"])
-            .arg(directory.join(asset))
-            .args([
-                "--repo",
-                &identity.repository,
-                "--signer-workflow",
-                &identity.workflow,
-                "--source-ref",
-                "refs/heads/main",
-                "--source-digest",
-                &identity.sha,
-                "--deny-self-hosted-runners",
-            ]);
-        command_output(&mut command)?;
+        Gh.verify(
+            &identity.repository,
+            &identity.workflow,
+            &identity.sha,
+            &directory.join(asset),
+        )?;
     }
     Ok(assets)
 }
@@ -834,26 +832,40 @@ fn checked_assets(
     Ok(assets)
 }
 
+trait PublicationHost: GitHubArtifacts {
+    fn release_command(&mut self, command: &mut Command) -> Result<String>;
+}
+
+impl PublicationHost for Gh {
+    fn release_command(&mut self, command: &mut Command) -> Result<String> {
+        command_output(command.env("GH_PROMPT_DISABLED", "1"))
+    }
+}
+
+struct PublishOptions {
+    resume: bool,
+    current_main: bool,
+}
+
 fn publish(
+    github: &mut impl PublicationHost,
     tag: &str,
     directory: &Path,
     assets: &BTreeMap<String, String>,
     identity: &ReleaseIdentity,
-    resume: bool,
     notes: &str,
-    current_main: bool,
+    policy: PublishOptions,
 ) -> Result<()> {
     let ref_path = format!("repos/{}/git/matching-refs/tags/{tag}", identity.repository);
     let tag_ref = format!("refs/tags/{tag}");
-    let read_tag = || -> Result<Option<Value>> {
-        let output = command_output(Command::new("gh").args(["api", &ref_path]))?;
-        let refs: Vec<Value> = serde_json::from_str(&output)?;
+    let read_tag = |github: &mut dyn GitHub| -> Result<Option<Value>> {
+        let refs: Vec<Value> = serde_json::from_value(github.request("GET", &ref_path, None)?)?;
         Ok(refs
             .into_iter()
             .find(|reference| reference["ref"].as_str() == Some(&tag_ref)))
     };
-    if let Some(reference) = read_tag()? {
-        if !resume {
+    if let Some(reference) = read_tag(github)? {
+        if !policy.resume {
             return Err("The requested release tag already exists".into());
         }
         let object = reference["object"]["sha"]
@@ -868,11 +880,11 @@ fn publish(
         if target.trim() != object || commit.trim() != identity.sha {
             return Err("The existing release tag differs from the accepted source".into());
         }
-        verify_published_assets(tag, assets, identity)?;
-        if read_tag()? != Some(reference) {
+        verify_published_assets(github, tag, assets, identity)?;
+        if read_tag(github)? != Some(reference) {
             return Err("The existing release tag changed during resume".into());
         }
-        identity.require_current_main()?;
+        identity.require_main_with(github)?;
         return Ok(());
     }
     let mut view = Command::new("gh");
@@ -885,9 +897,9 @@ fn publish(
         "--json",
         "databaseId,isDraft,targetCommitish,body",
     ]);
-    let mut release = view.output()?;
-    if !release.status.success() {
-        command_output(Command::new("gh").args([
+    let mut release = github.release_command(&mut view);
+    if release.is_err() {
+        github.release_command(Command::new("gh").args([
             "release",
             "create",
             tag,
@@ -901,12 +913,9 @@ fn publish(
             notes,
             "--draft",
         ]))?;
-        release = view.output()?;
+        release = github.release_command(&mut view);
     }
-    if !release.status.success() {
-        return Err("Unable to read the release draft".into());
-    }
-    let draft: Value = serde_json::from_slice(&release.stdout)?;
+    let draft: Value = serde_json::from_str(&release?)?;
     if draft["isDraft"].as_bool() != Some(true)
         || draft["targetCommitish"].as_str() != Some(&identity.sha)
         || draft["body"].as_str() != Some(notes)
@@ -927,8 +936,8 @@ fn publish(
             "--clobber",
         ])
         .args(assets.keys().map(|name| directory.join(name)));
-    command_output(&mut command)?;
-    let remote = command_output(Command::new("gh").args([
+    github.release_command(&mut command)?;
+    let remote = github.release_command(Command::new("gh").args([
         "api",
         "--paginate",
         "--slurp",
@@ -954,13 +963,13 @@ fn publish(
     if &uploaded != assets {
         return Err("Uploaded assets do not match the verified release set".into());
     }
-    if read_tag()?.is_some() {
+    if read_tag(github)?.is_some() {
         return Err("The requested release tag appeared during publication".into());
     }
-    if current_main {
-        identity.require_current_main()?;
+    if policy.current_main {
+        identity.require_main_with(github)?;
     }
-    command_output(Command::new("gh").args([
+    github.release_command(Command::new("gh").args([
         "release",
         "edit",
         tag,
@@ -968,55 +977,47 @@ fn publish(
         &identity.repository,
         "--draft=false",
     ]))?;
-    let published = read_tag()?.ok_or("Published release has no tag")?;
+    let published = read_tag(github)?.ok_or("Published release has no tag")?;
     if published["object"]["type"].as_str() != Some("commit")
         || published["object"]["sha"].as_str() != Some(&identity.sha)
     {
         return Err("Published release tag differs from the attested source commit".into());
     }
-    let release = published_release(tag, identity)?;
+    let release = published_release(github, tag, identity)?;
     check_resume_release(&release, tag, &identity.sha, assets)
 }
 
-fn published_release(tag: &str, identity: &ReleaseIdentity) -> Result<Value> {
-    let release = command_output(Command::new("gh").args([
-        "api",
+fn published_release(
+    github: &mut impl GitHub,
+    tag: &str,
+    identity: &ReleaseIdentity,
+) -> Result<Value> {
+    github.request(
+        "GET",
         &format!("repos/{}/releases/tags/{tag}", identity.repository),
-    ]))?;
-    Ok(serde_json::from_str(&release)?)
+        None,
+    )
 }
 
 fn verify_published_assets(
+    github: &mut impl GitHubArtifacts,
     tag: &str,
     assets: &BTreeMap<String, String>,
     identity: &ReleaseIdentity,
 ) -> Result<()> {
-    let verify = || -> Result<()> {
-        let release = published_release(tag, identity)?;
+    let verify = |github: &mut _| -> Result<()> {
+        let release = published_release(github, tag, identity)?;
         check_resume_release(&release, tag, &identity.sha, assets)
     };
-    verify()?;
+    verify(github)?;
     let scratch = tempfile::tempdir()?;
     for (name, digest) in assets {
-        command_output(
-            Command::new("gh")
-                .args([
-                    "release",
-                    "download",
-                    tag,
-                    "--repo",
-                    &identity.repository,
-                    "--pattern",
-                    name,
-                    "--dir",
-                ])
-                .arg(scratch.path()),
-        )?;
+        github.download(&identity.repository, tag, &[name], scratch.path())?;
         if hash(&scratch.path().join(name))? != *digest {
             return Err("A downloaded resume asset differs from the accepted bytes".into());
         }
     }
-    verify()
+    verify(github)
 }
 
 fn check_resume_release(
@@ -1081,6 +1082,124 @@ fn command_output(command: &mut Command) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_requires_a_matching_immutable_release_after_finalizing() {
+        const REPOSITORY: &str = "owner/fixture";
+        const SOURCE: &str = "0123456789abcdef0123456789abcdef01234567";
+        const TAG: &str = "v0.0.2";
+        const NOTES: &str = "Fixture release";
+        let known_asset = "fixture.tar.gz";
+        struct Replay {
+            writes: Vec<String>,
+            asset: String,
+            immutable: bool,
+        }
+
+        impl GitHub for Replay {
+            fn request(&mut self, method: &str, path: &str, data: Option<&Value>) -> Result<Value> {
+                assert_eq!(method, "GET");
+                assert!(data.is_none());
+                if path.ends_with("/git/ref/heads/main") {
+                    return Ok(json!({"object": {"sha": SOURCE}}));
+                }
+                let published = self.writes.iter().any(|write| write == "edit");
+                if path.ends_with("/git/matching-refs/tags/v0.0.2") {
+                    return Ok(if published {
+                        json!([{"ref": "refs/tags/v0.0.2", "object": {"type": "commit", "sha": SOURCE}}])
+                    } else {
+                        json!([])
+                    });
+                }
+                assert!(published);
+                assert!(path.ends_with("/releases/tags/v0.0.2"));
+                Ok(json!({
+                    "tag_name": TAG, "draft": false, "prerelease": false, "immutable": self.immutable,
+                    "target_commitish": SOURCE,
+                    "assets": [{"name": "fixture.tar.gz", "digest": format!("sha256:{}", self.asset)}],
+                }))
+            }
+        }
+
+        impl GitHubArtifacts for Replay {
+            fn download(&mut self, _: &str, _: &str, _: &[&str], _: &Path) -> Result<()> {
+                panic!("Unexpected asset download")
+            }
+            fn verify(&mut self, _: &str, _: &str, _: &str, _: &Path) -> Result<()> {
+                panic!("Unexpected verifier call")
+            }
+        }
+
+        impl PublicationHost for Replay {
+            fn release_command(&mut self, command: &mut Command) -> Result<String> {
+                assert_eq!(command.get_program(), "gh");
+                let arguments: Vec<_> = command
+                    .get_args()
+                    .map(|arg| arg.to_str().unwrap())
+                    .collect();
+                match arguments.as_slice() {
+                    ["release", "view", TAG, ..]
+                        if !self.writes.iter().any(|write| write == "create") =>
+                    {
+                        Err("Draft does not exist".into())
+                    }
+                    ["release", "view", TAG, ..] => Ok(json!({
+                        "databaseId": 83, "isDraft": true, "targetCommitish": SOURCE, "body": NOTES
+                    })
+                    .to_string()),
+                    ["api", "--paginate", "--slurp", endpoint] => {
+                        assert!(endpoint.ends_with("/releases/83/assets"));
+                        Ok(json!([[{"name": "fixture.tar.gz", "digest": format!("sha256:{}", self.asset)}]]).to_string())
+                    }
+                    [
+                        "release",
+                        operation @ ("create" | "upload" | "edit"),
+                        TAG,
+                        ..,
+                    ] => {
+                        assert!(arguments.contains(&REPOSITORY));
+                        self.writes.push((*operation).into());
+                        Ok(String::new())
+                    }
+                    _ => panic!("Unexpected fixture GitHub command"),
+                }
+            }
+        }
+
+        let identity = ReleaseIdentity {
+            repository: REPOSITORY.into(),
+            workflow: format!("{REPOSITORY}/.github/workflows/release.yml"),
+            sha: SOURCE.into(),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let digest = "a".repeat(64);
+        let assets = BTreeMap::from([(known_asset.into(), digest.clone())]);
+        for immutable in [false, true] {
+            let mut replay = Replay {
+                writes: Vec::new(),
+                asset: digest.clone(),
+                immutable,
+            };
+            let result = publish(
+                &mut replay,
+                TAG,
+                directory.path(),
+                &assets,
+                &identity,
+                NOTES,
+                PublishOptions {
+                    resume: false,
+                    current_main: true,
+                },
+            );
+            assert_eq!(replay.writes, ["create", "upload", "edit"]);
+            if immutable {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains("immutable"));
+            }
+        }
+    }
 
     #[test]
     fn r_addon_resume_requires_the_exact_published_asset_set() {
