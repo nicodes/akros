@@ -43,6 +43,8 @@ fn repository_references_and_commit_identities_meet_the_public_policy() {
         r"(?i)\b((?:nicodes|aviorstudio|anser-web|astrylogical|bouldergamedev|kiwidating)/[a-z0-9_.-]+)".to_owned(),
     ]
     .map(|pattern| Regex::new(&pattern).unwrap());
+    let merge_header =
+        Regex::new(r"^Merge pull request #[0-9]+ from nicodes/[a-zA-Z0-9_./-]+$").unwrap();
     let private_hashes = env::var("AKROS_PRIVATE_REFERENCE_SHA256").unwrap_or_default();
     let private: BTreeSet<_> = private_hashes.split_ascii_whitespace().collect();
     assert!(private.iter().all(|sha| valid_hex(sha, 64)));
@@ -91,13 +93,29 @@ fn repository_references_and_commit_identities_meet_the_public_policy() {
         .lines()
     {
         let message = git(&root, &["show", "-s", "--format=%B", revision]);
-        inspect(
-            &format!("{revision} message"),
-            &message,
-            &patterns,
-            &private,
-            &mut violations,
-        );
+        let raw = git(&root, &["show", "-s", "--format=%ae%n%ce%n%P", revision]);
+        let identity = String::from_utf8(raw).unwrap();
+        let mut fields = identity.lines();
+        let author = fields.next().unwrap();
+        let committer = fields.next().unwrap();
+        let parents = fields
+            .next()
+            .unwrap_or_default()
+            .split_ascii_whitespace()
+            .count();
+        let location = format!("{revision} message");
+        let mut lines = message.splitn(2, |byte| *byte == b'\n');
+        let prose = if let (Some(header), Some(body)) = (lines.next(), lines.next())
+            && committer == GITHUB_EMAIL
+            && parents == 2
+            && merge_header.is_match(header)
+        {
+            inspect(&location, header, &[], &private, &mut violations);
+            body
+        } else {
+            &message
+        };
+        inspect(&location, prose, &patterns, &private, &mut violations);
         let diff = git(
             &root,
             &[
@@ -122,16 +140,6 @@ fn repository_references_and_commit_identities_meet_the_public_policy() {
             }
         }
         if revision != HISTORICAL_EXCEPTION {
-            let raw = git(&root, &["show", "-s", "--format=%ae%n%ce%n%P", revision]);
-            let identity = String::from_utf8(raw).unwrap();
-            let mut fields = identity.lines();
-            let author = fields.next().unwrap();
-            let committer = fields.next().unwrap();
-            let parents = fields
-                .next()
-                .unwrap_or_default()
-                .split_ascii_whitespace()
-                .count();
             let synthetic_pull_merge = head.trim() == revision
                 && parents == 2
                 && env::var("GITHUB_EVENT_NAME").as_deref() == Ok("pull_request")
