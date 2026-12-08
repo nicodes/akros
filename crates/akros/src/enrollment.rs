@@ -1,4 +1,5 @@
 use akros_config::{Config, Pin, Stack};
+use clap::{Arg, ArgAction, Command, error::ErrorKind};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
@@ -6,22 +7,52 @@ use std::process::ExitCode;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
-    if matches!(arguments, [flag] if flag == "--from-cookbook") {
+    let mut command = Command::new("akros init")
+        .about("Scaffold a repository or convert its legacy configuration")
+        .arg(
+            Arg::new("stack")
+                .long("stack")
+                .value_parser([
+                    "rust-cli",
+                    "godot-game",
+                    "godot-addon",
+                    "react-native",
+                    "github-actions",
+                ])
+                .required_unless_present("from-cookbook"),
+        )
+        .arg(
+            Arg::new("from-cookbook")
+                .long("from-cookbook")
+                .action(ArgAction::SetTrue)
+                .conflicts_with_all(["stack", "force"]),
+        )
+        .arg(
+            Arg::new("yes")
+                .long("yes")
+                .requires("from-cookbook")
+                .action(ArgAction::SetTrue),
+        )
+        .arg(Arg::new("version").long("version").value_name("TAG"))
+        .arg(Arg::new("force").long("force").action(ArgAction::SetTrue));
+    let arguments = command.try_get_matches_from_mut(
+        std::iter::once(OsStr::new("akros init")).chain(arguments.iter().map(OsString::as_os_str)),
+    )?;
+    let version = arguments.get_one::<String>("version").map(String::as_str);
+    if arguments.get_flag("from-cookbook") && !arguments.get_flag("yes") {
+        if version.is_some() {
+            return Err(command
+                .error(
+                    ErrorKind::MissingRequiredArgument,
+                    "Specify --yes to apply a conversion with --version",
+                )
+                .into());
+        }
         let plan = akros_init::inspect_conversion(&env::current_dir()?)?;
         println!("{}", serde_json::to_string_pretty(&plan)?);
         return Ok(());
     }
-    if let [flag, yes, rest @ ..] = arguments
-        && flag == "--from-cookbook"
-        && yes == "--yes"
-    {
-        let version = match rest {
-            [] => None,
-            [flag, tag] if flag == "--version" => {
-                Some(tag.to_str().ok_or("Expected a UTF-8 release tag")?)
-            }
-            _ => return Err("usage: akros init --from-cookbook --yes [--version <tag>]".into()),
-        };
+    if arguments.get_flag("from-cookbook") {
         let pin = akros_init::resolve(version)?;
         let root = env::current_dir()?;
         for path in akros_init::apply_conversion(&root, &pin)? {
@@ -41,36 +72,13 @@ pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
         }
         return Ok(());
     }
-    let mut stack = None;
-    let mut version = None;
-    let mut force = false;
-    let mut arguments = arguments.iter();
-    while let Some(argument) = arguments.next() {
-        match argument.to_str() {
-            Some("--stack") if stack.is_none() => {
-                stack = Some(
-                    arguments.next().and_then(|value| value.to_str()).and_then(Stack::parse)
-                        .ok_or("Expected --stack rust-cli, godot-game, godot-addon, react-native, or github-actions")?,
-                );
-            }
-            Some("--version") if version.is_none() => {
-                version = Some(
-                    arguments
-                        .next()
-                        .and_then(|value| value.to_str())
-                        .ok_or("expected a version after --version")?,
-                );
-            }
-            Some("--force") if !force => force = true,
-            _ => {
-                return Err("usage: akros init --stack <stack> [--version <tag>] [--force]".into());
-            }
-        }
-    }
-    let stack = stack.ok_or("akros init requires --stack")?;
+    let stack = arguments
+        .get_one::<String>("stack")
+        .and_then(|value| Stack::parse(value))
+        .ok_or("akros init requires --stack")?;
     let root = env::current_dir()?;
     let pin = akros_init::resolve(version)?;
-    for path in akros_init::initialize(&root, stack, &pin, force)? {
+    for path in akros_init::initialize(&root, stack, &pin, arguments.get_flag("force"))? {
         println!("{}", path.strip_prefix(&root)?.display());
     }
     Ok(())
