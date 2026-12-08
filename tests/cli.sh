@@ -27,3 +27,10 @@ status=0
 [[ "$status" == 64 ]]
 
 [[ $("$binary" check --explain C-HELP) == 'C-HELP: '* ]]
+[[ $("$binary" check --help) == *'--explain <RULE>'* ]]
+[[ $("$binary" init --help) == *'--from-cookbook'* ]]
+[[ $("$binary" merge --help) == *'--pr <NUMBER>'* ]]
+
+status=0
+"$binary" init --from-cookbook --version v0.0.1 >/dev/null 2>&1 || status=$?
+[[ "$status" == 64 ]]

@@ -12,6 +12,7 @@ mod runtime;
 mod runtime_inputs;
 
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 
 const HELP: &str = "Usage: akros <command>
@@ -63,18 +64,7 @@ fn main() -> ExitCode {
         [command, path] if command == "template" => {
             return enrollment::finish(enrollment::template(path));
         }
-        [command] if command == "check" => return check(false),
-        [command, flag, value] if command == "check" && flag == "--format" && value == "github" => {
-            return check(true);
-        }
-        [command, flag, value] if command == "check" && flag == "--explain" => {
-            if let Some(explanation) = value.to_str().and_then(akros_check::explain) {
-                println!("{}: {explanation}", value.to_string_lossy());
-                return ExitCode::SUCCESS;
-            }
-            eprintln!("error: unknown check rule {}", value.to_string_lossy());
-            return ExitCode::from(64);
-        }
+        [command, rest @ ..] if command == "check" => return check_options(rest),
         _ => {}
     }
     let command = match arguments.as_slice() {
@@ -95,6 +85,39 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+fn check_options(arguments: &[OsString]) -> ExitCode {
+    let options = clap::Command::new("akros check")
+        .about("Check the current repository")
+        .arg(
+            clap::Arg::new("format")
+                .long("format")
+                .value_parser(["github"]),
+        )
+        .arg(
+            clap::Arg::new("explain")
+                .long("explain")
+                .value_name("RULE")
+                .conflicts_with("format"),
+        )
+        .try_get_matches_from(
+            std::iter::once(OsStr::new("akros check"))
+                .chain(arguments.iter().map(OsString::as_os_str)),
+        );
+    let options = match options {
+        Ok(options) => options,
+        Err(error) => return enrollment::finish(Err(error.into())),
+    };
+    if let Some(rule) = options.get_one::<String>("explain") {
+        if let Some(explanation) = akros_check::explain(rule) {
+            println!("{rule}: {explanation}");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("error: unknown check rule {rule}");
+        return ExitCode::from(64);
+    }
+    check(options.contains_id("format"))
 }
 
 fn check(github: bool) -> ExitCode {

@@ -1,5 +1,6 @@
 use akros_config::Config;
 use akros_merge::{Engine, Evaluation, Gh, State};
+use clap::{Arg, ArgAction, Command as CliCommand};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -172,40 +173,30 @@ struct Options {
 
 impl Options {
     fn parse(arguments: &[OsString]) -> Result<Self> {
-        let mut options = Self {
-            apply: false,
-            number: None,
-            output: None,
-        };
-        let mut arguments = arguments.iter();
-        while let Some(argument) = arguments.next() {
-            match argument.to_str() {
-                Some("--apply") if !options.apply => options.apply = true,
-                Some("--pr") if options.number.is_none() => {
-                    let number = arguments
-                        .next()
-                        .and_then(|value| value.to_str())
-                        .and_then(|value| value.parse::<u64>().ok())
-                        .filter(|number| *number > 0);
-                    options.number =
-                        Some(number.ok_or("Expected a pull request number after --pr")?);
-                }
-                Some("--output") if options.output.is_none() => {
-                    options.output = Some(
-                        arguments
-                            .next()
-                            .map(PathBuf::from)
-                            .ok_or("Expected a report path after --output")?,
-                    );
-                }
-                _ => {
-                    return Err(
-                        "usage: akros merge [--apply] [--pr <number>] [--output <report>]".into(),
-                    );
-                }
-            }
-        }
-        Ok(options)
+        let matches = CliCommand::new("akros merge")
+            .about("Inspect or reconcile dependency updates")
+            .arg(Arg::new("apply").long("apply").action(ArgAction::SetTrue))
+            .arg(
+                Arg::new("pr")
+                    .long("pr")
+                    .value_name("NUMBER")
+                    .value_parser(clap::value_parser!(u64).range(1..)),
+            )
+            .arg(
+                Arg::new("output")
+                    .long("output")
+                    .value_name("REPORT")
+                    .value_parser(clap::value_parser!(PathBuf)),
+            )
+            .try_get_matches_from(
+                std::iter::once(std::ffi::OsStr::new("akros merge"))
+                    .chain(arguments.iter().map(OsString::as_os_str)),
+            )?;
+        Ok(Self {
+            apply: matches.get_flag("apply"),
+            number: matches.get_one::<u64>("pr").copied(),
+            output: matches.get_one::<PathBuf>("output").cloned(),
+        })
     }
 }
 
