@@ -8,6 +8,7 @@ use std::process::Command;
 
 const OWNER_EMAIL: &str = "35477151+nicodes@users.noreply.github.com";
 const GITHUB_EMAIL: &str = "noreply@github.com";
+const DEPENDABOT_EMAIL: &str = "49699333+dependabot[bot]@users.noreply.github.com";
 const HISTORICAL_EXCEPTION: &str = "5efa758e48d6769c3d1bdf177e880b6a49a95dc8";
 const PUBLIC: &[&str] = &[
     "actions/attest",
@@ -145,7 +146,11 @@ fn repository_references_and_commit_identities_meet_the_public_policy() {
                 && env::var("GITHUB_EVENT_NAME").as_deref() == Ok("pull_request")
                 && author == GITHUB_EMAIL
                 && committer == GITHUB_EMAIL;
+            let verified_dependabot = author == DEPENDABOT_EMAIL
+                && committer == GITHUB_EMAIL
+                && dependabot_signature(revision);
             if !synthetic_pull_merge
+                && !verified_dependabot
                 && (author != OWNER_EMAIL || !matches!(committer, OWNER_EMAIL | GITHUB_EMAIL))
             {
                 violations.push(format!("{revision} must use the approved noreply identity"));
@@ -153,6 +158,18 @@ fn repository_references_and_commit_identities_meet_the_public_policy() {
         }
     }
     assert!(violations.is_empty(), "{}", violations.join("\n"));
+}
+
+fn dependabot_signature(revision: &str) -> bool {
+    let path = format!("repos/nicodes/akros/commits/{revision}");
+    Gh.request("GET", &path, None).is_ok_and(|response| {
+        response["sha"] == revision
+            && response["author"]["login"] == "dependabot[bot]"
+            && response["committer"]["login"] == "web-flow"
+            && response["commit"]["committer"]["email"] == GITHUB_EMAIL
+            && response["commit"]["verification"]["verified"] == true
+            && response["commit"]["verification"]["reason"] == "valid"
+    })
 }
 
 fn inspect(
@@ -206,3 +223,4 @@ fn git(root: &Path, args: &[&str]) -> Vec<u8> {
     assert!(output.status.success(), "git {} failed", args[0]);
     output.stdout
 }
+use akros_merge::{Gh, GitHub};
