@@ -8,14 +8,12 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 const REPOSITORY: &str = "nicodes/komizo";
 const SIGNER: &str = "nicodes/komizo/.github/workflows/release.yml";
 const MAX_BINARY: u64 = 32 << 20;
-const MAX_OUTPUT: u64 = 1 << 20;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,39 +119,8 @@ fn renderer(path: &Path) -> Command {
 }
 
 pub(super) fn command(command: &mut Command) -> Result<String> {
-    use std::io::Read;
-    let mut output = tempfile::tempfile()?;
-    let mut child = command
-        .env("GH_PROMPT_DISABLED", "1")
-        .stdin(Stdio::null())
-        .stdout(output.try_clone()?)
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                return Err(format!(
-                    "{} exited with {status}",
-                    command.get_program().to_string_lossy()
-                )
-                .into());
-            }
-            break;
-        }
-        if Instant::now() >= deadline || output.metadata()?.len() > MAX_OUTPUT {
-            let _ = child.kill();
-            child.wait()?;
-            return Err("Packet command exceeded its deadline or output bound".into());
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    use std::io::Seek;
-    output.rewind()?;
-    let mut stdout = String::new();
-    output.take(MAX_OUTPUT + 1).read_to_string(&mut stdout)?;
-    if stdout.len() as u64 > MAX_OUTPUT {
-        return Err("Packet command output exceeds its byte bound".into());
-    }
-    Ok(stdout.trim().to_owned())
+    crate::process_output::bounded(
+        command.env("GH_PROMPT_DISABLED", "1"),
+        Duration::from_secs(90),
+    )
 }

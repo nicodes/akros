@@ -838,7 +838,10 @@ trait PublicationHost: GitHubArtifacts {
 
 impl PublicationHost for Gh {
     fn release_command(&mut self, command: &mut Command) -> Result<String> {
-        command_output(command.env("GH_PROMPT_DISABLED", "1"))
+        crate::process_output::bounded(
+            command.env("GH_PROMPT_DISABLED", "1"),
+            std::time::Duration::from_secs(300),
+        )
     }
 }
 
