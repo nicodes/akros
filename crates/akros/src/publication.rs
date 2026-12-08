@@ -23,6 +23,7 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
         .is_some_and(|argument| argument == "--verify-addon")
     {
         let flags = options(
+            "akros package --verify-addon",
             arguments,
             &[
                 "--verify-addon",
@@ -49,6 +50,7 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
         return Ok(());
     }
     let options = options(
+        "akros package",
         arguments,
         &[
             "--tag",
@@ -191,6 +193,11 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
         Some("retry") => registry_retry::run(arguments),
         Some("accept" | "publish") => {
             let options = options(
+                if verb == "publish" {
+                    "akros release publish"
+                } else {
+                    "akros release accept"
+                },
                 arguments,
                 &[
                     "--tag",
@@ -368,27 +375,30 @@ fn read_release_notes(directory: &Path, name: &str) -> Result<String> {
 }
 
 pub(super) fn options(
+    program: &'static str,
     arguments: &[OsString],
-    allowed: &[&str],
+    allowed: &[&'static str],
 ) -> Result<BTreeMap<String, String>> {
-    let mut result = BTreeMap::new();
-    let mut arguments = arguments.chunks_exact(2);
-    for pair in &mut arguments {
-        let flag = pair[0]
-            .to_str()
-            .filter(|flag| allowed.contains(flag))
-            .ok_or("Unexpected option")?;
-        let value = pair[1]
-            .to_str()
-            .filter(|value| !value.is_empty() && !value.starts_with("--"))
-            .ok_or("Expected an option value")?;
-        if result.insert(flag.to_owned(), value.to_owned()).is_some() {
-            return Err(format!("Repeated option {flag}").into());
-        }
-    }
-    if !arguments.remainder().is_empty() {
-        return Err("Expected a value for the last option".into());
-    }
+    let names = allowed.iter().map(|flag| flag.trim_start_matches("--"));
+    let mut matches = clap::Command::new("akros")
+        .bin_name(program)
+        .args(names.clone().map(|name| {
+            clap::Arg::new(name)
+                .long(name)
+                .value_parser(clap::builder::NonEmptyStringValueParser::new())
+        }))
+        .try_get_matches_from(
+            std::iter::once(OsString::from("akros")).chain(arguments.iter().cloned()),
+        )?;
+    let result = allowed
+        .iter()
+        .zip(names)
+        .filter_map(|(flag, name)| {
+            matches
+                .remove_one::<String>(name)
+                .map(|value| ((*flag).to_owned(), value))
+        })
+        .collect();
     Ok(result)
 }
 
@@ -531,6 +541,7 @@ fn archive(
 
 fn plan(arguments: &[OsString]) -> Result<()> {
     let options = options(
+        "akros release plan",
         arguments,
         &[
             "--tag-prefix",
