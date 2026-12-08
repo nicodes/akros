@@ -48,10 +48,10 @@ pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
             Some("--stack") if stack.is_none() => {
-                stack = Some(match arguments.next().and_then(|value| value.to_str()) {
-                    Some("rust-cli") => Stack::RustCli,
-                    _ => return Err("expected --stack rust-cli".into()),
-                });
+                stack = Some(
+                    arguments.next().and_then(|value| value.to_str()).and_then(Stack::parse)
+                        .ok_or("Expected --stack rust-cli, godot-game, godot-addon, react-native, or github-actions")?,
+                );
             }
             Some("--version") if version.is_none() => {
                 version = Some(
@@ -63,13 +63,11 @@ pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
             }
             Some("--force") if !force => force = true,
             _ => {
-                return Err(
-                    "usage: akros init --stack rust-cli [--version <tag>] [--force]".into(),
-                );
+                return Err("usage: akros init --stack <stack> [--version <tag>] [--force]".into());
             }
         }
     }
-    let stack = stack.ok_or("akros init requires --stack rust-cli")?;
+    let stack = stack.ok_or("akros init requires --stack")?;
     let root = env::current_dir()?;
     let pin = akros_init::resolve(version)?;
     for path in akros_init::initialize(&root, stack, &pin, force)? {

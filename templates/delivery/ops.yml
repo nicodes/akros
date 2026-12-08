@@ -1,0 +1,24 @@
+name: Delivery configuration
+on:
+  schedule:
+    - cron: '32 7 * * *'
+  workflow_dispatch:
+
+permissions: {}
+cache-mode: none
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+        with:
+          task: binary-only
+      - run: akros check

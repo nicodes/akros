@@ -151,6 +151,18 @@ pub enum Stack {
 }
 
 impl Stack {
+    pub fn parse(name: &str) -> Option<Self> {
+        [
+            Self::RustCli,
+            Self::ReactNative,
+            Self::GodotGame,
+            Self::GodotAddon,
+            Self::GithubActions,
+        ]
+        .into_iter()
+        .find(|stack| stack.as_str() == name)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RustCli => "rust-cli",

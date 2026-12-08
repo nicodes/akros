@@ -1,0 +1,42 @@
+name: Deploy packet
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Expected merged main revision
+        type: string
+
+permissions: {}
+cache-mode: none
+
+jobs:
+  packet:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Confirm dispatched source
+        if: inputs.source != ''
+        env:
+          EXPECTED_SOURCE: ${{ inputs.source }}
+        run: test "$GITHUB_SHA" = "$EXPECTED_SOURCE"
+      - uses: ./.akros
+      - run: mise run setup
+      - run: mise run build
+      - run: mise run test
+      - name: Build the tested delivery packet
+        run: akros packet build deploy/packet.toml .artifacts/delivery
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packet-${{ github.sha }}
+          path: .artifacts/delivery/
+          if-no-files-found: error

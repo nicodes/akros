@@ -22,6 +22,8 @@ mise run test
 
 Run `akros check` from an app with `akros.toml` to validate its Mise configuration, action pin, and workflows. Use `akros check --format github` for GitHub Actions annotations. Composite action repositories can select `stack = "github-actions"` for the CI, release, and dependency workflow checks.
 
+`akros init --stack <stack>` scaffolds an existing project. Available stacks are `rust-cli`, `godot-game`, `godot-addon`, `react-native`, and `github-actions`. Commit a Mise lock for the generated tool versions and adapt the build and test tasks to the project's authored entry points. Delivery stacks build a packet from `deploy/packet.toml` and upload it for the app's delivery workflow.
+
 Set `[merge] mode = "review"` and `akros = "auto"` to require manual review of dependency updates while allowing isolated Akros pin updates to merge after the robot verifies the immutable release and exact-head CI. If `akros` is omitted, pin updates inherit the repository's merge mode.
 
 ### Repository checks

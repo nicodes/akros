@@ -1,0 +1,36 @@
+[tools]
+"github:nicodes/akros" = "@AKROS_VERSION@"
+gh = "2.83.0"
+actionlint = "1.7.12"
+gitleaks = "8.30.1"
+
+[settings]
+task.run_auto_install = false
+
+[tasks.help]
+description = "List repository tasks"
+run = "printf '%s\\n' 'mise run setup' 'mise run build' 'mise run test'"
+
+[tasks.setup]
+description = "Install the pinned tools and fetch the exact Akros binary"
+run = ["mise install", "mise exec -- akros --fetch"]
+
+[tasks.build]
+description = "Validate the workflow and action source"
+run = "actionlint"
+
+[tasks.test]
+description = "Run repository and authored action tests"
+depends = ["test:lint", "test:unit", "test:security"]
+
+[tasks."test:lint"]
+description = "Check repository policy"
+run = "akros check"
+
+[tasks."test:unit"]
+description = "Run the authored action fixtures"
+run = "bash tests/actions.sh"
+
+[tasks."test:security"]
+description = "Scan authored source for credentials"
+run = "gitleaks dir --redact ."
