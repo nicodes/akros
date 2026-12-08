@@ -23,7 +23,11 @@ run = "cargo fmt --all"
 
 [tasks.build]
 description = "Compile, package and validate outputs"
-run = ["cargo build --locked --release --workspace", "python3 tests/cargo_artifacts.py build"]
+run = [
+  "cargo build --locked --release --workspace",
+  "cargo build --locked --release --package akros --example cargo_artifacts",
+  "bash tests/cargo_artifacts.sh build",
+]
 
 [tasks.test]
 description = "Run implemented test groups without building"
@@ -35,12 +39,12 @@ run = [
   "cargo fmt --all --check",
   "cargo clippy --locked --release --workspace --all-targets -- -D warnings",
   "actionlint",
-  "shellcheck tests/cli.sh actions/app/bootstrap.sh scripts/publish_release.sh scripts/verify_release.sh",
+  "shellcheck tests/*.sh actions/app/bootstrap.sh scripts/*.sh",
 ]
 
 [tasks."test:unit"]
 description = "Run isolated behavior tests"
-run = ["bash tests/cli.sh", "python3 tests/cargo_artifacts.py test", "python3 -m unittest discover -s tests -p '*_test.py'"]
+run = ["bash tests/cli.sh", "bash tests/cargo_artifacts.sh test", "bash tests/release_assets.sh"]
 
 [tasks."test:security"]
 description = "Run applicable security checks"

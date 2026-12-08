@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-python3 scripts/release_assets.py verify --tag "$AKROS_RELEASE_TAG" --directory release-dist
+bash scripts/release_assets.sh verify "$AKROS_RELEASE_TAG" release-dist
 for asset in release-dist/*; do
   gh attestation verify "$asset" \
     --repo "$GITHUB_REPOSITORY" \
