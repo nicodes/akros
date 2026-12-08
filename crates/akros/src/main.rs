@@ -6,6 +6,7 @@ mod godot;
 mod packet;
 mod publication;
 mod reconciliation;
+mod regular_file;
 mod runtime;
 mod runtime_inputs;
 

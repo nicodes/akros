@@ -35,6 +35,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "windows-sys",
  "zip",
 ]
 

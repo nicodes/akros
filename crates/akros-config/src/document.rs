@@ -2,8 +2,11 @@ use crate::{Error, is_relative_path, read_text};
 use std::path::Path;
 
 pub fn read_toml(root: &Path, path: &str) -> Result<toml::Value, Error> {
-    let source = read_document(root, path)?;
-    toml::from_str(&source).map_err(|error| Error::new(path, error.message()))
+    parse_toml(path, &read_document(root, path)?)
+}
+
+pub fn parse_toml(path: &str, source: &str) -> Result<toml::Value, Error> {
+    toml::from_str(source).map_err(|error| Error::new(path, error.message()))
 }
 
 pub fn read_yaml(root: &Path, path: &str) -> Result<serde_json::Value, Error> {

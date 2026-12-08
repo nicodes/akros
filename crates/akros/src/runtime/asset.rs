@@ -213,11 +213,8 @@ fn read_receipt(directory: &Path) -> Result<Receipt> {
 }
 
 fn read_small_text(path: &Path) -> Result<String> {
-    if !path.symlink_metadata()?.is_file() {
-        return Err("Expected a regular release metadata file".into());
-    }
     let mut data = String::new();
-    File::open(path)?
+    crate::regular_file::open(path, MAX_METADATA)?
         .take(MAX_METADATA + 1)
         .read_to_string(&mut data)?;
     if data.len() as u64 > MAX_METADATA {
@@ -241,12 +238,11 @@ fn checksum_entry<'a>(checksums: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn hash_file(path: &Path) -> Result<String> {
-    let metadata = path.symlink_metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_BINARY {
-        return Err("Expected a bounded, regular release file".into());
-    }
     let mut digest = Sha256::new();
-    io::copy(&mut File::open(path)?.take(MAX_BINARY + 1), &mut digest)?;
+    let input = crate::regular_file::open(path, MAX_BINARY)?;
+    if io::copy(&mut input.take(MAX_BINARY + 1), &mut digest)? > MAX_BINARY {
+        return Err("Release file exceeds its permitted size".into());
+    }
     Ok(format!("{:x}", digest.finalize()))
 }
 

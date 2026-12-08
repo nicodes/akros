@@ -73,6 +73,8 @@ Build the application's outputs first. `akros packet build` takes a committed TO
 
 In `files`, map `static/<name>.tar.gz` to an exported directory and `images/<name>.oci.tar` to an OCI archive. Map each name to its registry path in `repositories`. Give each static member a `static_limits` entry with `max_bytes`, `max_file_bytes`, and `max_files`. The packet carries the native release descriptor and an inventory covering every payload and the renderer identity.
 
+For stateful delivery, set `stateful_contract_source` to a committed TOML declaration. Each migration includes its repository-relative `source_path` and SHA-256. Akros checks the declaration and migration bytes against the exact commit and adds that commit to the packet contract. When the packet also names an existing generated `stateful_contract` JSON file, both representations must produce the same contract.
+
 ```sh
 akros packet build deploy/packet.toml .artifacts/delivery
 akros packet verify .artifacts/delivery "$(git rev-parse HEAD)"

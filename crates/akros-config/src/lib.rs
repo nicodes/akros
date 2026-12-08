@@ -3,7 +3,7 @@
 mod document;
 mod pin;
 
-pub use document::{accepts_dispatch_inputs, parse_yaml, read_toml, read_yaml};
+pub use document::{accepts_dispatch_inputs, parse_toml, parse_yaml, read_toml, read_yaml};
 pub use pin::{ACTION, PIN_PATH, Pin, ReleaseTag};
 
 use serde::Deserialize;
