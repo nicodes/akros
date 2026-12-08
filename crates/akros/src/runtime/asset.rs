@@ -1,5 +1,6 @@
+use crate::github_artifacts::GitHubArtifacts;
 use akros_config::Pin;
-use akros_merge::{Gh, GitHub};
+use akros_merge::Gh;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -57,6 +58,10 @@ pub(super) fn cached(cache: &Path, pin: &Pin) -> bool {
 }
 
 pub(super) fn install(cache: &Path, pin: &Pin) -> Result<()> {
+    install_with(cache, pin, &mut Gh)
+}
+
+fn install_with(cache: &Path, pin: &Pin, github: &mut impl GitHubArtifacts) -> Result<()> {
     create_private_directory(cache)?;
     let binaries = cache.join("bin");
     create_private_directory(&binaries)?;
@@ -78,9 +83,8 @@ pub(super) fn install(cache: &Path, pin: &Pin) -> Result<()> {
         return Ok(());
     }
 
-    let mut github_api = Gh;
     let resolved = akros_init::resolve_with(Some(pin.tag().as_str()), |path| {
-        github_api
+        github
             .request("GET", path, None)
             .map_err(|error| DownloadError(error).into())
     })?;
@@ -95,41 +99,26 @@ pub(super) fn install(cache: &Path, pin: &Pin) -> Result<()> {
     let (target, extension) = platform().ok_or("Akros has no binary for this platform")?;
     let name = format!("akros-{}-{target}.{extension}", pin.tag().as_str());
     let download = tempfile::tempdir_in(&binaries)?;
-    let mut command = Command::new("gh");
-    command
-        .args([
-            "release",
-            "download",
-            pin.tag().as_str(),
-            "--repo",
+    github
+        .download(
             REPOSITORY,
-            "--pattern",
-            &name,
-            "--pattern",
-            CHECKSUMS,
-            "--dir",
-        ])
-        .arg(download.path());
-    github(command).map_err(DownloadError)?;
+            pin.tag().as_str(),
+            &[&name, CHECKSUMS],
+            download.path(),
+        )
+        .map_err(DownloadError)?;
     let archive = download.path().join(&name);
     let checksums = read_small_text(&download.path().join(CHECKSUMS))?;
     let digest = hash_file(&archive)?;
     if checksum_entry(&checksums, &name) != Some(digest.as_str()) {
         return Err(format!("Release checksum mismatch for {name}").into());
     }
-    let mut command = Command::new("gh");
-    command.args(["attestation", "verify"]).arg(&archive).args([
-        "--repo",
+    github.verify(
         REPOSITORY,
-        "--signer-workflow",
         "nicodes/akros/.github/workflows/release.yml",
-        "--source-ref",
-        "refs/heads/main",
-        "--source-digest",
         pin.sha(),
-        "--deny-self-hosted-runners",
-    ]);
-    github(command)?;
+        &archive,
+    )?;
 
     let temporary = tempfile::tempdir_in(&binaries)?;
     #[cfg(unix)]
@@ -176,20 +165,6 @@ pub(super) fn install(cache: &Path, pin: &Pin) -> Result<()> {
         }
     } else {
         fs::rename(temporary.path(), destination)?;
-    }
-    Ok(())
-}
-
-fn github(mut command: Command) -> Result<()> {
-    let output = command
-        .output()
-        .map_err(|error| format!("GitHub CLI is required to verify Akros: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "GitHub CLI failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
     }
     Ok(())
 }
@@ -334,6 +309,104 @@ fn executable(file: &File) -> io::Result<()> {
 mod tests {
     use super::*;
     use akros_config::ReleaseTag;
+
+    #[cfg(unix)]
+    #[test]
+    fn installation_rejects_failed_provenance_and_reuses_the_verified_cache() {
+        use akros_merge::GitHub;
+        use serde_json::{Value, json};
+
+        const SOURCE: &str = "0123456789abcdef0123456789abcdef01234567";
+        const TAG: &str = "v0.0.1";
+        #[derive(Default)]
+        struct Replay {
+            reject: bool,
+            downloads: u8,
+            verifications: u8,
+        }
+
+        impl GitHub for Replay {
+            fn request(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+                assert_eq!(method, "GET");
+                assert!(body.is_none());
+                if path.ends_with("/releases/tags/v0.0.1") {
+                    Ok(json!({"tag_name": TAG, "draft": false}))
+                } else {
+                    assert!(path.ends_with("/git/ref/tags/v0.0.1"));
+                    Ok(json!({"object": {"type": "commit", "sha": SOURCE}}))
+                }
+            }
+        }
+
+        impl GitHubArtifacts for Replay {
+            fn download(
+                &mut self,
+                repository: &str,
+                tag: &str,
+                names: &[&str],
+                directory: &Path,
+            ) -> Result<()> {
+                assert_eq!((repository, tag), (REPOSITORY, TAG));
+                let [asset, CHECKSUMS] = names else {
+                    panic!("Expected an archive and checksum manifest");
+                };
+                self.downloads += 1;
+                let binary = format!(
+                    "#!/bin/sh\nif [ \"$1\" = --self-version ]; then printf '%s\\n' 'akros {TAG} ({SOURCE})'; else exit 42; fi\n"
+                );
+                let output = File::create(directory.join(asset))?;
+                let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+                    output,
+                    flate2::Compression::fast(),
+                ));
+                let mut header = tar::Header::new_ustar();
+                header.set_mode(0o755);
+                header.set_size(binary.len() as u64);
+                archive.append_data(&mut header, BINARY_NAME, binary.as_bytes())?;
+                archive.into_inner()?.finish()?;
+                let digest = hash_file(&directory.join(asset))?;
+                fs::write(directory.join(CHECKSUMS), format!("{digest}  {asset}\n"))?;
+                Ok(())
+            }
+
+            fn verify(
+                &mut self,
+                repository: &str,
+                workflow: &str,
+                source: &str,
+                artifact: &Path,
+            ) -> Result<()> {
+                assert_eq!(repository, REPOSITORY);
+                assert_eq!(workflow, "nicodes/akros/.github/workflows/release.yml");
+                assert_eq!(source, SOURCE);
+                assert!(artifact.is_file());
+                self.verifications += 1;
+                if self.reject {
+                    Err("Fixture attestation is invalid".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let cache = directory.path().join("cache");
+        let pin = Pin::from_release(SOURCE, ReleaseTag::parse(TAG).unwrap()).unwrap();
+        let mut replay = Replay {
+            reject: true,
+            ..Replay::default()
+        };
+        let failure = install_with(&cache, &pin, &mut replay).unwrap_err();
+        assert!(failure.to_string().contains("attestation is invalid"));
+        assert!(!download_failed(failure.as_ref()));
+        assert!(!cached(&cache, &pin));
+
+        replay.reject = false;
+        install_with(&cache, &pin, &mut replay).unwrap();
+        install_with(&cache, &pin, &mut replay).unwrap();
+        assert!(cached(&cache, &pin));
+        assert_eq!((replay.downloads, replay.verifications), (2, 2));
+    }
 
     #[test]
     fn r_setup_verify_checksums_require_one_exact_asset_row() {

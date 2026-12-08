@@ -1,5 +1,7 @@
 //! Select and authenticate a released Komizo workload validator.
 use super::{Result, hash, hex};
+use crate::github_artifacts::GitHubArtifacts;
+use akros_merge::Gh;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,6 +47,10 @@ impl Binary {
 }
 
 pub(super) fn fetch(pin: &Pin) -> Result<Binary> {
+    fetch_with(pin, &mut Gh)
+}
+
+fn fetch_with(pin: &Pin, github: &mut impl GitHubArtifacts) -> Result<Binary> {
     let tag = pin
         .tag
         .strip_prefix('v')
@@ -65,41 +71,13 @@ pub(super) fn fetch(pin: &Pin) -> Result<Binary> {
         .ok_or("Renderer manifest needs an exact SHA-256 for this architecture")?;
     let asset = format!("komizo-box_Linux_{arch}");
     let directory = tempfile::tempdir()?;
-    command(
-        Command::new("gh")
-            .args([
-                "release",
-                "download",
-                &pin.tag,
-                "--repo",
-                REPOSITORY,
-                "--pattern",
-                &asset,
-                "--dir",
-            ])
-            .arg(directory.path()),
-    )?;
+    github.download(REPOSITORY, &pin.tag, &[&asset], directory.path())?;
     let path = directory.path().join(&asset);
     let (digest, _) = hash(&path, MAX_BINARY)?;
     if &digest != expected {
         return Err("Renderer executable checksum differs from its pin".into());
     }
-    command(
-        Command::new("gh")
-            .args(["attestation", "verify"])
-            .arg(&path)
-            .args([
-                "--repo",
-                REPOSITORY,
-                "--source-digest",
-                &pin.source,
-                "--source-ref",
-                "refs/heads/main",
-                "--signer-workflow",
-                SIGNER,
-                "--deny-self-hosted-runners",
-            ]),
-    )?;
+    github.verify(REPOSITORY, SIGNER, &pin.source, &path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

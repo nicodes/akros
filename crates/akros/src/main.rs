@@ -2,6 +2,7 @@
 
 mod clean;
 mod enrollment;
+mod github_artifacts;
 mod godot;
 mod packet;
 mod publication;
