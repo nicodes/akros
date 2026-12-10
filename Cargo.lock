@@ -25,7 +25,7 @@ dependencies = [
  "akros-config",
  "akros-init",
  "akros-merge",
- "base64 0.22.1",
+ "base64",
  "clap",
  "flate2",
  "regex",
@@ -80,7 +80,7 @@ name = "akros-merge"
 version = "0.0.0"
 dependencies = [
  "akros-config",
- "base64 0.22.1",
+ "base64",
  "globset",
  "semver",
  "serde",
@@ -118,12 +118,6 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
-
-[[package]]
-name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "base64"
@@ -589,7 +583,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",

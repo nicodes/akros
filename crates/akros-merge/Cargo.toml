@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 akros-config = { version = "0.0.0", path = "../akros-config" }
-base64 = "0.22"
+base64 = "0.23"
 globset = "0.4"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
