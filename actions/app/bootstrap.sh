@@ -55,6 +55,26 @@ sha256() {
   printf '%s\n' "${digest%% *}"
 }
 
+extract_zip_member() {
+  local archive=$1 member=$2 output=$3 system_tar tmp
+  if command -v unzip >/dev/null; then
+    unzip -p "$archive" "$member" > "$output"
+    return
+  fi
+  # Windows runners ship bsdtar, which reads zip archives; Git Bash's GNU tar cannot.
+  system_tar=$(cygpath -u "${SYSTEMROOT:-${SystemRoot:-C:\\Windows}}")/System32/tar.exe
+  if [[ -x "$system_tar" ]]; then
+    "$system_tar" -xOf "$(cygpath -w "$archive")" "$member" > "$output"
+    return
+  fi
+  tmp=$(mktemp -d "$(dirname "$archive")/extract.XXXXXXXX")
+  powershell.exe -NoProfile -NonInteractive -Command \
+    'Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force' \
+    "$(cygpath -w "$archive")" "$(cygpath -w "$tmp")"
+  cp "$tmp/$member" "$output"
+  rm -rf "$tmp"
+}
+
 umask 077
 root=$RUNNER_TEMP
 if [[ "$RUNNER_OS" == Windows ]]; then root=$(cygpath -u "$root"); fi
@@ -80,7 +100,7 @@ gh attestation verify "$archive" --repo "$repo" \
   --signer-workflow "$repo/.github/workflows/release.yml" \
   --source-ref refs/heads/main --source-digest "$sha" --deny-self-hosted-runners
 if [[ "$extension" == zip ]]; then
-  unzip -p "$archive" "$binary" > "$entry/$binary"
+  extract_zip_member "$archive" "$binary" "$entry/$binary"
 else
   tar -xOzf "$archive" "$binary" > "$entry/$binary"
 fi
