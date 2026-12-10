@@ -1,6 +1,5 @@
 pub(super) mod addon;
 mod pe;
-mod registry_retry;
 
 use crate::github_artifacts::GitHubArtifacts;
 use akros_merge::{Gh, GitHub};
@@ -189,10 +188,9 @@ fn write_checksums(output: &Path, assets: BTreeMap<String, String>) -> Result<()
 pub(super) fn release(arguments: &[OsString]) -> Result<()> {
     let (verb, arguments) = arguments
         .split_first()
-        .ok_or("Expected release plan, accept, publish, or retry")?;
+        .ok_or("Expected release plan, accept, or publish")?;
     match verb.to_str() {
         Some("plan") => plan(arguments),
-        Some("retry") => registry_retry::run(arguments),
         Some("accept" | "publish") => {
             let options = options(
                 if verb == "publish" {
@@ -270,17 +268,14 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
             };
             let mut verified =
                 verified_assets(directory, &identity, metadata, &extras, &manifest_extras)?;
-            let mut registry_asset = None;
             if let Some(asset) = &addon_asset {
                 if embedded {
                     let name = asset.strip_suffix(".zip").unwrap();
-                    let registry = format!("{name}.gdam.zip");
-                    if !verified.contains_key(&registry) {
+                    if !verified.contains_key(&format!("{name}.gdam.zip")) {
                         return Err(
-                            "Embedded add-on publication requires its flat registry ZIP".into()
+                            "Embedded add-on publication requires its flat install ZIP".into()
                         );
                     }
-                    registry_asset = Some(registry);
                 }
                 if verified.len() != 2 + extras.len() + usize::from(embedded)
                     || !verified.contains_key(asset)
@@ -341,20 +336,10 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                         current_main,
                     },
                 )?;
-                if let Some(asset) = registry_asset.or(addon_asset)
-                    && let Some(path) = env::var_os("GITHUB_OUTPUT")
-                {
-                    writeln!(
-                        OpenOptions::new().append(true).open(path)?,
-                        "asset={asset}\ncommit={}\nsha256={}",
-                        identity.sha,
-                        verified[&asset]
-                    )?;
-                }
             }
             Ok(())
         }
-        _ => Err("Expected release plan, accept, publish, or retry".into()),
+        _ => Err("Expected release plan, accept, or publish".into()),
     }
 }
 

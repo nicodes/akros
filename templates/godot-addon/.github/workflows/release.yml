@@ -10,7 +10,7 @@ concurrency:
 
 jobs:
   identity:
-    if: github.ref == 'refs/heads/main'@RETRY_GUARD@
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -85,10 +85,6 @@ jobs:
     permissions:
       contents: write
       attestations: read
-    outputs:
-      asset: ${{ steps.release.outputs.asset }}
-      sha256: ${{ steps.release.outputs.sha256 }}
-      commit: ${{ steps.release.outputs.commit }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -100,31 +96,7 @@ jobs:
         with:
           name: release-assets
           path: release-dist
-      - id: release
-        env:
+      - env:
           TAG: ${{ needs.identity.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: akros release publish --tag "$TAG" --assets release-dist --addon '@ADDON_NAME@'@ADDON_PUBLISH_ARGS@@ADDON_RESUME@
-
-  registry:
-    needs: [identity, publish]
-    runs-on: ubuntu-24.04
-    timeout-minutes: @PUBLISH_TIMEOUT@
-@PUBLICATION_ENV@
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: ./.akros
-        with:
-          task: binary-only
-      - uses: aviorstudio/gdam-actions/publish@@REGISTRY_RETRY_SHA@
-        with:
-          tag: ${{ needs.identity.outputs.tag }}
-          asset: ${{ needs.publish.outputs.asset }}
-          expected-sha256: ${{ needs.publish.outputs.sha256 }}
-          expected-commit: ${{ needs.publish.outputs.commit }}
-          api-key: ${{ secrets.GDAM_API_KEY }}
-@RETRY_JOB@

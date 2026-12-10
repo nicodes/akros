@@ -60,7 +60,7 @@ akros package --verify-addon dist/@owner_package.zip
 
 Run `akros godot web-templates` during setup with `--version` and the reviewed `--sha256` pin. Run `akros godot export-web` during build with the fixture project, preset, output path, and required output files.
 
-For add-ons with registry retries enabled, dispatch `release.yml` with both the published tag and the accepted ZIP SHA-256. Akros checks the tag, commit, and downloaded bytes before the publication step.
+Add-on releases end at `akros release publish`, which creates the immutable GitHub release; the gdam CLI resolves add-ons from it directly. The registry job, `GDAM_API_KEY` and `akros release retry` are gone. To migrate an existing add-on repository, bump its Akros pin, delete the `registry` and `registry-retry` jobs, the `retry-tag` and `retry-sha256` inputs, the `retry` guard on `identity` and the publish `outputs`, then drop `aviorstudio/gdam-actions/*` from `merge.managed` in `akros.toml`. Re-running `akros convert` on a legacy Cookbook repository emits the new workflow and ignores the obsolete `retry` and `registry_auth` keys. Embedded add-ons still publish the flat `<name>.gdam.zip` install archive next to the editor archive.
 
 Use `--archive-files` to select the files shipped alongside a native executable. An entry of the form `name=path` gives a repository file its name in the archive.
 
