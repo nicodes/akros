@@ -68,6 +68,7 @@ extract_zip_member() {
     return
   fi
   tmp=$(mktemp -d "$(dirname "$archive")/extract.XXXXXXXX")
+  # shellcheck disable=SC2016 # $args is PowerShell, not shell
   powershell.exe -NoProfile -NonInteractive -Command \
     'Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force' \
     "$(cygpath -w "$archive")" "$(cygpath -w "$tmp")"
