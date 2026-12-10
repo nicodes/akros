@@ -32,7 +32,7 @@ runs:
       run: bash "$GITHUB_ACTION_PATH/bootstrap.sh"
     - name: Prepare app tools
       if: inputs.task == 'setup'
-      uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db
+      uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
       with:
         version: '2026.9.12'
         cache: false
