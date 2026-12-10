@@ -14,10 +14,6 @@ use toml_edit::{Array, DocumentMut, InlineTable, Item, value};
 
 const RELEASE: &str =
     include_str!("../../../../templates/godot-addon/.github/workflows/release.yml");
-const REGISTRY_RETRY: &str = include_str!("../../../../templates/godot-addon/retry.yml.in");
-const REGISTRY_RETRY_SHA: &str = "8ba1115d581b1cd154aa1c7ad8c8e22cd3b2910e";
-const RETRY_INPUTS: &str = "      retry-tag:\n        description: Existing release tag for a registry retry\n        type: string\n        default: ''\n      retry-sha256:\n        description: Exact SHA-256 of the existing release ZIP\n        type: string\n        default: ''\n";
-
 pub(super) fn render(
     root: &Path,
     manifest: &Table,
@@ -73,6 +69,7 @@ pub(super) fn render(
             "validation_timeout",
             "publish_timeout",
             "mode",
+            // Accepted and ignored: the registry is retired.
             "registry_auth",
             "retry",
             "resume",
@@ -97,9 +94,6 @@ pub(super) fn render(
         "plugin" => ("", "", "--mode plugin".to_owned()),
         _ => return Err("Unsupported add-on release mode".into()),
     };
-    if text(publication, "registry_auth")?.unwrap_or("api-key") != "api-key" {
-        return Err("Add-on conversion requires a registry API key".into());
-    }
     let resume = publication.get("resume").map_or(Ok(false), |value| {
         value.as_bool().ok_or("Add-on resume must be boolean")
     })?;
@@ -109,7 +103,6 @@ pub(super) fn render(
     }
     let validation_timeout = timeout(publication, "validation_timeout", 20)?;
     let publish_timeout = timeout(publication, "publish_timeout", 10)?;
-    check_registry_workflow(root)?;
     let environment = text(publication, "environment")?.unwrap_or_default();
     let environment = if environment.is_empty() {
         String::new()
@@ -203,25 +196,13 @@ pub(super) fn render(
             "  merge_group:\n    types: [checks_requested]\n  push:\n",
         );
     }
-    let retry = boolean(publication, "retry")?.unwrap_or(false);
-    let retry_inputs = if retry { RETRY_INPUTS } else { "" };
-    let release_inputs = if version_inputs.is_empty() && retry_inputs.is_empty() {
+    let release_inputs = if version_inputs.is_empty() {
         String::new()
     } else {
-        format!("    inputs:\n{version_inputs}{retry_inputs}")
+        format!("    inputs:\n{version_inputs}")
     };
     let release = RELEASE
         .replace("@RELEASE_INPUTS@", release_inputs.trim_end_matches('\n'))
-        .replace(
-            "@RETRY_GUARD@",
-            if retry {
-                " && inputs['retry-tag'] == '' && inputs['retry-sha256'] == ''"
-            } else {
-                ""
-            },
-        )
-        .replace("@RETRY_JOB@", if retry { REGISTRY_RETRY } else { "" })
-        .replace("@REGISTRY_RETRY_SHA@", REGISTRY_RETRY_SHA)
         .replace("@PUBLICATION_ENV@", &environment)
         .replace("@ADDON_COMPANION_STEP@", &checksum_step)
         .replace("@ADDON_RELEASE_FILES@", &release_files)
@@ -270,21 +251,6 @@ pub(super) fn render(
         ),
         (".github/workflows/release.yml", release),
     ]))
-}
-
-fn check_registry_workflow(root: &Path) -> Result<()> {
-    let workflow = read_yaml(root, ".github/workflows/release.yml")?;
-    let job = &workflow["jobs"]["release"];
-    if !job["uses"].as_str().is_some_and(|action| {
-        action.starts_with("nicodes/cookbook/.github/workflows/release-addon-api-key.yml@")
-    }) || job["secrets"]["gdam-key"] != "${{ secrets.GDAM_API_KEY }}"
-        || job["secrets"]
-            .as_object()
-            .is_none_or(|secrets| secrets.len() != 1)
-    {
-        return Err("Could not preserve the add-on's registry publication authority".into());
-    }
-    Ok(())
 }
 
 fn render_mise(
@@ -588,6 +554,8 @@ path = 'tests/unit.sh'
 [publication]
 initial = "bump"
 validation_timeout = 22
+retry = true
+registry_auth = "api-key"
 "#,
         )
         .unwrap();
@@ -642,6 +610,9 @@ jobs:
         assert!(!root.join(".github/workflows/build-and-test.yml").exists());
         let release = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
         assert!(release.contains("--baseline 0.0.0 --bump"));
+        assert!(!release.contains("registry") && !release.contains("gdam"));
+        assert!(!release.contains("GDAM_API_KEY") && !release.contains("retry"));
+        assert!(release.contains("akros release publish --tag") && !release.contains("  registry"));
         assert_eq!(
             fs::read_to_string(root.join(".gitattributes")).unwrap(),
             "*.gd text\n"
