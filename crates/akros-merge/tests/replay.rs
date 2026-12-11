@@ -23,6 +23,7 @@ struct Replay {
     wrong_tree: bool,
     ci_inputs: Option<&'static str>,
     deploy_inputs: Option<&'static str>,
+    verify: Option<&'static str>,
     reject_dispatch: bool,
     unrecognized_signer: bool,
     akros_release: Option<&'static str>,
@@ -95,6 +96,11 @@ impl GitHub for Replay {
                     assert_eq!(body, json!({"ref": "main", "inputs": {"source": MERGE}}));
                     Ok(Value::Null)
                 }
+                ("POST", "/actions/workflows/19/dispatches") => {
+                    assert!(self.merged);
+                    assert_eq!(body, json!({"ref": "main", "inputs": {"source": MERGE}}));
+                    Ok(Value::Null)
+                }
                 ("POST", "/issues") => Ok(Value::Null),
                 ("POST", "/issues/7/comments") => Ok(Value::Null),
                 ("POST", "/issues/7/labels") => Ok(Value::Null),
@@ -141,6 +147,21 @@ impl GitHub for Replay {
             }
             "/actions/workflows/deploy.yml" => {
                 json!({"id": 18, "state": "active", "path": ".github/workflows/deploy.yml"})
+            }
+            "/actions/workflows/verify-production.yml" if self.verify.is_some() => {
+                json!({"id": 19, "state": "active", "path": ".github/workflows/verify-production.yml"})
+            }
+            "/actions/workflows/verify-production.yml"
+            | "/actions/workflows/verify-public-release.yml" => {
+                return Err("Not Found (HTTP 404)".into());
+            }
+            "/contents/.github/workflows/verify-production.yml" => {
+                let yaml = format!(
+                    "on:\n  workflow_dispatch:\n    inputs: {{{}}}\n",
+                    self.verify.unwrap()
+                );
+                json!({"type": "file", "path": ".github/workflows/verify-production.yml",
+                    "encoding": "base64", "content": STANDARD.encode(yaml)})
             }
             "/contents/.github/workflows/ci.yml" | "/contents/.github/workflows/deploy.yml" => {
                 assert!(endpoint.ends_with(&format!("?ref={BASE}")));
@@ -468,6 +489,37 @@ fn r_merge_checks_both_dispatch_contracts_before_merging() {
             assert_eq!(report.state, State::Merged);
             assert_eq!(replay.writes[1].0, "/actions/workflows/17/dispatches");
             assert_eq!(replay.writes[2].0, "/actions/workflows/18/dispatches");
+        }
+    }
+}
+
+#[test]
+fn r_merge_dispatches_production_verification_after_deploy_when_it_accepts_source() {
+    let policy = MergePolicy::default();
+    for (verify, dispatched) in [
+        (Some("source: {}"), true),
+        (
+            Some("source: {required: true}, other: {required: true}"),
+            false,
+        ),
+        (None, false),
+    ] {
+        let mut replay = Replay {
+            verify,
+            ..Replay::default()
+        };
+        let report = Engine::new(&mut replay, REPO, &policy)
+            .unwrap()
+            .apply(7, BASE, true)
+            .unwrap();
+        assert_eq!(report.state, State::Merged);
+        let routes: Vec<_> = replay.writes.iter().map(|write| write.0.as_str()).collect();
+        let position = routes
+            .iter()
+            .position(|route| *route == "/actions/workflows/19/dispatches");
+        assert_eq!(position.is_some(), dispatched);
+        if let Some(position) = position {
+            assert_eq!(routes[position - 1], "/actions/workflows/18/dispatches");
         }
     }
 }

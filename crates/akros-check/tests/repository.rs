@@ -666,58 +666,33 @@ jobs:
 "#;
 
 #[test]
-fn r_check_requires_verification_inside_the_deploy_run() {
+fn r_check_requires_verification_the_robot_can_dispatch_after_deploy() {
     let repo = Repository::new();
-    let pin = "13d3902afee594cac69f8a7a5a61980a6e2894a3";
-    let provider = "nicodes/komizo-actions/.github/workflows";
-    let deploy = format!(
-        "on:\n  push:\n  workflow_dispatch:\n    inputs: {{source: {{type: string}}}}\n\
-         permissions: {{}}\n\
-         jobs:\n  deploy:\n    permissions: {{contents: read}}\n    \
-         uses: {provider}/deploy-packet.yml@{pin}\n    with: {{komizo-ref: {pin}}}\n"
-    );
-    let call = "  verify:\n    needs: deploy\n    permissions: {contents: read}\n    \
-                uses: ./.github/workflows/verify-production.yml\n";
-    let verify = |trigger: &str| {
+    let path = ".github/workflows/verify-production.yml";
+    let verify = |trigger: &str, wait: &str| {
         format!(
-            "on:\n  {trigger}\npermissions: {{}}\njobs:\n  production:\n    \
-             runs-on: ubuntu-24.04\n    permissions: {{contents: read}}\n    steps:\n      \
-             - run: echo verify\n"
+            "on:\n  workflow_run:\n    workflows: [Deploy]\n    types: [completed]\n  {trigger}\n\
+             permissions: {{}}\njobs:\n  production:\n    runs-on: ubuntu-24.04\n    \
+             permissions: {{contents: read, actions: read}}\n    steps:\n      - run: {wait}\n"
         )
     };
-    let deploy_path = ".github/workflows/deploy.yml";
-    let verify_path = ".github/workflows/verify-production.yml";
-    let structure = |repo: &Repository| {
+    let wait = "gh api repos/$R/actions/workflows/deploy.yml/runs?head_sha=$source_sha";
+    let dispatch = "workflow_dispatch:\n    inputs: {source: {type: string}}";
+    repo.write(path, verify(dispatch, wait));
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:?}");
+
+    repo.write(path, verify("workflow_dispatch:", wait));
+    assert!(
         repo.findings()
-            .into_iter()
-            .filter(|finding| finding.rule == Rule::Structure)
-            .count()
-    };
-    repo.write(deploy_path, &deploy);
-    repo.write(verify_path, verify("workflow_call:"));
-    assert_eq!(structure(&repo), 1, "deploy.yml must call verification");
-
-    repo.write(deploy_path, format!("{deploy}{call}"));
-    assert!(repo.findings().is_empty());
-
-    repo.write(
-        verify_path,
-        verify("workflow_call:\n  workflow_run:\n    workflows: [Deploy]\n    types: [completed]"),
-    );
-    assert_eq!(
-        structure(&repo),
-        1,
-        "workflow_run never fires for robot dispatches"
+            .iter()
+            .any(|finding| finding.rule == Rule::Dispatch)
     );
 
-    repo.write(verify_path, verify("workflow_call:"));
-    repo.write(
-        deploy_path,
-        format!("{deploy}{}", call.replace("    needs: deploy\n", "")),
-    );
-    assert_eq!(
-        structure(&repo),
-        1,
-        "verification must wait for the deploy job"
+    repo.write(path, verify(dispatch, "echo verify"));
+    assert!(
+        repo.findings()
+            .iter()
+            .any(|finding| finding.rule == Rule::Structure)
     );
 }
