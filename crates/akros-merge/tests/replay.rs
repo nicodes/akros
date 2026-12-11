@@ -47,7 +47,7 @@ impl GitHub for Replay {
             return match endpoint {
                 "releases/tags/v0.0.2" => Ok(json!({
                     "tag_name": "v0.0.2", "draft": false, "prerelease": false,
-                    "immutable": release != "mutable", "published_at": "2026-12-01T00:00:00Z"
+                    "immutable": release == "immutable", "published_at": "2026-12-01T00:00:00Z"
                 })),
                 "git/ref/tags/v0.0.2" => Ok(json!({"object": {
                     "type": "tag", "sha": TREE
@@ -292,11 +292,12 @@ fn r_merge_excludes_unrecognized_committers() {
 }
 
 #[test]
-fn r_merge_requires_the_pin_to_match_its_immutable_release() {
+fn r_merge_requires_the_pin_to_match_its_published_release() {
     let policy = MergePolicy::default();
     for (release, state, reason) in [
         ("different-sha", State::Review, "SHA does not match"),
-        ("mutable", State::Review, "published, immutable release"),
+        ("mutable", State::Ready, "passed dependency validation"),
+        ("immutable", State::Ready, "passed dependency validation"),
         ("matching", State::Ready, "passed dependency validation"),
     ] {
         let mut replay = Replay {

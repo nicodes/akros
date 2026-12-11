@@ -24,7 +24,7 @@ Run `akros check` from an app with `akros.toml` to validate its Mise configurati
 
 `akros init --stack <stack>` scaffolds an existing project. Available stacks are `rust-cli`, `godot-game`, `godot-addon`, `react-native`, and `github-actions`. Commit a Mise lock for the generated tool versions and adapt the build and test tasks to the project's authored entry points. Delivery stacks build a packet from `deploy/packet.toml` and upload it for the app's delivery workflow.
 
-Set `[merge] mode = "review"` and `akros = "auto"` to require manual review of dependency updates while allowing isolated Akros pin updates to merge after the robot verifies the immutable release and exact-head CI. If `akros` is omitted, pin updates inherit the repository's merge mode.
+Set `[merge] mode = "review"` and `akros = "auto"` to require manual review of dependency updates while allowing isolated Akros pin updates to merge after the robot verifies the published release, its exact tag commit and exact-head CI. If `akros` is omitted, pin updates inherit the repository's merge mode.
 
 ### Repository checks
 
@@ -60,7 +60,7 @@ akros package --verify-addon dist/@owner_package.zip
 
 Run `akros godot web-templates` during setup with `--version` and the reviewed `--sha256` pin. Run `akros godot export-web` during build with the fixture project, preset, output path, and required output files.
 
-Add-on releases end at `akros release publish`, which creates the immutable GitHub release; the gdam CLI resolves add-ons from it directly. The registry job, `GDAM_API_KEY` and `akros release retry` are gone. To migrate an existing add-on repository, bump its Akros pin, delete the `registry` and `registry-retry` jobs, the `retry-tag` and `retry-sha256` inputs, the `retry` guard on `identity` and the publish `outputs`, then drop `aviorstudio/gdam-actions/*` from `merge.managed` in `akros.toml`. Re-running `akros convert` on a legacy Cookbook repository emits the new workflow and ignores the obsolete `retry` and `registry_auth` keys. Embedded add-ons still publish the flat `<name>.gdam.zip` install archive next to the editor archive. An add-on's `gdam.toml` may key dependencies as `owner/repo` or the legacy `@owner/repo`; the packaged `gdam.json` always uses `owner/repo`, and install folders stay `@owner_repo`.
+Add-on releases end at `akros release publish`, which creates the GitHub release (mutable is fine; integrity comes from attestations, checksums and exact tag and commit checks); the gdam CLI resolves add-ons from it directly. The registry job, `GDAM_API_KEY` and `akros release retry` are gone. To migrate an existing add-on repository, bump its Akros pin, delete the `registry` and `registry-retry` jobs, the `retry-tag` and `retry-sha256` inputs, the `retry` guard on `identity` and the publish `outputs`, then drop `aviorstudio/gdam-actions/*` from `merge.managed` in `akros.toml`. Re-running `akros convert` on a legacy Cookbook repository emits the new workflow and ignores the obsolete `retry` and `registry_auth` keys. Embedded add-ons still publish the flat `<name>.gdam.zip` install archive next to the editor archive. An add-on's `gdam.toml` may key dependencies as `owner/repo` or the legacy `@owner/repo`; the packaged `gdam.json` always uses `owner/repo`, and install folders stay `@owner_repo`.
 
 Use `--archive-files` to select the files shipped alongside a native executable. An entry of the form `name=path` gives a repository file its name in the archive.
 
