@@ -60,6 +60,69 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
         }
     }
     check_merge_coverage(check, paths);
+    check_verification_coverage(check, paths);
+}
+
+const VERIFY_WORKFLOWS: &[&str] = &["verify-production.yml", "verify-public-release.yml"];
+
+/// The merge robot dispatches Deploy with the workflow token, and GitHub never fires
+/// `workflow_run` for runs that token created. Verification therefore has to be a job of
+/// the Deploy run itself that waits for the deployment, never a `workflow_run` workflow.
+fn check_verification_coverage(check: &mut Check<'_>, paths: &BTreeSet<String>) {
+    let deploy = ".github/workflows/deploy.yml";
+    let Ok(document) = read_yaml(check.root, deploy) else {
+        return;
+    };
+    let Some(jobs) = document.get("jobs").and_then(Value::as_object) else {
+        return;
+    };
+    for name in VERIFY_WORKFLOWS {
+        if !paths.contains(&format!("{ROOT}{name}")) {
+            continue;
+        }
+        let called = format!("./{ROOT}{name}");
+        if !jobs
+            .values()
+            .any(|job| job["uses"].as_str() == Some(called.as_str()) && follows_deploy(job, jobs))
+        {
+            check.report(
+                Rule::Structure,
+                deploy,
+                format!("Call {name} from a final deploy.yml job that needs the deploy job"),
+            );
+        }
+    }
+}
+
+fn needs(job: &Value) -> Vec<&str> {
+    match &job["needs"] {
+        Value::String(name) => vec![name.as_str()],
+        Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn follows_deploy(job: &Value, jobs: &Map<String, Value>) -> bool {
+    let needed = needs(job);
+    let deploys = |other: &Value| {
+        other["uses"]
+            .as_str()
+            .is_some_and(|called| called.contains("/deploy-packet.yml@"))
+    };
+    !needed.is_empty()
+        && jobs
+            .iter()
+            .filter(|(_, other)| deploys(other))
+            .all(|(name, _)| needed.contains(&name.as_str()))
+        && jobs
+            .values()
+            .filter(|other| !std::ptr::eq(*other, job))
+            .all(|other| {
+                !needs(other).iter().any(|name| {
+                    jobs.get(*name)
+                        .is_some_and(|found| std::ptr::eq(found, job))
+                })
+            })
 }
 
 fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
@@ -127,6 +190,13 @@ fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
     };
     if jobs.is_empty() {
         check.report(Rule::Structure, path, "Declare at least one workflow job");
+    }
+    if VERIFY_WORKFLOWS.contains(&name) && triggers.contains("workflow_run") {
+        check.report(
+            Rule::Structure,
+            path,
+            "Call this workflow from a deploy.yml job. workflow_run never fires for Deploy runs the merge robot dispatches",
+        );
     }
     if owned {
         check_triggers(check, path, name, &document, &triggers);
@@ -338,6 +408,7 @@ fn check_job(
     if owned
         && !delegates_delivery(workflow, job, triggers)
         && !delegates_ci(workflow, job)
+        && !delegates_verification(workflow, job)
         && !aggregates_ci(workflow, job, steps)
     {
         if !steps.first().is_some_and(checkout_is_safe) {
@@ -439,6 +510,17 @@ fn delegates_delivery(workflow: &str, job: &Value, triggers: &BTreeSet<&str>) ->
         && job.get("steps").is_none()
         && job.get("runs-on").is_none()
         && triggers.iter().all(|event| events.contains(event))
+}
+
+fn delegates_verification(workflow: &str, job: &Value) -> bool {
+    workflow == "deploy.yml"
+        && job["uses"].as_str().is_some_and(|called| {
+            VERIFY_WORKFLOWS
+                .iter()
+                .any(|name| called == format!("./{ROOT}{name}"))
+        })
+        && job.get("steps").is_none()
+        && job.get("runs-on").is_none()
 }
 
 fn delegates_ci(workflow: &str, job: &Value) -> bool {
