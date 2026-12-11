@@ -13,6 +13,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 const BOT: &str = "dependabot[bot]";
 const BASE: &str = "main";
 const FINAL_SOURCE_INPUTS: &[&str] = &["source"];
+/// Production verification workflows. GitHub never fires `workflow_run` for Deploy runs dispatched
+/// with the workflow token, so the robot dispatches these itself after Deploy.
+const VERIFY_WORKFLOWS: &[&str] = &["verify-production.yml", "verify-public-release.yml"];
 const PROPOSED_MERGE_INPUTS: &[&str] = &["source", "pr", "head"];
 const PAUSE_TITLE: &str = "akros: main is red — merges paused";
 const PAUSE_MARKER: &str = "<!-- akros:main-paused -->";
@@ -502,6 +505,24 @@ impl<'a, G: GitHub> Engine<'a, G> {
                 return Ok(());
             }
             workflows.push(workflow.id);
+        }
+        if deploy {
+            for name in VERIFY_WORKFLOWS {
+                let workflow: Workflow = match get(
+                    self.github,
+                    &format!("repos/{repository}/actions/workflows/{name}"),
+                ) {
+                    Ok(workflow) => workflow,
+                    Err(error) if http_status(error.as_ref()) == Some(404) => continue,
+                    Err(error) => return Err(error),
+                };
+                if workflow.state == "active"
+                    && workflow.path == format!(".github/workflows/{name}")
+                    && self.workflow_accepts(&workflow, &evaluation.base, FINAL_SOURCE_INPUTS)?
+                {
+                    workflows.push(workflow.id);
+                }
+            }
         }
         let fresh: Pull = get(self.github, &format!("repos/{repository}/pulls/{number}"))?;
         if !fresh.eligible(repository)

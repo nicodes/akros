@@ -664,3 +664,35 @@ jobs:
           persist-credentials: false
       - uses: ./.akros
 "#;
+
+#[test]
+fn r_check_requires_verification_the_robot_can_dispatch_after_deploy() {
+    let repo = Repository::new();
+    let path = ".github/workflows/verify-production.yml";
+    let verify = |trigger: &str, wait: &str| {
+        format!(
+            "on:\n  workflow_run:\n    workflows: [Deploy]\n    types: [completed]\n  {trigger}\n\
+             permissions: {{}}\njobs:\n  production:\n    runs-on: ubuntu-24.04\n    \
+             permissions: {{contents: read, actions: read}}\n    steps:\n      - run: {wait}\n"
+        )
+    };
+    let wait = "gh api repos/$R/actions/workflows/deploy.yml/runs?head_sha=$source_sha";
+    let dispatch = "workflow_dispatch:\n    inputs: {source: {type: string}}";
+    repo.write(path, verify(dispatch, wait));
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:?}");
+
+    repo.write(path, verify("workflow_dispatch:", wait));
+    assert!(
+        repo.findings()
+            .iter()
+            .any(|finding| finding.rule == Rule::Dispatch)
+    );
+
+    repo.write(path, verify(dispatch, "echo verify"));
+    assert!(
+        repo.findings()
+            .iter()
+            .any(|finding| finding.rule == Rule::Structure)
+    );
+}

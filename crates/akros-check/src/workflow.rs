@@ -128,6 +128,9 @@ fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
     if jobs.is_empty() {
         check.report(Rule::Structure, path, "Declare at least one workflow job");
     }
+    if VERIFY_WORKFLOWS.contains(&name) {
+        check_verification(check, path, name, &document);
+    }
     if owned {
         check_triggers(check, path, name, &document, &triggers);
         check_dispatch(check, path, name, &document);
@@ -181,6 +184,38 @@ fn check_merge_coverage(check: &mut Check<'_>, paths: &BTreeSet<String>) {
                 }
             }
         }
+    }
+}
+
+const VERIFY_WORKFLOWS: &[&str] = &["verify-production.yml", "verify-public-release.yml"];
+
+/// The merge robot dispatches Deploy with the workflow token, and GitHub never fires
+/// `workflow_run` for runs that token created. The robot therefore dispatches verification
+/// itself with the merged `source`, and verification waits for that Deploy run.
+fn check_verification(check: &mut Check<'_>, path: &str, name: &str, document: &Value) {
+    if !accepts_dispatch_inputs(document, &["source"]) {
+        check.report(
+            Rule::Dispatch,
+            path,
+            "Accept a dispatch with the exact source SHA and no other required inputs. The merge robot dispatches it after Deploy",
+        );
+    }
+    let waits = document["jobs"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .flat_map(|(_, job)| job["steps"].as_array().into_iter().flatten())
+        .any(|step| {
+            step["run"].as_str().is_some_and(|script| {
+                script.contains("workflows/deploy.yml/runs") && script.contains("source")
+            })
+        });
+    if !waits {
+        check.report(
+            Rule::Structure,
+            path,
+            format!("Make {name} wait for the successful Deploy run of the source SHA (poll workflows/deploy.yml/runs) before verifying"),
+        );
     }
 }
 
