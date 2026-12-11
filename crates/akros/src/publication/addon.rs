@@ -463,13 +463,22 @@ fn gdam_json(source: &Path) -> Result<Vec<u8>> {
     if table.len() != 1 {
         return Err("Unexpected addon dependency manifest field".into());
     }
+    let mut normalized = serde_json::Map::new();
     for (name, entry) in addons {
         let (owner, package) = name
             .strip_prefix('@')
-            .and_then(|name| name.split_once('/'))
-            .ok_or("Expected addon dependency @owner/package")?;
+            .unwrap_or(name)
+            .split_once('/')
+            .ok_or("Expected addon dependency owner/repo")?;
         token(owner)?;
         token(package)?;
+        if matches!(owner, "." | "..") || matches!(package, "." | "..") {
+            return Err("Expected addon dependency owner/repo".into());
+        }
+        let key = format!("{}/{package}", owner.to_lowercase());
+        if normalized.contains_key(&key) {
+            return Err(format!("Duplicate addon dependency {key}").into());
+        }
         let entry = entry
             .as_table()
             .ok_or("Expected an addon dependency table")?;
@@ -482,8 +491,9 @@ fn gdam_json(source: &Path) -> Result<Vec<u8>> {
         if entry.len() != 1 || tag.is_none() {
             return Err("Addon dependencies require one exact tag".into());
         }
+        normalized.insert(key, serde_json::to_value(entry)?);
     }
-    let mut bytes = serde_json::to_vec_pretty(&manifest)?;
+    let mut bytes = serde_json::to_vec_pretty(&json!({ "addons": normalized }))?;
     bytes.push(b'\n');
     Ok(bytes)
 }
@@ -559,6 +569,43 @@ mod tests {
         assert!(package(root, "@owner_fixture", &root.join("third"), true).is_err());
         fs::write(root.join("addon/unlisted.txt"), "unlisted").unwrap();
         assert!(package(root, "@owner_fixture", &root.join("fourth"), false).is_err());
+    }
+
+    #[test]
+    fn r_gdam_json_accepts_both_dependency_key_forms_and_emits_owner_repo() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        for key in ["@Owner/dependency", "Owner/dependency"] {
+            fs::write(
+                root.join("gdam.toml"),
+                format!("[addons.\"{key}\"]\ntag=\"v0.0.4\"\n"),
+            )
+            .unwrap();
+            let value: Value = serde_json::from_slice(&gdam_json(root).unwrap()).unwrap();
+            assert_eq!(value["addons"]["owner/dependency"]["tag"], "v0.0.4");
+            assert_eq!(value["addons"].as_object().unwrap().len(), 1);
+        }
+        for key in [
+            "dependency",
+            "owner/",
+            "/dep",
+            "owner/a/b",
+            "@owner/..",
+            "ow ner/dep",
+        ] {
+            fs::write(
+                root.join("gdam.toml"),
+                format!("[addons.\"{key}\"]\ntag=\"v0.0.4\"\n"),
+            )
+            .unwrap();
+            assert!(gdam_json(root).is_err(), "{key}");
+        }
+        fs::write(
+            root.join("gdam.toml"),
+            "[addons.\"@o/d\"]\ntag=\"v1\"\n[addons.\"o/d\"]\ntag=\"v1\"\n",
+        )
+        .unwrap();
+        assert!(gdam_json(root).is_err());
     }
 
     #[test]
