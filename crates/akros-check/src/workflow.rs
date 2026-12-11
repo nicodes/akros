@@ -187,6 +187,19 @@ fn check_merge_coverage(check: &mut Check<'_>, paths: &BTreeSet<String>) {
     }
 }
 
+/// Locations of the Komizo delivery workflows. Applications move from the first to the second;
+/// both are accepted while the host operator admits the new location.
+const KOMIZO_PROVIDER_ROOTS: &[&str] = &[
+    "nicodes/komizo-actions/.github/workflows/",
+    "nicodes/komizo/.github/workflows/",
+];
+
+fn komizo_provider(action: &str) -> Option<&str> {
+    KOMIZO_PROVIDER_ROOTS
+        .iter()
+        .find_map(|root| action.strip_prefix(root))
+}
+
 const VERIFY_WORKFLOWS: &[&str] = &["verify-production.yml", "verify-public-release.yml"];
 
 /// The merge robot dispatches Deploy with the workflow token, and GitHub never fires
@@ -237,6 +250,12 @@ fn check_dispatch(check: &mut Check<'_>, path: &str, name: &str, document: &Valu
             "Declare source, pr, and head inputs for proposed merge validation",
         );
     }
+}
+
+/// A workflow triggered only by `workflow_call` is published for other repositories to call. The
+/// caller passes its named secrets, and the workflow fetches its own pinned scripts.
+fn is_reusable(triggers: &BTreeSet<&str>) -> bool {
+    triggers.len() == 1 && triggers.contains("workflow_call")
 }
 
 fn triggers(value: Option<&Value>) -> BTreeSet<&str> {
@@ -344,6 +363,7 @@ fn check_job(
         name,
         job,
         triggers.contains("pull_request"),
+        is_reusable(triggers),
     );
     check_runners(check, path, name, job);
     if let Some(action) = job.get("uses").and_then(Value::as_str) {
@@ -352,8 +372,7 @@ fn check_job(
             .as_str()
             .or_else(|| job.pointer("/concurrency/group").and_then(Value::as_str));
         if group.is_some_and(|group| group.eq_ignore_ascii_case("deploy-production"))
-            && action.starts_with("nicodes/komizo-actions/.github/workflows/")
-            && action.rsplit_once('/').is_some_and(|(_, workflow)| {
+            && komizo_provider(action).is_some_and(|workflow| {
                 workflow.starts_with("deploy-packet.yml@")
                     || workflow.starts_with("operations-packet.yml@")
             })
@@ -431,7 +450,24 @@ fn check_job(
                 .pointer("/with/repository")
                 .and_then(Value::as_str)
                 .is_none_or(|repository| repository.trim() == "${{ github.repository }}");
-            if (has_write || privileged_event && !preview) && (!from_main || !own_repository) {
+            // A reusable workflow checks out its own named repository at the revision its
+            // caller pinned and passed in as an input.
+            let pinned_provider = is_reusable(triggers)
+                && step
+                    .pointer("/with/repository")
+                    .and_then(Value::as_str)
+                    .is_some_and(|repository| !repository.contains("${{"))
+                && step
+                    .pointer("/with/ref")
+                    .and_then(Value::as_str)
+                    .is_some_and(|reference| {
+                        let reference = reference.trim();
+                        reference.starts_with("${{ inputs.") && reference.ends_with("}}")
+                    });
+            if !pinned_provider
+                && (has_write || privileged_event && !preview)
+                && (!from_main || !own_repository)
+            {
                 check.report(
                     Rule::Refs,
                     path,
@@ -449,7 +485,7 @@ fn delegates_delivery(workflow: &str, job: &Value, triggers: &BTreeSet<&str>) ->
     else {
         return false;
     };
-    let Some(provider) = provider.strip_prefix("nicodes/komizo-actions/.github/workflows/") else {
+    let Some(provider) = komizo_provider(provider) else {
         return false;
     };
     let events: &[&str] = match (workflow, provider) {
@@ -595,12 +631,13 @@ fn check_secrets(
     name: &str,
     job: &Value,
     pull_request: bool,
+    reusable: bool,
 ) {
     let named_allowed = !pull_request
-        && matches!(
+        && (matches!(
             workflow,
             "release.yml" | "deploy.yml" | "ops.yml" | "preview.yml"
-        );
+        ) || reusable);
     if secret_reference(job, named_allowed) {
         check.report(
             Rule::Secrets,
