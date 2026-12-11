@@ -408,6 +408,110 @@ fn r_check_recognizes_exact_delivery_delegation() {
 }
 
 #[test]
+fn r_check_accepts_both_locations_of_the_komizo_delivery_workflows() {
+    let repo = Repository::new();
+    let pin = "13d3902afee594cac69f8a7a5a61980a6e2894a3";
+    let path = ".github/workflows/deploy.yml";
+    for provider in ["nicodes/komizo-actions", "nicodes/komizo"] {
+        let deploy = format!(
+            "on:\n  push:\n  workflow_dispatch:\n    inputs: {{source: {{type: string}}}}\n\
+             permissions: {{}}\n\
+             jobs:\n  publish:\n    permissions: {{packages: write}}\n    \
+             uses: {provider}/.github/workflows/deploy-packet.yml@{pin}\n    \
+             with: {{komizo-ref: {pin}}}\n"
+        );
+        repo.write(path, &deploy);
+        assert!(repo.findings().is_empty(), "{provider}");
+        repo.write(
+            path,
+            format!("{deploy}    concurrency: deploy-production\n"),
+        );
+        assert!(
+            repo.findings()
+                .iter()
+                .any(|finding| finding.rule == Rule::Structure),
+            "{provider}"
+        );
+        repo.write(path, deploy.replace(&format!("@{pin}"), "@main"));
+        assert!(
+            repo.findings()
+                .iter()
+                .any(|finding| finding.rule == Rule::Checkout),
+            "{provider}"
+        );
+    }
+}
+
+const REUSABLE: &str = r#"name: Deliver
+'on':
+  workflow_call:
+    inputs:
+      provider-ref: {type: string, required: true}
+    secrets:
+      DEPLOY_KEY: {required: true}
+permissions: {}
+jobs:
+  deliver:
+    name: Deliver
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out the provider
+        uses: actions/checkout@v7
+        with:
+          repository: nicodes/komizo
+          ref: ${{ inputs.provider-ref }}
+          persist-credentials: false
+          path: _provider
+      - name: Submit
+        env:
+          KEY: ${{ secrets.DEPLOY_KEY }}
+        run: python3 _provider/submit.py
+"#;
+
+#[test]
+fn r_check_allows_published_reusable_workflows_to_use_caller_secrets_and_their_own_source() {
+    let repo = Repository::new();
+    let path = ".github/workflows/deliver.yml";
+    repo.write(path, REUSABLE);
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:#?}");
+
+    for (changed, rule) in [
+        (
+            REUSABLE.replace("ref: ${{ inputs.provider-ref }}", "ref: main"),
+            Rule::Refs,
+        ),
+        (
+            REUSABLE.replace(
+                "repository: nicodes/komizo",
+                "repository: ${{ inputs.provider-ref }}",
+            ),
+            Rule::Refs,
+        ),
+        (
+            REUSABLE.replace("${{ secrets.DEPLOY_KEY }}", "${{ toJSON(secrets) }}"),
+            Rule::Secrets,
+        ),
+        (
+            REUSABLE.replace(
+                "'on':\n  workflow_call:",
+                "'on':\n  pull_request:\n  workflow_call:",
+            ),
+            Rule::Secrets,
+        ),
+    ] {
+        repo.write(path, changed);
+        assert!(
+            repo.findings().iter().any(|finding| finding.rule == rule),
+            "missing {rule:?}"
+        );
+    }
+}
+
+#[test]
 fn r_check_runner_exemption_applies_only_to_the_given_path() {
     let repo = Repository::new();
     repo.write(

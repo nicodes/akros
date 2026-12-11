@@ -86,6 +86,8 @@ akros packet verify .artifacts/delivery "$(git rev-parse HEAD)"
 
 `verify` checks packet contents and source binding locally. The deployment workflow verifies the inventory's attestation before publication.
 
+`akros check` accepts the delivery workflows from either `nicodes/komizo-actions/.github/workflows/` or `nicodes/komizo/.github/workflows/` while applications move between them, each pinned to a full commit SHA that also appears as `komizo-ref`. Use the location your host operator has admitted. The scaffolds do not name either one. A workflow triggered only by `workflow_call` is a published reusable workflow. It may read its named `workflow_call` secrets and check out its own named repository at a revision passed in as an input, and every other rule still applies.
+
 ## Migration
 
 Use `akros init --from-cookbook` to inspect a conversion plan. `akros init --from-cookbook --yes` applies supported Rust CLI and flat Godot add-on conversions. Godot games and React Native applications supply their native Mise tasks and delivery workflows before applying the conversion. Akros preserves those tasks and delivery policies and replaces the legacy integration. Run `mise lock` afterwards to lock the tool versions, then run setup, build, and the repository checks.
