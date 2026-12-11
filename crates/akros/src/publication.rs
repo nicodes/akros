@@ -1020,7 +1020,6 @@ fn check_resume_release(
     if release["tag_name"].as_str() != Some(tag)
         || release["draft"].as_bool() != Some(false)
         || release["prerelease"].as_bool() != Some(false)
-        || release["immutable"].as_bool() != Some(true)
         || release["target_commitish"].as_str() != Some(source)
         || remote.len() != assets.len()
         || assets.iter().any(|(name, digest)| {
@@ -1035,10 +1034,7 @@ fn check_resume_release(
                 != 1
         })
     {
-        return Err(
-            "The published release must be immutable and match the accepted source and assets"
-                .into(),
-        );
+        return Err("The published release must match the accepted source and assets".into());
     }
     Ok(())
 }
@@ -1072,7 +1068,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn publication_requires_a_matching_immutable_release_after_finalizing() {
+    fn publication_requires_a_matching_release_whether_or_not_it_is_immutable() {
         const REPOSITORY: &str = "owner/fixture";
         const SOURCE: &str = "0123456789abcdef0123456789abcdef01234567";
         const TAG: &str = "v0.0.2";
@@ -1181,11 +1177,7 @@ mod tests {
                 },
             );
             assert_eq!(replay.writes, ["create", "upload", "edit"]);
-            if immutable {
-                result.unwrap();
-            } else {
-                assert!(result.unwrap_err().to_string().contains("immutable"));
-            }
+            result.unwrap();
         }
     }
 
@@ -1208,6 +1200,8 @@ mod tests {
         assert!(check_resume_release(&changed, "v0.0.2", "exact", &assets).is_err());
         changed = original.clone();
         changed["immutable"] = json!(false);
+        assert!(check_resume_release(&changed, "v0.0.2", "exact", &assets).is_ok());
+        changed["target_commitish"] = json!("another source");
         assert!(check_resume_release(&changed, "v0.0.2", "exact", &assets).is_err());
         assert!(check_resume_release(&original, "v0.0.2", "another source", &assets).is_err());
     }

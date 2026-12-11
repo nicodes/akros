@@ -12,7 +12,6 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
-    immutable: Option<bool>,
     published_at: Option<String>,
 }
 
@@ -43,10 +42,9 @@ pub(crate) fn verify(
     if release.tag_name != tag
         || release.draft
         || release.prerelease
-        || release.immutable != Some(true)
         || release.published_at.is_none_or(|date| date.is_empty())
     {
-        return Ok(Err("Akros pin requires a published, immutable release"));
+        return Ok(Err("Akros pin requires a published release"));
     }
     let mut reference: Reference = get(github, &format!("repos/{REPOSITORY}/git/ref/tags/{tag}"))?;
     let mut seen = BTreeSet::new();
@@ -57,7 +55,7 @@ pub(crate) fn verify(
                 return Ok(if object.sha == pin.sha() {
                     Ok(())
                 } else {
-                    Err("Akros pin SHA does not match the immutable release tag")
+                    Err("Akros pin SHA does not match the release tag")
                 });
             }
             "tag"
