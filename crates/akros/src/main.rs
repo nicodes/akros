@@ -4,7 +4,6 @@ mod clean;
 mod enrollment;
 mod github_artifacts;
 mod godot;
-mod packet;
 mod process_output;
 mod publication;
 mod reconciliation;
@@ -181,15 +180,15 @@ fn stack(action: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn delivery(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(client) = env::var_os("KOMIZO_BIN") {
-        let status = std::process::Command::new(client)
-            .arg("packet")
-            .args(args)
-            .status()?;
-        if !status.success() {
-            return Err(format!("Komizo packet command failed with {status}").into());
-        }
-        return Ok(());
+    let configured = env::var_os("KOMIZO_BIN");
+    let client = configured.as_deref().unwrap_or(OsStr::new("komizo"));
+    let status = std::process::Command::new(client)
+        .arg("packet")
+        .args(args)
+        .status()
+        .map_err(|error| format!("Could not start Komizo packet client {client:?}: {error}"))?;
+    if !status.success() {
+        return Err(format!("Komizo packet command failed with {status}").into());
     }
-    packet::run(args)
+    Ok(())
 }

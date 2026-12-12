@@ -128,6 +128,16 @@ fn rendered_scaffolds_cover_all_enrolled_stacks() {
         }
         akros_init::initialize(root, stack, &pin(), false).unwrap();
         let mise = akros_config::read_toml(root, "mise.toml").unwrap();
+        let komizo = mise["tools"].get("github:nicodes/komizo");
+        if matches!(stack, Stack::GodotGame | Stack::ReactNative) {
+            let tool = komizo.unwrap();
+            assert_eq!(tool["version"].as_str(), Some("v0.7.0"));
+            assert_eq!(tool["matching"].as_str(), Some("komizo_"));
+            let deploy = fs::read_to_string(root.join(".github/workflows/deploy.yml")).unwrap();
+            assert!(deploy.contains("komizo packet build deploy/packet.toml"));
+        } else {
+            assert!(komizo.is_none());
+        }
         let mut locks = String::new();
         for (name, spec) in mise["tools"].as_table().unwrap() {
             let version = spec

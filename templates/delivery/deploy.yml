@@ -9,6 +9,8 @@ on:
         type: string
 
 permissions: {}
+env:
+  MISE_LOCKED: 'true'
 cache-mode: none
 
 jobs:
@@ -32,7 +34,7 @@ jobs:
       - run: mise run build
       - run: mise run test
       - name: Build the tested delivery packet
-        run: akros packet build deploy/packet.toml .artifacts/delivery
+        run: komizo packet build deploy/packet.toml .artifacts/delivery
         env:
           GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-artifact@v7

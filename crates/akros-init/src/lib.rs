@@ -15,6 +15,8 @@ pub use release::{resolve, resolve_with};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+const DELIVERY_TOOL: &str = r#""github:nicodes/komizo" = { version = "v0.7.0", os = ["linux", "macos"], matching = "komizo_", bin = "komizo" }"#;
+
 const TEMPLATES: &[(&str, &str)] = &[
     (
         "akros.toml",
@@ -79,6 +81,9 @@ pub fn template(stack: Stack, path: &str, pin: &Pin) -> Result<String> {
             .ok_or_else(|| format!("no {} template for {path}", stack.as_str()))?,
     };
     let mut rendered = source.to_owned();
+    if path == "mise.toml" && matches!(stack, Stack::GodotGame | Stack::ReactNative) {
+        rendered = rendered.replacen("[tools]\n", &format!("[tools]\n{DELIVERY_TOOL}\n"), 1);
+    }
     if path == "akros.toml" {
         rendered = rendered.replace(
             "stack = \"rust-cli\"",

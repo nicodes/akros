@@ -95,22 +95,20 @@ Use `akros template mise.toml` to review tool versions before changing a pin. Ma
 
 ## Komizo delivery packets
 
-To delegate to a separately installed [Komizo client](https://github.com/nicodes/komizo) with packet support, set `KOMIZO_BIN` to its executable path. The client receives the packet arguments unchanged. A client failure stops the command. Leave the variable unset for the bundled compatibility implementation.
+Godot game and React Native scaffolds declare the [Komizo client](https://github.com/nicodes/komizo#build-and-verify-a-packet) for delivery. Commit the Mise lock entry with the release URL, checksum, and GitHub attestation requirement. Run `mise run setup` to install Komizo alongside the project's other tools. For an existing project, add the following entry under `[tools]` and run `mise lock github:nicodes/komizo`.
 
-Build the application's outputs first. `akros packet build` takes a committed TOML manifest and a fresh output directory. Set `version = 1`, `application` to the committed native Komizo declaration, and `renderer` to a released `tag`, `source` commit, and `sha256` table keyed by `x86_64` or `arm64`. Akros verifies the renderer's checksum and release attestation on Linux.
-
-In `files`, map `static/<name>.tar.gz` to an exported directory and `images/<name>.oci.tar` to an OCI archive. Map each name to its registry path in `repositories`. Give each static member a `static_limits` entry with `max_bytes`, `max_file_bytes`, and `max_files`. The packet carries the native release descriptor and an inventory covering every payload and the renderer identity.
-
-For stateful delivery, set `stateful_contract_source` to a committed TOML declaration. Each migration includes its repository-relative `source_path` and SHA-256. Akros checks the declaration and migration bytes against the exact commit and adds that commit to the packet contract. When the packet also names an existing generated `stateful_contract` JSON file, both representations must produce the same contract.
-
-Serving metadata may point to a committed file. If the build emits the serving JSON, Akros requires a tracked CSP template containing `__APP_SCRIPT_HASHES__`. It expands that placeholder from the packaged HTML and compares the entire generated serving policy with the result.
-
-```sh
-akros packet build deploy/packet.toml .artifacts/delivery
-akros packet verify .artifacts/delivery "$(git rev-parse HEAD)"
+```toml
+"github:nicodes/komizo" = { version = "v0.7.0", os = ["linux", "macos"], matching = "komizo_", bin = "komizo" }
 ```
 
-`verify` checks packet contents and source binding locally. The deployment workflow verifies the inventory's attestation before publication.
+Build the application's outputs before building a packet. Komizo reads the committed packet manifest, verifies the declared renderer on Linux, and writes the release descriptor and closed inventory to a fresh directory.
+
+```sh
+komizo packet build deploy/packet.toml .artifacts/delivery
+komizo packet verify .artifacts/delivery "$(git rev-parse HEAD)"
+```
+
+`akros packet` forwards the same arguments to `komizo` on `PATH`. Set `KOMIZO_BIN` to select an explicit executable. The client checks packet contents and source binding locally during verification. The deployment workflow verifies the inventory's attestation before publication.
 
 `akros check` accepts the delivery workflows from either `nicodes/komizo-actions/.github/workflows/` or `nicodes/komizo/.github/workflows/` while applications move between them, each pinned to a full commit SHA that also appears as `komizo-ref`. Use the location your host operator has admitted. The scaffolds do not name either one. A workflow triggered only by `workflow_call` is a published reusable workflow. It may read its named `workflow_call` secrets and check out its own named repository at a revision passed in as an input, and every other rule still applies.
 
