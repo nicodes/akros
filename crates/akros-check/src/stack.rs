@@ -38,8 +38,8 @@ fn exact(value: Option<&Value>, expected: &str) -> bool {
     value.is_some_and(|v| versions(v) == [expected])
 }
 
-pub(super) fn validate(stack: Stack, mise: &Value, lock: &Value) -> Result<Vec<String>, String> {
-    let (source, keys) = expected(stack);
+pub(super) fn validate(config: &Config, mise: &Value, lock: &Value) -> Result<Vec<String>, String> {
+    let (source, keys) = expected(config.stack);
     let defaults: Value = toml::from_str(source).map_err(|e| e.to_string())?;
     for &key in keys {
         let pin = versions(&defaults["tools"][key])[0];
@@ -76,7 +76,25 @@ pub(super) fn validate(stack: Stack, mise: &Value, lock: &Value) -> Result<Vec<S
     {
         return Err("Use only a description and run = \"akros stack test\" for tasks.test".into());
     }
-    groups(tasks)
+    let groups = groups(tasks)?;
+    let Some(order) = &config.test_order else {
+        return Ok(groups);
+    };
+    let mut remaining = std::collections::BTreeSet::from_iter(groups.iter());
+    for name in order.first.iter().chain(&order.last) {
+        if !remaining.remove(name) {
+            return Err(format!(
+                "Unknown or repeated test group in test_order: {name}"
+            ));
+        }
+    }
+    Ok(order
+        .first
+        .iter()
+        .chain(groups.iter().filter(|name| remaining.contains(*name)))
+        .chain(&order.last)
+        .cloned()
+        .collect())
 }
 
 fn groups(tasks: &Table) -> Result<Vec<String>, String> {
@@ -108,5 +126,5 @@ pub fn test_plan(root: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>>
     }
     let mise = read_toml(root, "mise.toml")?;
     let lock = read_toml(root, "mise.lock")?;
-    Ok(validate(config.stack, &mise, &lock)?)
+    Ok(validate(&config, &mise, &lock)?)
 }

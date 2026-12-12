@@ -52,7 +52,7 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
     if check.config.stack_version.is_some() {
         let validation = read_toml(check.root, LOCK_PATH)
             .map_err(|err| err.to_string())
-            .and_then(|lock| crate::stack::validate(check.config.stack, &mise, &lock));
+            .and_then(|lock| crate::stack::validate(&check.config, &mise, &lock));
         if let Err(error) = validation {
             check.report_required(Rule::Mise, MISE_PATH, 1, error);
         }

@@ -864,3 +864,65 @@ fn managed_stack_requires_its_caller_and_includes_optional_groups() {
     repo.write("mise.toml", managed.replace("test:security", "test:other"));
     assert!(akros_check::test_plan(&repo.0).is_err());
 }
+
+#[test]
+fn managed_groups_allow_explicit_endpoints_without_omitting_other_tasks() {
+    let repo = Repository::new();
+    let config = "version = 1\nstack = 'rust-cli'\nstack_version = 1\n[test_order]\n";
+    let tasks = MISE
+        .replace(
+            "depends = [\"test:lint\", \"test:unit\", \"test:security\"]",
+            "run = 'akros stack test'",
+        )
+        .replace("[tools]", "[tools]\nrust = '1.94.0'");
+    repo.write(
+        "mise.toml",
+        format!(
+            "{tasks}\n[tasks.'test:extra']\nrun = 'extra'\n[tasks.'test:more']\nrun = 'more'\n"
+        ),
+    );
+    repo.write(
+        "mise.lock",
+        format!("{LOCK}\n[[tools.rust]]\nversion = '1.94.0'\n"),
+    );
+    let write = |order: &str| repo.write("akros.toml", format!("{config}{order}\n"));
+    write("first = ['test:more', 'test:extra']\nlast = ['test:security', 'test:lint']");
+    assert_eq!(
+        akros_check::test_plan(&repo.0).unwrap(),
+        [
+            "test:more",
+            "test:extra",
+            "test:unit",
+            "test:security",
+            "test:lint"
+        ]
+    );
+    write("first = ['test:unit']");
+    assert_eq!(
+        akros_check::test_plan(&repo.0).unwrap(),
+        [
+            "test:unit",
+            "test:lint",
+            "test:security",
+            "test:extra",
+            "test:more"
+        ]
+    );
+    for order in [
+        "first = ['test:absent']",
+        "last = ['test:unit','test:unit']",
+        "first = ['test:lint']\nlast = ['test:lint']",
+        "first = ['setup']",
+    ] {
+        write(order);
+        assert!(akros_check::test_plan(&repo.0).is_err());
+        assert!(
+            repo.findings()
+                .iter()
+                .any(|f| f.severity == Severity::Error && f.message.contains("test_order"))
+        );
+    }
+    assert!(
+        akros_config::Config::parse("version = 1\nstack = 'rust-cli'\n[test_order]\n").is_err()
+    );
+}
