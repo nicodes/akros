@@ -169,10 +169,8 @@ fn stack(action: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
     for test in tests {
         if action == "plan" {
             println!("mise run {test}");
-        } else if !std::process::Command::new("mise")
+        } else if !runtime::stack_task(&test)
             .current_dir(&root)
-            .args(["run", &test])
-            .env("AKROS_RUNNING_TESTS", "1")
             .status()?
             .success()
         {

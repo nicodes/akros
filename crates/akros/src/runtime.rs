@@ -186,9 +186,34 @@ fn delegate(mut command: Command) -> Option<ExitCode> {
     }
 }
 
+pub(super) fn stack_task(task: &str) -> Command {
+    let mut command = Command::new("mise");
+    // Each task starts a fresh dispatch through the installed launcher.
+    command
+        .args(["run", task])
+        .env_remove("AKROS_DELEGATED")
+        .env("AKROS_RUNNING_TESTS", "1");
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_tasks_reset_dispatch_but_keep_the_recursion_guard() {
+        let command = stack_task("test:lint");
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "AKROS_DELEGATED" && value.is_none())
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "AKROS_RUNNING_TESTS" && value == Some("1".as_ref()))
+        );
+    }
 
     #[test]
     fn a_development_override_uses_the_local_build_or_an_explicit_release() {
