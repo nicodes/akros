@@ -1,6 +1,7 @@
 use crate::{Finding, Severity, check_loaded, stack, tasks};
 use akros_config::{CONFIG_PATH, Config, Pin};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Describe the repository with the running Akros version, without bootstrapping any tools.
@@ -110,34 +111,50 @@ fn diagnostic(path: &str, message: &str, fix: &str) -> Value {
 }
 
 fn tools(config: Option<&Config>, inputs: &tasks::Inputs) -> Map<String, Value> {
-    let selected = config.map_or(&[][..], |config| stack::expected(config.stack).1);
+    let expected = config.map(stack::expected).unwrap_or_default();
+    let selected = config.map_or(&[][..], |config| config.stack.sdk_tools());
     let mise = inputs.mise.as_ref().ok();
     let lock = inputs.lock.as_ref().ok();
     let mut output = Map::new();
-    for name in ["github:nicodes/akros", "github:nicodes/komizo"]
+    let managed_engine =
+        config.is_some_and(|config| config.managed_sdk_tools().any(|sdk| sdk == stack::ENGINE));
+    let names: BTreeSet<_> = ["github:nicodes/akros", "github:nicodes/komizo"]
         .into_iter()
         .chain(selected.iter().copied())
-    {
+        .chain(expected.keys().map(String::as_str))
+        .collect();
+    for name in names {
         let declared = mise
             .and_then(|mise| mise.get("tools"))
             .and_then(|tools| tools.get(name));
         let locked = lock
             .and_then(|lock| lock.get("tools"))
             .and_then(|tools| tools.get(name));
+        let mut pin = expected.get(name).map(String::as_str);
         if name == stack::ENGINE
-            && declared.is_none()
+            && (managed_engine || (pin.is_none() && declared.is_none()))
+            && !expected.contains_key("godot")
             && let Some(version) = mise
                 .and_then(|mise| mise.get("env"))
                 .and_then(|env| env.get("GODOT_VERSION"))
                 .and_then(toml::Value::as_str)
         {
+            let env_pin = pin.map(|pin| pin.trim_end_matches("-stable"));
             output.insert(
                 "godot".into(),
                 json!({
-                    "source": "mise.toml:env.GODOT_VERSION", "declared": [version]
+                    "source": "mise.toml:env.GODOT_VERSION",
+                    "declared": [version],
+                    "locked": [],
+                    "expected": env_pin.into_iter().collect::<Vec<_>>(),
+                    "platforms": []
                 }),
             );
-        } else if declared.is_some() || locked.is_some() {
+            if declared.is_none() {
+                pin = None;
+            }
+        }
+        if declared.is_some() || locked.is_some() || pin.is_some() {
             let platforms = locked
                 .and_then(toml::Value::as_array)
                 .into_iter()
@@ -145,13 +162,14 @@ fn tools(config: Option<&Config>, inputs: &tasks::Inputs) -> Map<String, Value> 
                 .filter_map(toml::Value::as_table)
                 .flat_map(|entry| entry.keys())
                 .filter_map(|key| key.strip_prefix("platforms."))
-                .collect::<std::collections::BTreeSet<_>>();
+                .collect::<BTreeSet<_>>();
             output.insert(
                 name.into(),
                 json!({
                     "source": "mise.toml:tools",
                     "declared": declared.map(tasks::versions).unwrap_or_default(),
                     "locked": locked.map(tasks::versions).unwrap_or_default(),
+                    "expected": pin.into_iter().collect::<Vec<_>>(),
                     "platforms": platforms
                 }),
             );

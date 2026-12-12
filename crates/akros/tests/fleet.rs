@@ -1,0 +1,194 @@
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let result = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.org",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result.stderr);
+    String::from_utf8(result.stdout).unwrap().trim().to_string()
+}
+
+fn project(parent: &Path, name: &str) -> PathBuf {
+    let root = parent.join(name);
+    fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "-q"]);
+    fs::write(root.join("akros.toml"), "version=1\nstack='rust-cli'\n").unwrap();
+    fs::write(
+        root.join("mise.toml"),
+        "[tools]\npython = '3.12.1' # retained\n[tasks.test]\nrun='exit 91'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("mise.lock"),
+        "[[tools.python]]\nversion='3.12.1'\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join(".akros")).unwrap();
+    fs::write(root.join(".akros/action.yml"),"runs:\n  using: composite\n  steps:\n    - uses: nicodes/akros/actions/app@0123456789abcdef0123456789abcdef01234567  # v0.0.1\n").unwrap();
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-qm", "fixture"]);
+    root
+}
+
+fn run(root: &Path, args: &[&str], ok: bool) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_akros"))
+        .arg("fleet")
+        .args(args)
+        .current_dir(root)
+        .env("AKROS_CACHE", root.join("cache"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.success(),
+        ok,
+        "stdout {} stderr {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!root.join("cache").exists());
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn fleet_discovers_git_boundaries_and_rejects_ambiguous_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let app = project(root, "team/b");
+    project(&app, "nested");
+    project(root, "a");
+    project(root, ".hidden");
+    let inspect = run(root, &["inspect", "--format", "json"], true);
+    assert_eq!(inspect["summary"]["total"], 2);
+    assert_eq!(inspect["projects"][0]["path"], "a");
+    assert_eq!(inspect["projects"][1]["path"], "team/b");
+    // This fixture deliberately omits required tasks and workflows.
+    assert_eq!(run(root, &["drift"], false)["summary"]["invalid"], 2);
+    let select = |content: &str, ok| {
+        fs::write(root.join("policy"), format!("version=1\n{content}")).unwrap();
+        run(root, &["inspect", "--inventory", "policy"], ok)
+    };
+    assert_eq!(select("exclude=['team']", true)["summary"]["total"], 1);
+    assert_eq!(select("projects=['z','a']", false)["summary"]["blocked"], 1);
+    for source in [
+        "projects=['../outside']",
+        "projects=['a','a']",
+        "projects=['a']\nexclude=['a']",
+        "projects=[]",
+        "assignments.a=['missing']",
+        "assignments.a=['p','q']\nprofiles.p.node='1.0.0'\nprofiles.q.node='2.0.0'",
+    ] {
+        assert!(select(source, false)["error"].is_string());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&app, root.join("alias")).unwrap();
+        assert_eq!(select("projects=['alias']", false)["summary"]["blocked"], 1);
+    }
+}
+
+#[test]
+fn fleet_preflights_all_projects_and_only_applies_the_reviewed_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let a = project(root, "a");
+    let b = project(root, "b");
+    let inventory = "version=1\nprojects=['a','b']\n[profiles.web]\npython='3.13.1'\n[assignments]\na=['web']\nb=['web']\n";
+    fs::write(root.join("local.toml"), inventory).unwrap();
+    let preview = || {
+        run(
+            root,
+            &["upgrade", "plan", "--inventory", "local.toml"],
+            true,
+        )
+    };
+    let plan = preview();
+    assert_eq!(plan["summary"]["drift"], 2);
+    assert_eq!(
+        plan["projects"][0]["edits"]["next_argv"],
+        json!(["mise", "lock", "python"])
+    );
+    let save = |v: &Value| fs::write(root.join("plan.json"), v.to_string()).unwrap();
+    let apply = |ok| {
+        run(
+            root,
+            &[
+                "upgrade",
+                "apply",
+                "--inventory",
+                "local.toml",
+                "--plan",
+                "plan.json",
+            ],
+            ok,
+        )
+    };
+    let mut forged = plan.clone();
+    forged["projects"][0]["targets"]["python"] = json!("0.0.0");
+    save(&forged);
+    apply(false);
+    save(&plan);
+    let lock = b.join("mise.lock");
+    let original = fs::read(&lock).unwrap();
+    fs::write(&lock, "# changed").unwrap();
+    apply(false);
+    assert!(
+        fs::read_to_string(a.join("mise.toml"))
+            .unwrap()
+            .contains("3.12.1")
+    );
+    fs::write(&lock, original).unwrap();
+    assert_eq!(apply(true)["written"], json!(["a", "b"]));
+    apply(false);
+    for p in [a, b] {
+        assert_eq!(
+            fs::read_to_string(p.join("mise.toml")).unwrap(),
+            "[tools]\npython = '3.13.1' # retained\n[tasks.test]\nrun='exit 91'\n"
+        );
+        fs::write(p.join("mise.lock"), "[[tools.python]]\nversion='3.13.1'\n").unwrap();
+    }
+    let again = preview();
+    assert_eq!(again["summary"]["drift"], 0);
+    assert_eq!(again["projects"][0]["managed_inputs_match_head"], false);
+    save(&again);
+    assert_eq!(apply(true)["written"], json!([]));
+}
+
+#[test]
+fn fleet_evidence_is_scoped_to_each_observed_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let app = project(root, "app");
+    let sha = git(&app, &["rev-parse", "HEAD"]);
+    let data = json!({"version":1,"projects":{"app":{
+        "ci":{"source":sha,"reference":"run-1","passed":true},
+        "deployment":{"source":"another","reference":"run-2","passed":true},
+        "live":{"source":sha,"reference":"run-3","passed":false}
+    }}});
+    fs::write(root.join("results.json"), data.to_string()).unwrap();
+    let result = run(root, &["inspect", "--evidence", "results.json"], true);
+    let app = &result["projects"][0];
+    assert_eq!(app["managed_inputs_match_head"], true);
+    for (name, state) in [
+        ("ci", "passed"),
+        ("deployment", "stale"),
+        ("live", "failed"),
+        ("authenticated", "unknown"),
+    ] {
+        assert_eq!(app["verification"][name]["state"], state);
+    }
+}

@@ -1,9 +1,10 @@
 use crate::tasks::versions;
-use akros_config::{Config, Stack, read_toml};
+use akros_config::{Config, Sdk, read_toml};
+use std::collections::BTreeMap;
 use std::path::Path;
 use toml::{Table, Value};
 
-pub(super) const ENGINE: &str = "github:godotengine/godot";
+pub(super) const ENGINE: &str = Sdk::Godot.tool();
 const TESTS: &[&str] = &[
     "test:lint",
     "test:unit",
@@ -13,42 +14,36 @@ const TESTS: &[&str] = &[
     "test:e2e",
 ];
 
-pub(super) fn expected(stack: Stack) -> (&'static str, &'static [&'static str]) {
-    match stack {
-        Stack::GodotGame | Stack::GodotAddon => (
-            include_str!("../../../templates/godot-game/mise.toml"),
-            &[ENGINE],
-        ),
-        Stack::RustCli => (
-            include_str!("../../../templates/rust-cli/mise.toml"),
-            &["rust"],
-        ),
-        Stack::ReactNative => (
-            include_str!("../../../templates/react-native/mise.toml"),
-            &["node", "bun"],
-        ),
-        Stack::GithubActions => (
-            include_str!("../../../templates/github-actions/mise.toml"),
-            &["actionlint"],
-        ),
+pub(super) fn expected(config: &Config) -> BTreeMap<String, String> {
+    let mut requirements = config.tool_versions.clone();
+    for key in config.managed_sdk_tools() {
+        let source = match key {
+            ENGINE => include_str!("../../../templates/godot-game/mise.toml"),
+            "rust" => include_str!("../../../templates/rust-cli/mise.toml"),
+            "node" | "bun" => include_str!("../../../templates/react-native/mise.toml"),
+            "actionlint" => include_str!("../../../templates/github-actions/mise.toml"),
+            _ => unreachable!("unsupported managed SDK {key}"),
+        };
+        let template: Value = toml::from_str(source).expect("embedded Mise template is valid TOML");
+        let pin = versions(&template["tools"][key])[0];
+        requirements.insert(key.to_owned(), pin.to_owned());
     }
+    requirements
 }
 
 fn exact(value: Option<&Value>, expected: &str) -> bool {
     value.is_some_and(|v| versions(v) == [expected])
 }
 
-pub(super) fn validate(config: &Config, mise: &Value, lock: &Value) -> Result<Vec<String>, String> {
-    let (source, keys) = expected(config.stack);
-    let defaults: Value = toml::from_str(source).map_err(|e| e.to_string())?;
-    for &key in keys {
-        let pin = versions(&defaults["tools"][key])[0];
-        let tool = mise.get("tools").and_then(|v| v.get(key));
-        if key == ENGINE {
+pub(super) fn tool_mismatches(config: &Config, mise: &Value, lock: Option<&Value>) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    for (key, pin) in expected(config) {
+        let tool = mise.get("tools").and_then(|v| v.get(&key));
+        if key == ENGINE && config.managed_sdk_tools().any(|sdk| sdk == ENGINE) {
             let version = pin.trim_end_matches("-stable");
             let env = mise.get("env").and_then(|v| v.get("GODOT_VERSION"));
             if (env.is_some() || tool.is_none()) && env.and_then(Value::as_str) != Some(version) {
-                return Err(format!(
+                mismatches.push(format!(
                     "Set GODOT_VERSION to {version} or install {key} {pin}"
                 ));
             }
@@ -56,11 +51,17 @@ pub(super) fn validate(config: &Config, mise: &Value, lock: &Value) -> Result<Ve
                 continue;
             }
         }
-        let locked = lock.get("tools").and_then(|v| v.get(key));
-        if !exact(tool, pin) || !exact(locked, pin) {
-            return Err(format!("Pin {key} to {pin} in mise.toml and mise.lock"));
+        let locked = lock
+            .and_then(|lock| lock.get("tools"))
+            .and_then(|v| v.get(&key));
+        if !exact(tool, &pin) || !exact(locked, &pin) {
+            mismatches.push(format!("Pin {key} to {pin} in mise.toml and mise.lock"));
         }
     }
+    mismatches
+}
+
+pub(super) fn plan(config: &Config, mise: &Value) -> Result<Vec<String>, String> {
     let tasks = mise
         .get("tasks")
         .and_then(Value::as_table)
@@ -126,5 +127,9 @@ pub fn test_plan(root: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>>
     }
     let mise = read_toml(root, "mise.toml")?;
     let lock = read_toml(root, "mise.lock")?;
-    Ok(validate(&config, &mise, &lock)?)
+    let mismatches = tool_mismatches(&config, &mise, Some(&lock));
+    if !mismatches.is_empty() {
+        return Err(mismatches.join("\n").into());
+    }
+    Ok(plan(&config, &mise)?)
 }

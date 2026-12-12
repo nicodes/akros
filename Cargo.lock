@@ -36,6 +36,8 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "toml",
+ "toml_edit",
  "windows-sys",
  "zip",
 ]

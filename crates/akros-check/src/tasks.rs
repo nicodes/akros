@@ -95,14 +95,19 @@ pub(super) fn check(
 }
 
 fn managed_plan(check: &mut Check<'_>, inputs: &Inputs, mise: &Value) -> Option<Vec<String>> {
+    let mismatches = crate::stack::tool_mismatches(check.config, mise, inputs.lock.as_ref().ok());
+    let tools_match = mismatches.is_empty();
+    for mismatch in mismatches {
+        check.report_required(Rule::Mise, MISE_PATH, 1, mismatch);
+    }
     check.config.stack_version?;
     let validation = inputs
         .lock
         .as_ref()
         .map_err(ToString::to_string)
-        .and_then(|lock| crate::stack::validate(check.config, mise, lock));
+        .and_then(|_| crate::stack::plan(check.config, mise));
     match validation {
-        Ok(plan) => Some(plan),
+        Ok(plan) => tools_match.then_some(plan),
         Err(error) => {
             check.report_required(Rule::Mise, MISE_PATH, 1, error);
             None
