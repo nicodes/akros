@@ -800,3 +800,67 @@ fn r_check_requires_verification_the_robot_can_dispatch_after_deploy() {
             .any(|finding| finding.rule == Rule::Structure)
     );
 }
+
+#[test]
+fn managed_stack_rejects_coordinated_sdk_and_lock_drift() {
+    let repo = Repository::new();
+    repo.write(
+        "akros.toml",
+        "version = 1\nstack = \"rust-cli\"\nstack_version = 1\n",
+    );
+    let tasks = MISE.replace(
+        "depends = [\"test:lint\", \"test:unit\", \"test:security\"]",
+        "run = \"akros stack test\"",
+    );
+    for version in ["1.94.0", "1.93.0"] {
+        repo.write(
+            "mise.toml",
+            tasks.replace("[tools]", &format!("[tools]\nrust = \"{version}\"")),
+        );
+        repo.write(
+            "mise.lock",
+            format!("{LOCK}\n[[tools.rust]]\nversion = \"{version}\"\n"),
+        );
+        let findings = repo.findings();
+        if version == "1.94.0" {
+            assert!(findings.is_empty(), "{findings:#?}");
+            assert_eq!(
+                akros_check::test_plan(&repo.0).unwrap(),
+                ["test:lint", "test:unit", "test:security"]
+            );
+        } else {
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.severity == Severity::Error && f.message.contains("Pin rust"))
+            );
+            assert!(akros_check::test_plan(&repo.0).is_err());
+        }
+    }
+}
+
+#[test]
+fn managed_stack_requires_its_caller_and_includes_optional_groups() {
+    let repo = Repository::new();
+    repo.write(
+        "akros.toml",
+        "version = 1\nstack = \"godot-game\"\nstack_version = 1\n",
+    );
+    let tasks =
+        format!("{MISE}\n[env]\nGODOT_VERSION = '4.7.2'\n[tasks.'test:e2e']\nrun = 'run-suite'\n");
+    repo.write("mise.toml", &tasks);
+    assert!(akros_check::test_plan(&repo.0).is_err());
+    let managed = tasks.replace(
+        "depends = [\"test:lint\", \"test:unit\", \"test:security\"]",
+        "run = 'akros stack test'",
+    );
+    repo.write("mise.toml", &managed);
+    assert_eq!(
+        akros_check::test_plan(&repo.0).unwrap(),
+        ["test:lint", "test:unit", "test:security", "test:e2e"]
+    );
+    repo.write("mise.toml", managed.replace("4.7.2", "4.7.1"));
+    assert!(akros_check::test_plan(&repo.0).is_err());
+    repo.write("mise.toml", managed.replace("test:security", "test:other"));
+    assert!(akros_check::test_plan(&repo.0).is_err());
+}

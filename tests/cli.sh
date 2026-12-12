@@ -34,3 +34,16 @@ status=0
 status=0
 "$binary" init --from-cookbook --version v0.0.1 >/dev/null 2>&1 || status=$?
 [[ "$status" == 64 ]]
+
+# A selected packet client must receive each argument unchanged. Never retry a failed client.
+stub_dir=$(mktemp -d)
+trap 'rm -rf -- "$stub_dir"' EXIT
+cat > "$stub_dir/client" <<'CLIENT'
+#!/bin/sh
+printf '%s\n' "$@"
+exit 3
+CLIENT
+chmod +x "$stub_dir/client"
+status=0
+result=$(KOMIZO_BIN="$stub_dir/client" "$binary" packet verify "output dir" source 2>/dev/null) || status=$?
+[[ "$status" != 0 && "$result" == $'packet\nverify\noutput dir\nsource' ]]

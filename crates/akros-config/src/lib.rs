@@ -50,6 +50,7 @@ impl std::error::Error for Error {}
 pub struct Config {
     pub version: u32,
     pub stack: Stack,
+    pub stack_version: Option<u32>,
     #[serde(default)]
     pub merge: MergePolicy,
     #[serde(default)]
@@ -94,6 +95,12 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), Error> {
+        if self.stack_version.is_some_and(|v| v != 1) {
+            return Err(Error::new(
+                format!("{CONFIG_PATH}:stack_version"),
+                "expected stack version 1",
+            ));
+        }
         if self.version != 1 {
             return Err(Error::new(
                 format!("{CONFIG_PATH}:version"),

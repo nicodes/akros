@@ -49,6 +49,14 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
         );
     }
     check_tools(check, &mise);
+    if check.config.stack_version.is_some() {
+        let validation = read_toml(check.root, LOCK_PATH)
+            .map_err(|err| err.to_string())
+            .and_then(|lock| crate::stack::validate(check.config.stack, &mise, &lock));
+        if let Err(error) = validation {
+            check.report_required(Rule::Mise, MISE_PATH, 1, error);
+        }
+    }
     for path in paths {
         if ["mise-tasks/", ".mise/tasks/", ".config/mise/tasks/"]
             .iter()
@@ -118,6 +126,14 @@ fn check_tasks(check: &mut Check<'_>, tasks: &Table) {
         if !(name == "test" || name.starts_with("test:")) {
             continue;
         }
+        if check.config.stack_version.is_some() && dependencies.contains(&"test") {
+            check.report_required(
+                Rule::Tasks,
+                MISE_PATH,
+                1,
+                format!("{name} must not invoke the managed test task"),
+            );
+        }
         if dependencies.iter().any(|dependency| {
             *dependency == "build" || dependency.starts_with("build:") || *dependency == "setup"
         }) || commands.iter().any(|command| is_build_or_install(command))
@@ -131,6 +147,7 @@ fn check_tasks(check: &mut Check<'_>, tasks: &Table) {
             );
         }
         if name != "test"
+            && check.config.stack_version.is_none()
             && !matches!(name.as_str(), "test:integration" | "test:e2e")
             && !test_dependencies.contains(&name.as_str())
         {
@@ -296,7 +313,7 @@ fn check_tools(check: &mut Check<'_>, mise: &Value) {
     }
 }
 
-fn versions(value: &Value) -> Vec<&str> {
+pub(super) fn versions(value: &Value) -> Vec<&str> {
     match value {
         Value::Array(values) => values.iter().flat_map(versions).collect(),
         Value::Table(table) => table.get("version").map_or_else(Vec::new, versions),

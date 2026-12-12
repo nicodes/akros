@@ -91,7 +91,12 @@ pub(super) fn template(path: &OsStr) -> Result<()> {
         .ok_or("No akros.toml found in this directory or its parents")?;
     let config = Config::load(root)?;
     let pin = Pin::load(root)?;
-    print!("{}", akros_init::template(config.stack, path, &pin)?);
+    let render = if config.stack_version.is_some() {
+        akros_init::managed_template
+    } else {
+        akros_init::template
+    };
+    print!("{}", render(config.stack, path, &pin)?);
     Ok(())
 }
 
