@@ -12,6 +12,7 @@ const AKROS_PATTERN: &str = "nicodes/akros*";
 const RETIRED_REFERENCES: &[&str] = &[
     concat!("nicodes", "/tools"),
     concat!("nicodes", "/cookbook"),
+    concat!("nicodes", "/komizo-actions"),
     "cookbook_ref",
     "tools_ref",
     "COOKBOOK_ROOT",

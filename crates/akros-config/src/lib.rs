@@ -50,6 +50,7 @@ impl std::error::Error for Error {}
 pub struct Config {
     pub version: u32,
     pub stack: Stack,
+    pub delivery: Option<Delivery>,
     pub stack_version: Option<u32>,
     pub test_order: Option<TestOrder>,
     #[serde(default)]
@@ -91,7 +92,12 @@ impl Config {
                 && exemption
                     .path
                     .strip_prefix(".github/workflows/")
-                    .is_some_and(|name| config.stack.required_workflows().contains(&name));
+                    .is_some_and(|name| {
+                        config
+                            .stack
+                            .required_workflows(config.delivery)
+                            .contains(&name)
+                    });
             if !exists && !missing_workflow {
                 return Err(Error::new(
                     location,
@@ -103,6 +109,12 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), Error> {
+        if self.delivery.is_some() && !self.stack.supports_delivery() {
+            return Err(Error::new(
+                format!("{CONFIG_PATH}:delivery"),
+                "Komizo delivery requires godot-game or react-native",
+            ));
+        }
         if self.stack_version.is_some_and(|v| v != 1) {
             return Err(Error::new(
                 format!("{CONFIG_PATH}:stack_version"),
@@ -171,7 +183,17 @@ pub enum Stack {
     GithubActions,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Delivery {
+    Komizo,
+}
+
 impl Stack {
+    pub fn supports_delivery(self) -> bool {
+        matches!(self, Self::GodotGame | Self::ReactNative)
+    }
+
     pub fn parse(name: &str) -> Option<Self> {
         [
             Self::RustCli,
@@ -194,11 +216,12 @@ impl Stack {
         }
     }
 
-    pub fn required_workflows(self) -> &'static [&'static str] {
+    pub fn required_workflows(self, delivery: Option<Delivery>) -> &'static [&'static str] {
         match self {
             Self::RustCli | Self::GodotAddon | Self::GithubActions => {
                 &["ci.yml", "release.yml", "merge.yml"]
             }
+            Self::GodotGame | Self::ReactNative if delivery.is_none() => &["ci.yml", "merge.yml"],
             Self::GodotGame | Self::ReactNative => {
                 &["ci.yml", "deploy.yml", "ops.yml", "merge.yml"]
             }

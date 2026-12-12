@@ -18,14 +18,13 @@ use std::process::ExitCode;
 const HELP: &str = "Usage: akros <command>
 
 Commands:
-  stack     Preview or run managed tests with plan or test
-  check     Check the current repository
+  stack     Preview managed tests with plan [--format json] or run them with test
+  check     Check the current repository [--format json|github]
   clean     Remove declared generated outputs
-  init      Scaffold an app with --stack <stack>
+  init      Scaffold an app with --stack <stack> [--with-komizo]
   template  Display a current stack template
   merge     Check or reconcile dependency updates
   package   Archive a built application
-  packet    Prepare or verify a Komizo delivery packet
   release   Plan, verify, or publish an application release
   godot     Validate native Godot tests and select suites for a shard
   runtime-inputs  Prepare application runtime files from a manifest
@@ -39,7 +38,24 @@ fn main() -> ExitCode {
     }
     match arguments.as_slice() {
         [command, action] if command == "stack" => {
-            return enrollment::finish(stack(action));
+            return enrollment::finish(stack(action, false));
+        }
+        [command, action, format, value]
+            if command == "stack"
+                && action == "plan"
+                && format == "--format"
+                && value == "json" =>
+        {
+            return match stack(action, true) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"version": 1, "ok": false, "error": error.to_string()})
+                    );
+                    ExitCode::FAILURE
+                }
+            };
         }
         [command, manifest] if command == "runtime-inputs" => {
             return enrollment::finish(runtime_inputs::run(manifest));
@@ -55,9 +71,6 @@ fn main() -> ExitCode {
         }
         [command, rest @ ..] if command == "package" => {
             return enrollment::finish(publication::package(rest));
-        }
-        [command, rest @ ..] if command == "packet" => {
-            return enrollment::finish(delivery(rest));
         }
         [command, rest @ ..] if command == "release" => {
             return enrollment::finish(publication::release(rest));
@@ -93,11 +106,11 @@ fn main() -> ExitCode {
 
 fn check_options(arguments: &[OsString]) -> ExitCode {
     let options = clap::Command::new("akros check")
-        .about("Check the current repository")
+        .about("Check the current repository [--format json|github]")
         .arg(
             clap::Arg::new("format")
                 .long("format")
-                .value_parser(["github"]),
+                .value_parser(["github", "json"]),
         )
         .arg(
             clap::Arg::new("explain")
@@ -121,10 +134,10 @@ fn check_options(arguments: &[OsString]) -> ExitCode {
         eprintln!("error: unknown check rule {rule}");
         return ExitCode::from(64);
     }
-    check(options.contains_id("format"))
+    check(options.get_one::<String>("format").map(String::as_str))
 }
 
-fn check(github: bool) -> ExitCode {
+fn check(format: Option<&str>) -> ExitCode {
     let findings = env::current_dir()
         .map_err(|error| error.to_string())
         .and_then(|path| {
@@ -134,18 +147,40 @@ fn check(github: bool) -> ExitCode {
         });
     match findings {
         Ok(findings) => {
-            for finding in &findings {
-                if github {
-                    println!("{}", finding.annotation());
-                } else {
-                    println!("{finding}");
+            let failed = findings
+                .iter()
+                .any(|f| f.severity == akros_check::Severity::Error);
+            if format == Some("json") {
+                let rows: Vec<_> = findings
+                    .iter()
+                    .map(|f| {
+                        serde_json::json!({
+                            "rule": f.rule.id(), "severity": f.severity.as_str(), "path": f.path,
+                            "line": f.line, "message": f.message, "fix": f.fix()
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::json!({"version": 1, "ok": !failed, "findings": rows})
+                );
+            } else {
+                for finding in &findings {
+                    if format == Some("github") {
+                        println!("{}", finding.annotation());
+                    } else {
+                        println!("{finding}");
+                    }
                 }
             }
-            ExitCode::from(u8::from(
-                findings
-                    .iter()
-                    .any(|finding| finding.severity == akros_check::Severity::Error),
-            ))
+            ExitCode::from(u8::from(failed))
+        }
+        Err(error) if format == Some("json") => {
+            println!(
+                "{}",
+                serde_json::json!({"version": 1, "ok": false, "error": error, "findings": []})
+            );
+            ExitCode::FAILURE
         }
         Err(error) => {
             eprintln!("error: {error}");
@@ -154,14 +189,25 @@ fn check(github: bool) -> ExitCode {
     }
 }
 
-fn stack(action: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+fn stack(action: &OsStr, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     if action != "plan" && action != "test" {
-        return Err("Usage: akros stack plan | test".into());
+        return Err("Usage: akros stack plan [--format json] | test".into());
     }
     let root = akros_check::find_root(&env::current_dir()?)
         .ok_or("Missing akros.toml")?
         .to_owned();
     let tests = akros_check::test_plan(&root)?;
+    if json {
+        let config = akros_config::Config::load(&root)?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "version": 1, "ok": true, "stack": config.stack.as_str(), "stack_version": config.stack_version,
+                "delivery": config.delivery.map(|_| "komizo"), "tasks": tests
+            })
+        );
+        return Ok(());
+    }
     if action == "test" && env::var_os("AKROS_RUNNING_TESTS").is_some() {
         return Err("Recursive stack test invocation".into());
     }
@@ -175,20 +221,6 @@ fn stack(action: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err(format!("{test} failed").into());
         }
-    }
-    Ok(())
-}
-
-fn delivery(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
-    let configured = env::var_os("KOMIZO_BIN");
-    let client = configured.as_deref().unwrap_or(OsStr::new("komizo"));
-    let status = std::process::Command::new(client)
-        .arg("packet")
-        .args(args)
-        .status()
-        .map_err(|error| format!("Could not start Komizo packet client {client:?}: {error}"))?;
-    if !status.success() {
-        return Err(format!("Komizo packet command failed with {status}").into());
     }
     Ok(())
 }

@@ -18,7 +18,7 @@ fn r_check_config_defaults_and_optional_policy() {
     assert_eq!(actions.stack, Stack::GithubActions);
     assert_eq!(actions.stack.as_str(), "github-actions");
     assert_eq!(
-        actions.stack.required_workflows(),
+        actions.stack.required_workflows(actions.delivery),
         ["ci.yml", "release.yml", "merge.yml"]
     );
 
@@ -35,6 +35,14 @@ fn r_check_config_defaults_and_optional_policy() {
 #[test]
 fn r_check_config_refuses_invalid_schema_and_policy() {
     let cases = [
+        (
+            "version = 1\nstack = 'rust-cli'\ndelivery = 'komizo'",
+            "delivery",
+        ),
+        (
+            "version = 1\nstack = 'godot-game'\ndelivery = 'unknown'",
+            "delivery",
+        ),
         ("stack = 'rust-cli'", "version"),
         ("version = 2\nstack = 'rust-cli'", "version"),
         ("version = 1\nstack = 'desktop'", "stack"),
