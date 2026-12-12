@@ -43,6 +43,8 @@ Findings include a rule, file and line, and a fix. Run `akros check --explain <r
 
 Use `[[check.allow]]` with the exemptible rule, repository-relative path, and reason. A `job` or `task` field narrows a workflow or Mise exemption. For an intentionally unmanaged vendor or fixture lockfile, give `C-DEPS-PATHS` an explicit file or directory exemption. Invalid workflow YAML, write access in pull request jobs, and Mise task auto-installation are enforced regardless of exemptions.
 
+`C-SHA` accepts full, lowercase 40-character commit SHAs for remote actions. GitHub-owned actions under `actions/` or `github/` can also use a major tag such as `v4`.
+
 Run a headless Godot test with a deadline and an exact success marker. Akros fails the test if Godot reports an engine error, even if the process exits successfully. Set `GODOT_BIN` to use a specific editor binary.
 
 ```sh

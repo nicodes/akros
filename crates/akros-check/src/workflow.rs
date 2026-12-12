@@ -577,13 +577,11 @@ fn check_use(check: &mut Check<'_>, path: &str, reference: &str) {
         return;
     }
     let valid = reference.rsplit_once('@').is_some_and(|(action, pin)| {
-        if action.starts_with("actions/") || action.starts_with("github/") {
-            pin.strip_prefix('v').is_some_and(|major| {
-                !major.is_empty() && major.bytes().all(|digit| digit.is_ascii_digit())
-            })
-        } else {
-            is_commit_sha(pin)
-        }
+        is_commit_sha(pin)
+            || ((action.starts_with("actions/") || action.starts_with("github/"))
+                && pin.strip_prefix('v').is_some_and(|major| {
+                    !major.is_empty() && major.bytes().all(|digit| digit.is_ascii_digit())
+                }))
     });
     if !valid {
         check.report(
