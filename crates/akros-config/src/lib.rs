@@ -51,10 +51,18 @@ pub struct Config {
     pub version: u32,
     pub stack: Stack,
     pub stack_version: Option<u32>,
+    pub test_order: Option<TestOrder>,
     #[serde(default)]
     pub merge: MergePolicy,
     #[serde(default)]
     pub check: CheckPolicy,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TestOrder {
+    pub first: Vec<String>,
+    pub last: Vec<String>,
 }
 
 impl Config {
@@ -99,6 +107,12 @@ impl Config {
             return Err(Error::new(
                 format!("{CONFIG_PATH}:stack_version"),
                 "expected stack version 1",
+            ));
+        }
+        if self.test_order.is_some() && self.stack_version.is_none() {
+            return Err(Error::new(
+                format!("{CONFIG_PATH}:test_order"),
+                "set stack_version = 1 to order managed test groups",
             ));
         }
         if self.version != 1 {
