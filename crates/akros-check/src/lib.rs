@@ -121,7 +121,7 @@ pub fn explain(id: &str) -> Option<&'static str> {
         ),
         (
             Rule::Sha,
-            "Pin remote actions by full commit SHA. Use major tags for GitHub-owned actions.",
+            "Pin remote actions by full commit SHA. GitHub-owned actions also accept major tags.",
         ),
         (
             Rule::Permissions,

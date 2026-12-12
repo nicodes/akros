@@ -260,6 +260,36 @@ fn repository_policy_reports_action_pins_and_the_whole_secrets_context() {
 }
 
 #[test]
+fn github_owned_actions_accept_immutable_pins_and_major_tags() {
+    let repo = Repository::new();
+    let path = ".github/actions/example/action.yml";
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    for (owner, reference, allowed) in [
+        ("actions", sha, true),
+        ("github", sha, true),
+        ("example", sha, true),
+        ("actions", "v4", true),
+        ("github", "v4", true),
+        ("actions", &sha[..39], false),
+        ("actions", "v4.0", false),
+        ("github", "main", false),
+        ("example", "v4", false),
+    ] {
+        repo.write(
+            path,
+            format!(
+                "runs:\n  using: composite\n  steps:\n    - uses: {owner}/example@{reference}\n"
+            ),
+        );
+        let rejected = repo
+            .findings()
+            .iter()
+            .any(|finding| finding.rule == Rule::Sha && finding.path == path);
+        assert_eq!(!rejected, allowed, "{owner}/example@{reference}");
+    }
+}
+
+#[test]
 fn repository_policy_preserves_hard_invariants_through_exemptions() {
     let repo = Repository::new();
     repo.write(
