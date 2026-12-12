@@ -44,7 +44,8 @@ pub(super) fn paths(root: &Path) -> Result<BTreeSet<String>, Box<dyn std::error:
 }
 
 pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
-    check_dependabot(check, paths);
+    let mise_locks = crate::mise_pypi::check(check, paths);
+    check_dependabot(check, paths, &mise_locks);
     for path in paths {
         if dockerfile(path) {
             check_dockerfile(check, path);
@@ -55,7 +56,11 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
     }
 }
 
-fn check_dependabot(check: &mut Check<'_>, paths: &BTreeSet<String>) {
+fn check_dependabot(
+    check: &mut Check<'_>,
+    paths: &BTreeSet<String>,
+    mise_locks: &BTreeSet<String>,
+) {
     let dependabot = match read_yaml(check.root, DEPENDABOT) {
         Ok(dependabot) => dependabot,
         Err(error) => {
@@ -78,7 +83,7 @@ fn check_dependabot(check: &mut Check<'_>, paths: &BTreeSet<String>) {
         );
         return;
     };
-    crate::dependency_paths::check(check, paths, updates, DEPENDABOT);
+    crate::dependency_paths::check(check, paths, mise_locks, updates, DEPENDABOT);
     let ecosystem = |name| {
         updates.iter().filter(move |entry| {
             entry.get("package-ecosystem").and_then(Value::as_str) == Some(name)

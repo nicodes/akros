@@ -2,6 +2,7 @@
 
 mod dependency_paths;
 mod documentation;
+mod mise_pypi;
 mod source;
 mod stack;
 mod tasks;
@@ -152,7 +153,7 @@ pub fn explain(id: &str) -> Option<&'static str> {
         (Rule::Parse, "Correct the workflow YAML syntax."),
         (
             Rule::DependabotPaths,
-            "Point each update at a manifest directory and give each lockfile one update owner.",
+            "Point each update at a manifest directory and give each lockfile one update owner. Regenerate Mise-owned locks with mise lock.",
         ),
         (
             Rule::Images,

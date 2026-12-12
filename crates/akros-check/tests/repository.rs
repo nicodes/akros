@@ -80,6 +80,118 @@ fn r_check_requires_bun_updates_for_nested_lockfiles() {
     assert!(repo.findings().is_empty());
 }
 
+const PYPI_DIR: &str = ".mise/locks/pipx-example-cli/1.2.3";
+const PYPI_UV_LOCK: &str = "version = 1\n";
+const PYPI_PROJECT: &str = r#"[project]
+name = "mise-pypi-tool-environment"
+version = "0.0.0"
+requires-python = ">=3.8"
+dependencies = ["example-cli==1.2.3"]
+"#;
+
+fn mise_pypi_repository() -> Repository {
+    use sha2::{Digest, Sha256};
+
+    let repo = Repository::new();
+    repo.write(
+        "mise.toml",
+        MISE.replace("[tools]", "[tools]\n\"pipx:example-cli\" = \"1.2.3\""),
+    );
+    let digest = format!("{:x}", Sha256::digest(PYPI_UV_LOCK));
+    repo.write(
+        "mise.lock",
+        format!(
+            r#"{LOCK}
+[[tools."pipx:example-cli"]]
+version = "1.2.3"
+backend = "pipx:example-cli"
+uv = {{ path = "{PYPI_DIR}", digest = "sha256:{digest}" }}
+"#
+        ),
+    );
+    repo.write(&format!("{PYPI_DIR}/pyproject.toml"), PYPI_PROJECT);
+    repo.write(&format!("{PYPI_DIR}/uv.lock"), PYPI_UV_LOCK);
+    repo
+}
+
+fn dependency_finding(repo: &Repository, message: &str) -> bool {
+    repo.findings()
+        .iter()
+        .any(|finding| finding.rule == Rule::DependabotPaths && finding.message.contains(message))
+}
+
+#[test]
+fn mise_pypi_lock_owns_only_its_verified_sidecar() {
+    let repo = mise_pypi_repository();
+    assert!(repo.findings().is_empty());
+    repo.write("project/uv.lock", PYPI_UV_LOCK);
+    repo.write("project/pyproject.toml", "[project]\nname = 'example'\n");
+    assert!(dependency_finding(&repo, "found 0"));
+    repo.write(
+        ".github/dependabot.yml",
+        format!("{DEPENDABOT}\n  - package-ecosystem: uv\n    directory: /project\n"),
+    );
+    assert!(repo.findings().is_empty());
+}
+
+#[test]
+fn mise_pypi_lock_reports_overlapping_dependabot_coverage() {
+    let repo = mise_pypi_repository();
+    repo.write(
+        ".github/dependabot.yml",
+        format!("{DEPENDABOT}\n  - package-ecosystem: uv\n    directories: [/.mise/locks/**]\n"),
+    );
+    assert!(dependency_finding(&repo, "Mise owns this lockfile"));
+}
+
+#[test]
+fn mise_pypi_lock_reports_tampered_or_missing_sidecar() {
+    let repo = mise_pypi_repository();
+    let lock = format!("{PYPI_DIR}/uv.lock");
+    repo.write(&lock, "version = 2\n");
+    assert!(dependency_finding(&repo, "SHA-256 does not match"));
+    fs::remove_file(repo.0.join(lock)).unwrap();
+    assert!(dependency_finding(
+        &repo,
+        "expected a repository-owned uv.lock"
+    ));
+}
+
+#[test]
+fn mise_pypi_lock_reports_missing_claim_pin_or_matching_project() {
+    let repo = mise_pypi_repository();
+    repo.write(
+        &format!("{PYPI_DIR}/pyproject.toml"),
+        PYPI_PROJECT.replace("==1.2.3", "==2.0.0"),
+    );
+    assert!(dependency_finding(&repo, "does not match the pinned tool"));
+    repo.write("mise.toml", MISE);
+    assert!(dependency_finding(&repo, "exact tool pin"));
+    repo.write("mise.lock", LOCK);
+    assert!(dependency_finding(&repo, "no matching Mise lock entry"));
+}
+
+#[test]
+fn mise_pypi_lock_reports_unsafe_or_duplicate_claims() {
+    let repo = mise_pypi_repository();
+    let lock = fs::read_to_string(repo.0.join("mise.lock")).unwrap();
+    repo.write("mise.lock", lock.replace(PYPI_DIR, "../alternate"));
+    assert!(dependency_finding(&repo, "default uv sidecar path"));
+    let claim = lock.strip_prefix(LOCK).unwrap();
+    repo.write("mise.lock", format!("{lock}{claim}"));
+    assert!(dependency_finding(&repo, "expected one matching"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mise_pypi_lock_reports_symlinked_sidecar() {
+    let repo = mise_pypi_repository();
+    let directory = repo.0.join(PYPI_DIR);
+    fs::rename(&directory, repo.0.join("sidecar")).unwrap();
+    std::os::unix::fs::symlink(repo.0.join("sidecar"), directory).unwrap();
+    assert!(dependency_finding(&repo, "without symlinks"));
+}
+
 #[test]
 fn repository_rules_warn_about_dispatch_inputs_and_missing_dependency_directories() {
     let repo = Repository::new();

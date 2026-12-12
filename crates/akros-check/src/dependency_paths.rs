@@ -7,6 +7,7 @@ use std::path::Path;
 pub(super) fn check(
     check: &mut Check<'_>,
     paths: &BTreeSet<String>,
+    mise_locks: &BTreeSet<String>,
     updates: &[Value],
     config_path: &str,
 ) {
@@ -59,11 +60,7 @@ pub(super) fn check(
         let Some(ecosystem) = lockfile(basename(path)) else {
             continue;
         };
-        if check.config.check.allow.iter().any(|entry| {
-            entry.rule == Rule::DependabotPaths && Path::new(path).starts_with(&entry.path)
-        }) {
-            continue;
-        }
+        let mise_owned = mise_locks.contains(path);
         let directory = parent(path);
         let owners = entries
             .iter()
@@ -74,7 +71,21 @@ pub(super) fn check(
                         .any(|selector| selector.is_match(directory))
             })
             .count();
-        if owners != 1 {
+        if mise_owned && owners != 0 {
+            check.report_required(
+                Rule::DependabotPaths,
+                path,
+                1,
+                format!(
+                    "Mise owns this lockfile, but {owners} {ecosystem} update entries also cover it"
+                ),
+            );
+        } else if !mise_owned
+            && owners != 1
+            && !check.config.check.allow.iter().any(|entry| {
+                entry.rule == Rule::DependabotPaths && Path::new(path).starts_with(&entry.path)
+            })
+        {
             check.report(
                 Rule::DependabotPaths,
                 path,
