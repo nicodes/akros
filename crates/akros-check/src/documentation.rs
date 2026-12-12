@@ -4,7 +4,6 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path};
-use std::process::Command;
 
 const README: &str = "README.md";
 const POLICY: &str = ".github/readme-source.toml";
@@ -107,10 +106,7 @@ fn product_markdown<'a>(
 }
 
 fn check_index(check: &mut Check<'_>, mut product_markdown: BTreeSet<&str>) {
-    let output = Command::new("git")
-        .args(["ls-files", "--stage", "-z"])
-        .current_dir(check.root)
-        .output();
+    let output = crate::source::git_files(check.root, &["--stage", "-z"]);
     let Some(output) = output.ok().filter(|output| output.status.success()) else {
         check.report(
             Rule::Documentation,

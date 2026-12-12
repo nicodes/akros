@@ -3,7 +3,7 @@ use akros_config::{Config, Stack, read_toml};
 use std::path::Path;
 use toml::{Table, Value};
 
-const ENGINE: &str = "github:godotengine/godot";
+pub(super) const ENGINE: &str = "github:godotengine/godot";
 const TESTS: &[&str] = &[
     "test:lint",
     "test:unit",
@@ -13,7 +13,7 @@ const TESTS: &[&str] = &[
     "test:e2e",
 ];
 
-fn expected(stack: Stack) -> (&'static str, &'static [&'static str]) {
+pub(super) fn expected(stack: Stack) -> (&'static str, &'static [&'static str]) {
     match stack {
         Stack::GodotGame | Stack::GodotAddon => (
             include_str!("../../../templates/godot-game/mise.toml"),

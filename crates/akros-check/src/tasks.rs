@@ -1,9 +1,10 @@
 use crate::{Check, Rule, Scope};
-use akros_config::read_toml;
+use akros_config::{Error, read_toml};
 use std::collections::BTreeSet;
+use std::path::Path;
 use toml::{Table, Value};
 
-const MISE_PATH: &str = "mise.toml";
+pub(super) const MISE_PATH: &str = "mise.toml";
 const LOCK_PATH: &str = "mise.lock";
 const REQUIRED: &[&str] = &[
     "help",
@@ -14,12 +15,30 @@ const REQUIRED: &[&str] = &[
     "test:security",
 ];
 
-pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
-    let mise = match read_toml(check.root, MISE_PATH) {
+pub(super) struct Inputs {
+    pub mise: Result<Value, Error>,
+    pub lock: Result<Value, Error>,
+}
+
+impl Inputs {
+    pub fn load(root: &Path) -> Self {
+        Self {
+            mise: read_toml(root, MISE_PATH),
+            lock: read_toml(root, LOCK_PATH),
+        }
+    }
+}
+
+pub(super) fn check(
+    check: &mut Check<'_>,
+    paths: &BTreeSet<String>,
+    inputs: &Inputs,
+) -> Option<Vec<String>> {
+    let mise = match &inputs.mise {
         Ok(mise) => mise,
         Err(error) => {
             check.report(Rule::Tasks, MISE_PATH, error.to_string());
-            return;
+            return None;
         }
     };
     if !check.root.join("tests").is_dir() {
@@ -29,7 +48,7 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
             "Add the product's implemented tests",
         );
     }
-    if table_path(&mise, &["settings", "task", "run_auto_install"]).and_then(Value::as_bool)
+    if table_path(mise, &["settings", "task", "run_auto_install"]).and_then(Value::as_bool)
         != Some(false)
     {
         check.report_required(
@@ -49,7 +68,7 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
         );
     }
     if check.config.delivery.is_some()
-        && table_path(&mise, &["tools", "github:nicodes/komizo"]).is_none()
+        && table_path(mise, &["tools", "github:nicodes/komizo"]).is_none()
     {
         check.report_required(
             Rule::Mise,
@@ -58,15 +77,8 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
             "Pin github:nicodes/komizo in [tools] for Komizo delivery",
         );
     }
-    check_tools(check, &mise);
-    if check.config.stack_version.is_some() {
-        let validation = read_toml(check.root, LOCK_PATH)
-            .map_err(|err| err.to_string())
-            .and_then(|lock| crate::stack::validate(&check.config, &mise, &lock));
-        if let Err(error) = validation {
-            check.report_required(Rule::Mise, MISE_PATH, 1, error);
-        }
-    }
+    check_tools(check, mise, &inputs.lock);
+    let plan = managed_plan(check, inputs, mise);
     for path in paths {
         if ["mise-tasks/", ".mise/tasks/", ".config/mise/tasks/"]
             .iter()
@@ -77,6 +89,23 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
                 path,
                 "File tasks require an inspectable task declaration",
             );
+        }
+    }
+    plan
+}
+
+fn managed_plan(check: &mut Check<'_>, inputs: &Inputs, mise: &Value) -> Option<Vec<String>> {
+    check.config.stack_version?;
+    let validation = inputs
+        .lock
+        .as_ref()
+        .map_err(ToString::to_string)
+        .and_then(|lock| crate::stack::validate(check.config, mise, lock));
+    match validation {
+        Ok(plan) => Some(plan),
+        Err(error) => {
+            check.report_required(Rule::Mise, MISE_PATH, 1, error);
+            None
         }
     }
 }
@@ -278,7 +307,7 @@ fn table_path<'a>(table: &'a Value, path: &[&str]) -> Option<&'a Value> {
     path.iter().try_fold(table, |value, key| value.get(key))
 }
 
-fn check_tools(check: &mut Check<'_>, mise: &Value) {
+fn check_tools(check: &mut Check<'_>, mise: &Value, lock: &Result<Value, Error>) {
     let Some(tools) = mise.get("tools").and_then(Value::as_table) else {
         check.report(Rule::Mise, MISE_PATH, "Declare the app's pinned tools");
         return;
@@ -292,10 +321,10 @@ fn check_tools(check: &mut Check<'_>, mise: &Value) {
             );
         }
     }
-    match read_toml(check.root, LOCK_PATH) {
+    match lock {
         Ok(lock) => {
             for (name, spec) in tools {
-                if let Some(locked) = table_path(&lock, &["tools", name]) {
+                if let Some(locked) = table_path(lock, &["tools", name]) {
                     for version in versions(spec) {
                         if version.starts_with("ref:") || version.starts_with("path:") {
                             continue;

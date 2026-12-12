@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
 const DEPENDABOT: &str = ".github/dependabot.yml";
 const AKROS_PATTERN: &str = "nicodes/akros*";
@@ -19,23 +19,21 @@ const RETIRED_REFERENCES: &[&str] = &[
     "TOOLS_ROOT",
 ];
 
-pub(super) fn paths(root: &Path) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
-    let output = Command::new("git")
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
+pub(super) fn git_files(root: &Path, options: &[&str]) -> std::io::Result<Output> {
+    Command::new("git")
+        .args(["-c", "core.fsmonitor=false", "ls-files"])
+        .args(options)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stderr(Stdio::null())
         .current_dir(root)
-        .output()?;
+        .output()
+}
+
+pub(super) fn paths(root: &Path) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+    let output = git_files(root, &["-z", "--cached", "--others", "--exclude-standard"])?;
     if !output.status.success() {
-        return Err(format!(
-            "cannot inventory the repository: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
+        return Err("cannot inventory the repository with git ls-files".into());
     }
     Ok(String::from_utf8(output.stdout)?
         .split('\0')

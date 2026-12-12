@@ -6,17 +6,21 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-const BUILD_SHA: &str = match option_env!("AKROS_BUILD_SHA") {
+pub(super) const BUILD_SHA: &str = match option_env!("AKROS_BUILD_SHA") {
     Some(value) => value,
     None => "",
 };
 
+pub(super) const VERSION: &str = match option_env!("AKROS_RELEASE_TAG") {
+    Some(value) => value,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub(super) fn print_version() {
-    let version = option_env!("AKROS_RELEASE_TAG").unwrap_or(env!("CARGO_PKG_VERSION"));
     if BUILD_SHA.is_empty() {
-        println!("akros {version}");
+        println!("akros {VERSION}");
     } else {
-        println!("akros {version} ({BUILD_SHA})");
+        println!("akros {VERSION} ({BUILD_SHA})");
     }
 }
 
@@ -29,18 +33,22 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
     let which = matches!(arguments, [flag] if flag == "--which");
     let current = match env::current_dir() {
         Ok(current) => current,
-        Err(error) => return failure(78, error),
+        Err(error) => return failure(arguments, 78, error),
     };
     let Some(root) = akros_check::find_root(&current) else {
         return if fetch || which {
-            failure(78, "No akros.toml found in this directory or its parents")
+            failure(
+                arguments,
+                78,
+                "No akros.toml found in this directory or its parents",
+            )
         } else {
             None
         };
     };
     let authored = match Pin::load(root) {
         Ok(pin) => pin,
-        Err(error) => return failure(78, error),
+        Err(error) => return failure(arguments, 78, error),
     };
     let pin = match development_target(
         &authored,
@@ -61,19 +69,19 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
             if which {
                 let path = match env::current_exe() {
                     Ok(path) => path,
-                    Err(error) => return failure(69, error),
+                    Err(error) => return failure(arguments, 69, error),
                 };
                 println!("development {} {}", BUILD_SHA, path.display());
             }
             return (which || fetch).then_some(ExitCode::SUCCESS);
         }
-        Err(error) => return failure(78, error),
+        Err(error) => return failure(arguments, 78, error),
     };
     if BUILD_SHA == pin.sha() {
         if which {
             let path = match env::current_exe() {
                 Ok(path) => path,
-                Err(error) => return failure(69, error),
+                Err(error) => return failure(arguments, 69, error),
             };
             println!("{} {}", pin.tag().as_str(), path.display());
         }
@@ -81,13 +89,14 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
     }
     if env::var_os("AKROS_DELEGATED").is_some_and(|value| value == "1") {
         return failure(
+            arguments,
             78,
             "The delegated Akros binary does not match the repository pin",
         );
     }
     let cache = match cache_dir() {
         Ok(cache) => cache,
-        Err(error) => return failure(69, error),
+        Err(error) => return failure(arguments, 69, error),
     };
     let expected = cache.join("bin").join(pin.sha()).join(asset::BINARY_NAME);
     if which {
@@ -99,6 +108,7 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
             fetch || env::var_os("AKROS_ALLOW_DOWNLOAD").is_some_and(|value| value == "1");
         if !permitted {
             return failure(
+                arguments,
                 69,
                 format!(
                     "Akros {} ({}) is unavailable; run mise run setup",
@@ -109,6 +119,7 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
         }
         if let Err(error) = asset::install(&cache, &pin) {
             return failure(
+                arguments,
                 if asset::download_failed(error.as_ref()) {
                     69
                 } else {
@@ -128,7 +139,7 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
         .env("AKROS_PIN_SHA", pin.sha())
         .env("AKROS_PIN_TAG", pin.tag().as_str())
         .env("AKROS_DELEGATED", "1");
-    delegate(command)
+    delegate(command, arguments)
 }
 
 fn development_target(
@@ -167,22 +178,46 @@ fn cache_dir() -> Result<PathBuf, &'static str> {
         .ok_or("Set AKROS_CACHE to a private cache directory")
 }
 
-fn failure(code: u8, message: impl std::fmt::Display) -> Option<ExitCode> {
-    eprintln!("error: {message}");
+fn failure(arguments: &[OsString], code: u8, message: impl std::fmt::Display) -> Option<ExitCode> {
+    let separated = |format: &OsString, value: &OsString| format == "--format" && value == "json";
+    let error = message.to_string();
+    match arguments {
+        [command, format, value] if command == "check" && separated(format, value) => {
+            println!(
+                "{}",
+                serde_json::json!({"version": 1, "ok": false, "error": error, "findings": []})
+            );
+        }
+        [command, format] if command == "check" && format == "--format=json" => {
+            println!(
+                "{}",
+                serde_json::json!({"version": 1, "ok": false, "error": error, "findings": []})
+            );
+        }
+        [command, plan, format, value]
+            if command == "stack" && plan == "plan" && separated(format, value) =>
+        {
+            println!(
+                "{}",
+                serde_json::json!({"version": 1, "ok": false, "error": error})
+            );
+        }
+        _ => eprintln!("error: {error}"),
+    }
     Some(ExitCode::from(code))
 }
 
 #[cfg(unix)]
-fn delegate(mut command: Command) -> Option<ExitCode> {
+fn delegate(mut command: Command, arguments: &[OsString]) -> Option<ExitCode> {
     use std::os::unix::process::CommandExt;
-    failure(69, command.exec())
+    failure(arguments, 69, command.exec())
 }
 
 #[cfg(not(unix))]
-fn delegate(mut command: Command) -> Option<ExitCode> {
+fn delegate(mut command: Command, arguments: &[OsString]) -> Option<ExitCode> {
     match command.status() {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-        Err(error) => failure(69, error),
+        Err(error) => failure(arguments, 69, error),
     }
 }
 

@@ -937,13 +937,33 @@ fn managed_stack_rejects_coordinated_sdk_and_lock_drift() {
             format!("{LOCK}\n[[tools.rust]]\nversion = \"{version}\"\n"),
         );
         let findings = repo.findings();
+        let report = akros_check::inspect(Some(&repo.0), "v0.4.0", "");
+        assert_eq!(
+            report["tools"]["rust"]["declared"],
+            serde_json::json!([version])
+        );
+        assert_eq!(
+            report["tools"]["rust"]["locked"],
+            serde_json::json!([version])
+        );
+        assert_eq!(
+            report["evaluator"]["matches_action_pin"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            report["findings"],
+            serde_json::json!(findings.iter().map(Finding::json).collect::<Vec<_>>())
+        );
         if version == "1.94.0" {
             assert!(findings.is_empty(), "{findings:#?}");
+            assert_eq!(report["ok"], true);
             assert_eq!(
                 akros_check::test_plan(&repo.0).unwrap(),
                 ["test:lint", "test:unit", "test:security"]
             );
         } else {
+            assert_eq!(report["ok"], false);
+            assert_eq!(report["tests"], serde_json::Value::Null);
             assert!(
                 findings
                     .iter()
@@ -1002,6 +1022,17 @@ fn managed_groups_allow_explicit_endpoints_without_omitting_other_tasks() {
     );
     let write = |order: &str| repo.write("akros.toml", format!("{config}{order}\n"));
     write("first = ['test:more', 'test:extra']\nlast = ['test:security', 'test:lint']");
+    let report = akros_check::inspect(Some(&repo.0), "v0.4.0", &"f".repeat(40));
+    assert_eq!(
+        report["tests"],
+        serde_json::json!(akros_check::test_plan(&repo.0).unwrap())
+    );
+    assert_eq!(
+        report["commands"]["test:extra"],
+        serde_json::json!(["mise", "run", "test:extra"])
+    );
+    assert_eq!(report["stack"]["delivery"], serde_json::Value::Null);
+    assert_eq!(report["evaluator"]["matches_action_pin"], false);
     assert_eq!(
         akros_check::test_plan(&repo.0).unwrap(),
         [
