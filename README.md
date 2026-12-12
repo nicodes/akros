@@ -69,7 +69,23 @@ akros package --tag build --binary example --output dist \
   --archive-files README.md,LICENSE,notices.txt=vendor/NOTICE
 ```
 
+## Managed test groups
+
+For a project with a pinned Akros release, set `stack_version = 1` beside `stack` in `akros.toml`. Keep the product test tasks in `mise.toml`. Give the top-level test task a description and one command.
+
+```toml
+[tasks.test]
+description = "Run the project tests"
+run = "akros stack test"
+```
+
+Run `akros stack plan` to review the commands, then `mise run test` to run them in order. Define `test:lint` and `test:security`. Other declared `test:*` tasks are included automatically. A failing group stops the run.
+
+Use `akros template mise.toml` to review tool versions before changing a pin. Managed projects check the stack template’s Rust, Godot, Node and Bun, or Actionlint versions as applicable. Projects that supply their own Godot installation can declare the matching stable version in `env.GODOT_VERSION`. Run `akros check` after updating the tools and lockfile. Omit `stack_version` to retain the original task configuration.
+
 ## Komizo delivery packets
+
+To delegate to a separately installed [Komizo client](https://github.com/nicodes/komizo) with packet support, set `KOMIZO_BIN` to its executable path. The client receives the packet arguments unchanged. A client failure stops the command. Leave the variable unset for the bundled compatibility implementation.
 
 Build the application's outputs first. `akros packet build` takes a committed TOML manifest and a fresh output directory. Set `version = 1`, `application` to the committed native Komizo declaration, and `renderer` to a released `tag`, `source` commit, and `sha256` table keyed by `x86_64` or `arm64`. Akros verifies the renderer's checksum and release attestation on Linux.
 

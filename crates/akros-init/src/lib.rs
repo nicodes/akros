@@ -112,6 +112,24 @@ pub fn template(stack: Stack, path: &str, pin: &Pin) -> Result<String> {
         ))
 }
 
+pub fn managed_template(stack: Stack, path: &str, pin: &Pin) -> Result<String> {
+    let source = template(stack, path, pin)?;
+    if !matches!(path, "mise.toml" | "akros.toml") {
+        return Ok(source);
+    }
+    let mut document = source.parse::<DocumentMut>()?;
+    if path == "akros.toml" {
+        document["stack_version"] = toml_edit::value(1);
+    } else {
+        let test = document["tasks"]["test"]
+            .as_table_mut()
+            .ok_or("Missing test task")?;
+        test.remove("depends");
+        test["run"] = toml_edit::value("akros stack test");
+    }
+    Ok(document.to_string())
+}
+
 pub fn initialize(root: &Path, stack: Stack, pin: &Pin, force: bool) -> Result<Vec<PathBuf>> {
     let workflows = stack
         .required_workflows()

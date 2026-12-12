@@ -19,6 +19,7 @@ use std::process::ExitCode;
 const HELP: &str = "Usage: akros <command>
 
 Commands:
+  stack     Preview or run managed tests with plan or test
   check     Check the current repository
   clean     Remove declared generated outputs
   init      Scaffold an app with --stack <stack>
@@ -38,6 +39,9 @@ fn main() -> ExitCode {
         return result;
     }
     match arguments.as_slice() {
+        [command, action] if command == "stack" => {
+            return enrollment::finish(stack(action));
+        }
         [command, manifest] if command == "runtime-inputs" => {
             return enrollment::finish(runtime_inputs::run(manifest));
         }
@@ -54,7 +58,7 @@ fn main() -> ExitCode {
             return enrollment::finish(publication::package(rest));
         }
         [command, rest @ ..] if command == "packet" => {
-            return enrollment::finish(packet::run(rest));
+            return enrollment::finish(delivery(rest));
         }
         [command, rest @ ..] if command == "release" => {
             return enrollment::finish(publication::release(rest));
@@ -149,4 +153,45 @@ fn check(github: bool) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn stack(action: &OsStr) -> Result<(), Box<dyn std::error::Error>> {
+    if action != "plan" && action != "test" {
+        return Err("Usage: akros stack plan | test".into());
+    }
+    let root = akros_check::find_root(&env::current_dir()?)
+        .ok_or("Missing akros.toml")?
+        .to_owned();
+    let tests = akros_check::test_plan(&root)?;
+    if action == "test" && env::var_os("AKROS_RUNNING_TESTS").is_some() {
+        return Err("Recursive stack test invocation".into());
+    }
+    for test in tests {
+        if action == "plan" {
+            println!("mise run {test}");
+        } else if !std::process::Command::new("mise")
+            .current_dir(&root)
+            .args(["run", &test])
+            .env("AKROS_RUNNING_TESTS", "1")
+            .status()?
+            .success()
+        {
+            return Err(format!("{test} failed").into());
+        }
+    }
+    Ok(())
+}
+
+fn delivery(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(client) = env::var_os("KOMIZO_BIN") {
+        let status = std::process::Command::new(client)
+            .arg("packet")
+            .args(args)
+            .status()?;
+        if !status.success() {
+            return Err(format!("Komizo packet command failed with {status}").into());
+        }
+        return Ok(());
+    }
+    packet::run(args)
 }

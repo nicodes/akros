@@ -3,7 +3,9 @@
 mod dependency_paths;
 mod documentation;
 mod source;
+mod stack;
 mod tasks;
+pub use stack::test_plan;
 mod workflow;
 
 use akros_config::{CONFIG_PATH, Config, PIN_PATH, Pin, Rule, read_yaml};
