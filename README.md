@@ -71,6 +71,81 @@ akros package --tag build --binary example --output dist \
   --archive-files README.md,LICENSE,notices.txt=vendor/NOTICE
 ```
 
+## Manage a fleet
+
+Run the installed Akros binary against local Git checkouts. No account, server or project setup is required. These commands use the running evaluator, including when a project pins an older release. Keep the inventory, evidence and generated reports private if they contain local paths or nonpublic project details.
+
+```sh
+akros fleet inspect --root ./workspace --format json
+akros fleet drift --root ./workspace --inventory ./fleet.toml
+akros fleet upgrade plan --root ./workspace --inventory ./fleet.toml > review.json
+# Read review.json before applying it.
+akros fleet upgrade apply --root ./workspace --inventory ./fleet.toml --plan review.json
+```
+
+The default root is the current directory. Discovery stops at each Git checkout and selects those with an `akros.toml`. It skips directory symlinks, hidden directories, vendor, node_modules and target. Use an external inventory to select only specific projects, including worktrees in hidden directories. Paths in the inventory are relative to the root. An explicit missing or invalid checkout blocks the plan. Use an active inventory or exclude archived directories when working with historical clones. Discovery does not query a hosting provider.
+
+```toml
+version = 1
+projects = ["games/harbor", "services/weather"]
+exclude = ["archive"]
+
+[profiles.build]
+python = "3.13.11"
+
+[profiles.api]
+rust = "1.94.0"
+
+[assignments]
+"games/harbor" = ["build"]
+"services/weather" = ["build", "api"]
+```
+
+Omit `projects` to discover the workspace. Profiles add exact version requirements to assigned projects. Give exceptions their own profile. Conflicting requirements block the plan. Profiles cannot change the Akros or Komizo release identity. Update those providers through the repository's reviewed release workflow.
+
+All four operations emit versioned JSON. Inspection includes the full local report per project. Drift returns a nonzero exit code for drift, invalid configuration or blocked projects. A project without managed SDK requirements is marked unmanaged when its configuration passes. Planning can succeed with outstanding changes. Read `configuration_ok`, `edits.changes`, `edits.blocked` and `edits.next_argv` separately.
+
+Apply recomputes the entire plan before any write and rejects a changed plan or blocked project. It replaces only reviewed, existing, simple version strings in `mise.toml`, preserving comments and other task content. Use exact semantic versions for automated edits. Coupled download options and checksums may require manual review. Writes are atomic per file. A later failure reports which projects were already written. The apply report describes inputs before the changes.
+
+Run each returned lock command in the indicated checkout after review, check the resulting lockfile and repeat the plan. Use the pinned check and the project's setup, build and tests to validate the result. Fleet operations never run project tasks, update locks, publish or deploy.
+
+### Compare commit evidence
+
+Pass `--evidence results.json` to attach observations from your own CI or deployment tooling. Supply the same options when reviewing and applying a plan. Each stage accepts a separate receipt. For example, a file containing only CI evidence looks like this.
+
+```json
+{
+  "version": 1,
+  "projects": {
+    "games/harbor": {
+      "ci": {
+        "source": "0123456789abcdef0123456789abcdef01234567",
+        "reference": "build-142",
+        "passed": true
+      }
+    }
+  }
+}
+```
+
+The optional stages are `ci`, `deployment`, `live` and `authenticated`. Each observation applies only to the recorded commit. A different revision reports stale and missing evidence reports unknown. Akros compares supplied records without authenticating their issuer. `managed_inputs_match_head` compares only the local Akros configuration, action pin, Mise file and lock to that commit. It can be unknown. Use fresh evidence for every newly committed change.
+
+### Compose SDK requirements
+
+In a project's `akros.toml`, add the SDKs used alongside its primary stack. A game with native code might use the following configuration.
+
+```toml
+version = 1
+stack = "godot-game"
+stack_version = 1
+components = ["rust"]
+
+[tool_versions]
+python = "3.13.11"
+```
+
+The optional components are `rust`, `godot`, `node` and `bun`. Each selects the corresponding template SDK version. Explicit components and custom pins are enforced even without managed tests. The primary stack keeps its SDK defaults when `stack_version = 1`. Pin other tools in `[tool_versions]` and keep the matching declarations and locks in Mise. Inspect reports expected, declared and locked versions. Check reports all SDK mismatches together.
+
 ## Managed test groups
 
 For a project with a pinned Akros release, set `stack_version = 1` beside `stack` in `akros.toml`. Keep the product test tasks in `mise.toml`. Give the top-level test task a description and one command.

@@ -72,6 +72,37 @@ fn r_check_config_refuses_invalid_schema_and_policy() {
 }
 
 #[test]
+fn sdk_components_compose_and_refuse_conflicting_tool_versions() {
+    let config = Config::parse(&format!(
+        "{MINIMAL}stack_version = 1\ncomponents = ['node', 'bun', 'godot']\n\
+         [tool_versions]\n'ubi:example/tool' = '2.4.6'\n"
+    ))
+    .unwrap();
+    assert_eq!(
+        config.managed_sdk_tools().collect::<Vec<_>>(),
+        ["rust", "node", "bun", "github:godotengine/godot"]
+    );
+    assert_eq!(config.tool_versions["ubi:example/tool"], "2.4.6");
+    for (declarations, field) in [
+        ("components = ['node', 'node']", "components[1]"),
+        ("components = ['unknown']", "components"),
+        (
+            "components = ['bun']\n[tool_versions]\nbun = '2.0'",
+            "tool_versions.bun",
+        ),
+        (
+            "stack_version = 1\n[tool_versions]\nrust = '2.0'",
+            "tool_versions.rust",
+        ),
+        ("[tool_versions]\ncustom = 2", "tool_versions.custom"),
+        ("[tool_versions]\ncustom = ' '", "tool_versions.custom"),
+    ] {
+        let error = Config::parse(&format!("{MINIMAL}{declarations}")).unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
+    }
+}
+
+#[test]
 fn r_check_config_exemptions_require_known_rule_path_and_reason() {
     let cases = [
         ("C-UNKNOWN", "akros.toml", "use a fixture", "rule"),

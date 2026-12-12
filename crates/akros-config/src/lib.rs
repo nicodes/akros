@@ -7,7 +7,7 @@ pub use document::{accepts_dispatch_inputs, parse_toml, parse_yaml, read_toml, r
 pub use pin::{ACTION, PIN_PATH, Pin, ReleaseTag};
 
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -52,6 +52,10 @@ pub struct Config {
     pub stack: Stack,
     pub delivery: Option<Delivery>,
     pub stack_version: Option<u32>,
+    #[serde(default)]
+    pub components: Vec<Sdk>,
+    #[serde(default)]
+    pub tool_versions: BTreeMap<String, String>,
     pub test_order: Option<TestOrder>,
     #[serde(default)]
     pub merge: MergePolicy,
@@ -108,6 +112,16 @@ impl Config {
         Ok(config)
     }
 
+    pub fn managed_sdk_tools(&self) -> impl Iterator<Item = &'static str> + '_ {
+        let defaults = self
+            .stack_version
+            .map_or(&[][..], |_| self.stack.sdk_tools());
+        defaults
+            .iter()
+            .copied()
+            .chain(self.components.iter().map(|sdk| sdk.tool()))
+    }
+
     fn validate(&self) -> Result<(), Error> {
         if self.delivery.is_some() && !self.stack.supports_delivery() {
             return Err(Error::new(
@@ -126,6 +140,38 @@ impl Config {
                 format!("{CONFIG_PATH}:test_order"),
                 "set stack_version = 1 to order managed test groups",
             ));
+        }
+        let mut components = BTreeSet::new();
+        for (index, sdk) in self.components.iter().enumerate() {
+            if !components.insert(sdk.tool()) {
+                return Err(Error::new(
+                    format!("{CONFIG_PATH}:components[{index}]"),
+                    "duplicate SDK component",
+                ));
+            }
+        }
+        for (tool, version) in &self.tool_versions {
+            let location = format!("{CONFIG_PATH}:tool_versions.{tool}");
+            if tool.is_empty() || tool.starts_with('-') || tool.chars().any(char::is_whitespace) {
+                return Err(Error::new(location, "expected a Mise tool name"));
+            }
+            if version.is_empty() || version.chars().any(char::is_whitespace) {
+                return Err(Error::new(
+                    location,
+                    "expected a nonempty exact version string",
+                ));
+            }
+            if matches!(
+                tool.as_str(),
+                "github:nicodes/akros" | "github:nicodes/komizo"
+            ) || self.managed_sdk_tools().any(|sdk| sdk == tool)
+                || (tool == "godot" && self.managed_sdk_tools().any(|sdk| sdk == Sdk::Godot.tool()))
+            {
+                return Err(Error::new(
+                    location,
+                    "tool version is already managed by Akros",
+                ));
+            }
         }
         if self.version != 1 {
             return Err(Error::new(
@@ -174,6 +220,26 @@ impl Config {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Sdk {
+    Rust,
+    Node,
+    Bun,
+    Godot,
+}
+
+impl Sdk {
+    pub const fn tool(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Node => "node",
+            Self::Bun => "bun",
+            Self::Godot => "github:godotengine/godot",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stack {
     RustCli,
@@ -190,6 +256,18 @@ pub enum Delivery {
 }
 
 impl Stack {
+    pub const fn sdk_tools(self) -> &'static [&'static str] {
+        const RUST: &[&str] = &[Sdk::Rust.tool()];
+        const REACT_NATIVE: &[&str] = &[Sdk::Node.tool(), Sdk::Bun.tool()];
+        const GODOT: &[&str] = &[Sdk::Godot.tool()];
+        match self {
+            Self::RustCli => RUST,
+            Self::ReactNative => REACT_NATIVE,
+            Self::GodotGame | Self::GodotAddon => GODOT,
+            Self::GithubActions => &["actionlint"],
+        }
+    }
+
     pub fn supports_delivery(self) -> bool {
         matches!(self, Self::GodotGame | Self::ReactNative)
     }

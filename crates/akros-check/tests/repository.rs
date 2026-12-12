@@ -975,6 +975,65 @@ fn managed_stack_rejects_coordinated_sdk_and_lock_drift() {
 }
 
 #[test]
+fn explicit_sdk_and_custom_tool_requirements_report_all_mismatches() {
+    let repo = Repository::new();
+    repo.write(
+        "akros.toml",
+        "version = 1\nstack = 'rust-cli'\ncomponents = ['node', 'bun', 'godot']\n\
+         [tool_versions]\n'ubi:example/tool' = '2.4.6'\n",
+    );
+    let mise = format!(
+        "{}\n[env]\nGODOT_VERSION = '4.7.2'\n",
+        MISE.replace(
+            "[tools]",
+            "[tools]\nnode = '24.17.0'\n'ubi:example/tool' = '2.4.6'"
+        ),
+    );
+    repo.write("mise.toml", &mise);
+    repo.write(
+        "mise.lock",
+        format!("{LOCK}\n[[tools.node]]\nversion = '24.17.0'\n"),
+    );
+    let report = akros_check::inspect(Some(&repo.0), "v0.4.0", "");
+    assert_eq!(report["ok"], false);
+    let tools = &report["tools"];
+    assert_eq!(tools["node"]["expected"], serde_json::json!(["24.18.1"]));
+    assert_eq!(tools["bun"]["expected"], serde_json::json!(["1.4.1"]));
+    assert_eq!(tools["bun"]["declared"], serde_json::json!([]));
+    assert_eq!(tools["bun"]["locked"], serde_json::json!([]));
+    assert_eq!(tools["godot"]["expected"], serde_json::json!(["4.7.2"]));
+    assert_eq!(tools["godot"]["source"], "mise.toml:env.GODOT_VERSION");
+    assert_eq!(
+        tools["ubi:example/tool"]["expected"],
+        serde_json::json!(["2.4.6"])
+    );
+    assert!(tools["rust"].is_null());
+    let findings = repo.findings();
+    for name in ["node", "bun", "ubi:example/tool"] {
+        assert!(
+            findings.iter().any(|finding| {
+                finding.severity == Severity::Error
+                    && finding.message.starts_with(&format!("Pin {name}"))
+            }),
+            "{findings:?}"
+        );
+    }
+
+    repo.write(
+        "mise.toml",
+        mise.replace("node = '24.17.0'", "node = '24.18.1'\nbun = '1.4.1'"),
+    );
+    repo.write(
+        "mise.lock",
+        format!(
+            "{LOCK}\n[[tools.node]]\nversion = '24.18.1'\n[[tools.bun]]\nversion = '1.4.1'\n\
+             [[tools.'ubi:example/tool']]\nversion = '2.4.6'\n"
+        ),
+    );
+    assert!(repo.findings().is_empty(), "{:?}", repo.findings());
+}
+
+#[test]
 fn managed_stack_requires_its_caller_and_includes_optional_groups() {
     let repo = Repository::new();
     repo.write(
