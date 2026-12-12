@@ -7,7 +7,7 @@ Akros is a Rust CLI for scaffolding and checking repository build, test, and rel
 Install Akros with Mise or download an archive for your platform. [GitHub Releases](https://github.com/nicodes/akros/releases)
 
 ```sh
-mise use --global github:nicodes/akros@0.0.1
+mise use --global github:nicodes/akros@0.4.0
 ```
 
 ## Development
@@ -20,9 +20,9 @@ mise run build
 mise run test
 ```
 
-Run `akros check` from an app with `akros.toml` to validate its Mise configuration, action pin, and workflows. Use `akros check --format github` for GitHub Actions annotations. Composite action repositories can select `stack = "github-actions"` for the CI, release, and dependency workflow checks.
+Run `akros check` from an app with `akros.toml` to validate its Mise configuration, action pin, and workflows. Use `akros check --format json` for a versioned result with an `ok` flag, findings and fixes. Use `akros stack plan --format json` for the stack, delivery selection and ordered Mise test tasks without running them. Use `akros check --format github` for GitHub Actions annotations. Composite action repositories can select `stack = "github-actions"` for the CI, release, and dependency workflow checks.
 
-`akros init --stack <stack>` scaffolds an existing project. Available stacks are `rust-cli`, `godot-game`, `godot-addon`, `react-native`, and `github-actions`. Commit a Mise lock for the generated tool versions and adapt the build and test tasks to the project's authored entry points. Delivery stacks build a packet from `deploy/packet.toml` and upload it for the app's delivery workflow.
+`akros init --stack <stack>` scaffolds an existing project. Available stacks are `rust-cli`, `godot-game`, `godot-addon`, `react-native`, and `github-actions`. Commit a Mise lock for the generated tool versions and adapt the build and test tasks to the project's authored entry points. New scaffolds use managed tests. Delivery is optional.
 
 Set `[merge] mode = "review"` and `akros = "auto"` to require manual review of dependency updates while allowing isolated Akros pin updates to merge after the robot verifies the published release, its exact tag commit and exact-head CI. If `akros` is omitted, pin updates inherit the repository's merge mode.
 
@@ -60,7 +60,7 @@ akros package --verify-addon dist/@owner_package.zip
 
 Run `akros godot web-templates` during setup with `--version` and the reviewed `--sha256` pin. Run `akros godot export-web` during build with the fixture project, preset, output path, and required output files.
 
-Add-on releases end at `akros release publish`, which creates the GitHub release (mutable is fine; integrity comes from attestations, checksums and exact tag and commit checks); the gdam CLI resolves add-ons from it directly. The registry job, `GDAM_API_KEY` and `akros release retry` are gone. To migrate an existing add-on repository, bump its Akros pin, delete the `registry` and `registry-retry` jobs, the `retry-tag` and `retry-sha256` inputs, the `retry` guard on `identity` and the publish `outputs`, then drop `aviorstudio/gdam-actions/*` from `merge.managed` in `akros.toml`. Re-running `akros convert` on a legacy Cookbook repository emits the new workflow and ignores the obsolete `retry` and `registry_auth` keys. Embedded add-ons still publish the flat `<name>.gdam.zip` install archive next to the editor archive. An add-on's `gdam.toml` may key dependencies as `owner/repo` or the legacy `@owner/repo`; the packaged `gdam.json` always uses `owner/repo`, and install folders stay `@owner_repo`.
+Use `akros release publish` to publish a mutable GitHub release. The gdam CLI verifies attestations, checksums, the tag and its commit. Embedded add-ons still publish the flat `<name>.gdam.zip` install archive next to the editor archive. An add-on's `gdam.toml` may key dependencies as `owner/repo` or the legacy `@owner/repo`; the packaged `gdam.json` always uses `owner/repo`, and install folders stay `@owner_repo`.
 
 Use `--archive-files` to select the files shipped alongside a native executable. An entry of the form `name=path` gives a repository file its name in the archive.
 
@@ -93,25 +93,23 @@ Each list runs in the order given. Unlisted tests keep their normal order betwee
 
 Use `akros template mise.toml` to review tool versions before changing a pin. Managed projects check the stack template’s Rust, Godot, Node and Bun, or Actionlint versions as applicable. Projects that supply their own Godot installation can declare the matching stable version in `env.GODOT_VERSION`. Run `akros check` after updating the tools and lockfile. Omit `stack_version` to retain the original task configuration.
 
-## Komizo delivery packets
+## Optional Komizo delivery
 
-Godot game and React Native scaffolds declare the [Komizo client](https://github.com/nicodes/komizo#build-and-verify-a-packet) for delivery. Commit the Mise lock entry with the release URL, checksum, and GitHub attestation requirement. Run `mise run setup` to install Komizo alongside the project's other tools. For an existing project, add the following entry under `[tools]` and run `mise lock github:nicodes/komizo`.
+Run `akros init --stack godot-game --with-komizo` or `akros init --stack react-native --with-komizo` to add [Komizo](https://github.com/nicodes/komizo#build-and-verify-a-packet). Without that flag, initialization skips the deployment and operations workflows and the Komizo tool.
+
+For an existing app, add `delivery = "komizo"` beside `stack` in `akros.toml`. Add this entry to `[tools]` in `mise.toml`.
 
 ```toml
-"github:nicodes/komizo" = { version = "v0.7.0", os = ["linux", "macos"], matching = "komizo_", bin = "komizo" }
+"github:nicodes/komizo" = { version = "v0.8.0", os = ["linux", "macos"], matching = "komizo_", bin = "komizo" }
 ```
 
-Build the application's outputs before building a packet. Komizo reads the committed packet manifest, verifies the declared renderer on Linux, and writes the release descriptor and closed inventory to a fresh directory.
+Run `mise lock github:nicodes/komizo`, commit the lock and run `mise run setup`. Review `akros template .github/workflows/deploy.yml` and `akros template .github/workflows/ops.yml` against your delivery policy. The deploy template builds and uploads a packet. Configure publication and host access separately. Pin reusable workflows from `nicodes/komizo/.github/workflows/` to a full commit SHA and pass the same SHA as `komizo-ref`.
+
+Supply `deploy/packet.toml` and build the application outputs before invoking Komizo directly.
 
 ```sh
 komizo packet build deploy/packet.toml .artifacts/delivery
 komizo packet verify .artifacts/delivery "$(git rev-parse HEAD)"
 ```
 
-`akros packet` forwards the same arguments to `komizo` on `PATH`. Set `KOMIZO_BIN` to select an explicit executable. The client checks packet contents and source binding locally during verification. The deployment workflow verifies the inventory's attestation before publication.
-
-`akros check` accepts the delivery workflows from either `nicodes/komizo-actions/.github/workflows/` or `nicodes/komizo/.github/workflows/` while applications move between them, each pinned to a full commit SHA that also appears as `komizo-ref`. Use the location your host operator has admitted. The scaffolds do not name either one. A workflow triggered only by `workflow_call` is a published reusable workflow. It may read its named `workflow_call` secrets and check out its own named repository at a revision passed in as an input, and every other rule still applies.
-
-## Migration
-
-Use `akros init --from-cookbook` to inspect a conversion plan. `akros init --from-cookbook --yes` applies supported Rust CLI and flat Godot add-on conversions. Godot games and React Native applications supply their native Mise tasks and delivery workflows before applying the conversion. Akros preserves those tasks and delivery policies and replaces the legacy integration. Run `mise lock` afterwards to lock the tool versions, then run setup, build, and the repository checks.
+The client checks packet contents and source binding locally. The deployment workflow verifies the inventory's attestation before publication.

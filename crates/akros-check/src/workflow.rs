@@ -20,7 +20,7 @@ const BLACKSMITH_RUNNERS: &[&str] = &[
 ];
 
 pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
-    for required in check.config.stack.required_workflows() {
+    for required in check.config.stack.required_workflows(check.config.delivery) {
         let path = format!("{ROOT}{required}");
         if !paths.contains(&path) {
             check.report(
@@ -187,17 +187,8 @@ fn check_merge_coverage(check: &mut Check<'_>, paths: &BTreeSet<String>) {
     }
 }
 
-/// Locations of the Komizo delivery workflows. Applications move from the first to the second;
-/// both are accepted while the host operator admits the new location.
-const KOMIZO_PROVIDER_ROOTS: &[&str] = &[
-    "nicodes/komizo-actions/.github/workflows/",
-    "nicodes/komizo/.github/workflows/",
-];
-
 fn komizo_provider(action: &str) -> Option<&str> {
-    KOMIZO_PROVIDER_ROOTS
-        .iter()
-        .find_map(|root| action.strip_prefix(root))
+    action.strip_prefix("nicodes/komizo/.github/workflows/")
 }
 
 const VERIFY_WORKFLOWS: &[&str] = &["verify-production.yml", "verify-public-release.yml"];
@@ -783,7 +774,7 @@ mod tests {
         let pin = "f9aaa401b16055648cd2c92c620af7376b91e190";
         let events = BTreeSet::from(["issue_comment", "workflow_dispatch"]);
         let declaration = json!({
-            "uses": format!("nicodes/komizo-actions/.github/workflows/publish-preview-packet.yml@{pin}"),
+            "uses": format!("nicodes/komizo/.github/workflows/publish-preview-packet.yml@{pin}"),
             "with": {"komizo-ref": pin},
         });
         assert!(delegates_delivery("preview.yml", &declaration, &events));

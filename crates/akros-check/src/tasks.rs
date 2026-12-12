@@ -48,6 +48,16 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
             "Define a [tasks] table for the app commands",
         );
     }
+    if check.config.delivery.is_some()
+        && table_path(&mise, &["tools", "github:nicodes/komizo"]).is_none()
+    {
+        check.report_required(
+            Rule::Mise,
+            MISE_PATH,
+            1,
+            "Pin github:nicodes/komizo in [tools] for Komizo delivery",
+        );
+    }
     check_tools(check, &mise);
     if check.config.stack_version.is_some() {
         let validation = read_toml(check.root, LOCK_PATH)

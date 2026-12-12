@@ -1,4 +1,4 @@
-use akros_config::{Config, Pin, Stack};
+use akros_config::{Config, Delivery, Pin, Stack};
 use clap::{Arg, ArgAction, Command, error::ErrorKind};
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -8,7 +8,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
     let mut command = Command::new("akros init")
-        .about("Scaffold a repository or convert its legacy configuration")
+        .about("Scaffold a repository")
         .arg(
             Arg::new("stack")
                 .long("stack")
@@ -19,66 +19,34 @@ pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
                     "react-native",
                     "github-actions",
                 ])
-                .required_unless_present("from-cookbook"),
+                .required(true),
         )
-        .arg(
-            Arg::new("from-cookbook")
-                .long("from-cookbook")
-                .action(ArgAction::SetTrue)
-                .conflicts_with_all(["stack", "force"]),
-        )
-        .arg(
-            Arg::new("yes")
-                .long("yes")
-                .requires("from-cookbook")
-                .action(ArgAction::SetTrue),
-        )
+        .arg(Arg::new("with-komizo").long("with-komizo").action(ArgAction::SetTrue)
+             .help("Add the Komizo client and delivery workflows to a Godot game or React Native app"))
         .arg(Arg::new("version").long("version").value_name("TAG"))
         .arg(Arg::new("force").long("force").action(ArgAction::SetTrue));
     let arguments = command.try_get_matches_from_mut(
         std::iter::once(OsStr::new("akros init")).chain(arguments.iter().map(OsString::as_os_str)),
     )?;
     let version = arguments.get_one::<String>("version").map(String::as_str);
-    if arguments.get_flag("from-cookbook") && !arguments.get_flag("yes") {
-        if version.is_some() {
-            return Err(command
-                .error(
-                    ErrorKind::MissingRequiredArgument,
-                    "Specify --yes to apply a conversion with --version",
-                )
-                .into());
-        }
-        let plan = akros_init::inspect_conversion(&env::current_dir()?)?;
-        println!("{}", serde_json::to_string_pretty(&plan)?);
-        return Ok(());
-    }
-    if arguments.get_flag("from-cookbook") {
-        let pin = akros_init::resolve(version)?;
-        let root = env::current_dir()?;
-        for path in akros_init::apply_conversion(&root, &pin)? {
-            println!("{}", path.strip_prefix(&root)?.display());
-        }
-        let findings = akros_check::check(&root)?;
-        for finding in &findings {
-            eprintln!("{finding}");
-        }
-        if findings
-            .iter()
-            .any(|finding| finding.severity == akros_check::Severity::Error)
-        {
-            return Err(
-                "Conversion files were written and still need the fixes listed above".into(),
-            );
-        }
-        return Ok(());
-    }
     let stack = arguments
         .get_one::<String>("stack")
         .and_then(|value| Stack::parse(value))
         .ok_or("akros init requires --stack")?;
+    let delivery = arguments
+        .get_flag("with-komizo")
+        .then_some(Delivery::Komizo);
+    if delivery.is_some() && !stack.supports_delivery() {
+        return Err(command
+            .error(
+                ErrorKind::ArgumentConflict,
+                "--with-komizo requires godot-game or react-native",
+            )
+            .into());
+    }
     let root = env::current_dir()?;
     let pin = akros_init::resolve(version)?;
-    for path in akros_init::initialize(&root, stack, &pin, arguments.get_flag("force"))? {
+    for path in akros_init::initialize(&root, stack, delivery, &pin, arguments.get_flag("force"))? {
         println!("{}", path.strip_prefix(&root)?.display());
     }
     Ok(())
@@ -96,7 +64,7 @@ pub(super) fn template(path: &OsStr) -> Result<()> {
     } else {
         akros_init::template
     };
-    print!("{}", render(config.stack, path, &pin)?);
+    print!("{}", render(config.stack, config.delivery, path, &pin)?);
     Ok(())
 }
 

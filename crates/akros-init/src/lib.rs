@@ -1,21 +1,19 @@
 #![forbid(unsafe_code)]
 
-mod conversion;
 mod release;
 
-use akros_config::{Pin, Stack};
+use akros_config::{Config, Delivery, Pin, Stack};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Item, Table};
 
-pub use conversion::{apply_conversion, inspect_conversion};
 pub use release::{resolve, resolve_with};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const DELIVERY_TOOL: &str = r#""github:nicodes/komizo" = { version = "v0.7.0", os = ["linux", "macos"], matching = "komizo_", bin = "komizo" }"#;
+const DELIVERY_TOOL: &str = r#""github:nicodes/komizo" = { version = "v0.8.0", os = ["linux", "macos"], matching = "komizo_", bin = "komizo" }"#;
 
 const TEMPLATES: &[(&str, &str)] = &[
     (
@@ -52,7 +50,10 @@ const TEMPLATES: &[(&str, &str)] = &[
     ),
 ];
 
-pub fn template(stack: Stack, path: &str, pin: &Pin) -> Result<String> {
+pub fn template(stack: Stack, delivery: Option<Delivery>, path: &str, pin: &Pin) -> Result<String> {
+    if delivery.is_some() && !stack.supports_delivery() {
+        return Err("Komizo delivery requires godot-game or react-native".into());
+    }
     let source = match (stack, path) {
         (Stack::GodotGame, ".github/workflows/ci.yml") => {
             include_str!("../../../templates/godot-game/.github/workflows/ci.yml")
@@ -66,10 +67,14 @@ pub fn template(stack: Stack, path: &str, pin: &Pin) -> Result<String> {
         (Stack::GithubActions, "mise.toml") => {
             include_str!("../../../templates/github-actions/mise.toml")
         }
-        (Stack::GodotGame | Stack::ReactNative, ".github/workflows/deploy.yml") => {
+        (Stack::GodotGame | Stack::ReactNative, ".github/workflows/deploy.yml")
+            if delivery.is_some() =>
+        {
             include_str!("../../../templates/delivery/deploy.yml")
         }
-        (Stack::GodotGame | Stack::ReactNative, ".github/workflows/ops.yml") => {
+        (Stack::GodotGame | Stack::ReactNative, ".github/workflows/ops.yml")
+            if delivery.is_some() =>
+        {
             include_str!("../../../templates/delivery/ops.yml")
         }
         (Stack::GithubActions | Stack::GodotAddon, ".github/workflows/release.yml") => {
@@ -81,10 +86,13 @@ pub fn template(stack: Stack, path: &str, pin: &Pin) -> Result<String> {
             .ok_or_else(|| format!("no {} template for {path}", stack.as_str()))?,
     };
     let mut rendered = source.to_owned();
-    if path == "mise.toml" && matches!(stack, Stack::GodotGame | Stack::ReactNative) {
+    if path == "mise.toml" && delivery.is_some() {
         rendered = rendered.replacen("[tools]\n", &format!("[tools]\n{DELIVERY_TOOL}\n"), 1);
     }
     if path == "akros.toml" {
+        if delivery.is_some() {
+            rendered = rendered.replace("\n[merge]", "delivery = \"komizo\"\n\n[merge]");
+        }
         rendered = rendered.replace(
             "stack = \"rust-cli\"",
             &format!("stack = \"{}\"", stack.as_str()),
@@ -117,8 +125,13 @@ pub fn template(stack: Stack, path: &str, pin: &Pin) -> Result<String> {
         ))
 }
 
-pub fn managed_template(stack: Stack, path: &str, pin: &Pin) -> Result<String> {
-    let source = template(stack, path, pin)?;
+pub fn managed_template(
+    stack: Stack,
+    delivery: Option<Delivery>,
+    path: &str,
+    pin: &Pin,
+) -> Result<String> {
+    let source = template(stack, delivery, path, pin)?;
     if !matches!(path, "mise.toml" | "akros.toml") {
         return Ok(source);
     }
@@ -135,9 +148,24 @@ pub fn managed_template(stack: Stack, path: &str, pin: &Pin) -> Result<String> {
     Ok(document.to_string())
 }
 
-pub fn initialize(root: &Path, stack: Stack, pin: &Pin, force: bool) -> Result<Vec<PathBuf>> {
+pub fn initialize(
+    root: &Path,
+    stack: Stack,
+    delivery: Option<Delivery>,
+    pin: &Pin,
+    force: bool,
+) -> Result<Vec<PathBuf>> {
+    if force
+        && delivery.is_none()
+        && let Some(existing) = read_existing(root, "akros.toml")?
+        && Config::parse(std::str::from_utf8(&existing.contents)?)?
+            .delivery
+            .is_some()
+    {
+        return Err("Use --with-komizo to preserve existing delivery setup".into());
+    }
     let workflows = stack
-        .required_workflows()
+        .required_workflows(delivery)
         .iter()
         .map(|name| format!(".github/workflows/{name}"));
     let planned = TEMPLATES
@@ -149,7 +177,7 @@ pub fn initialize(root: &Path, stack: Stack, pin: &Pin, force: bool) -> Result<V
         .map(|relative| {
             let path = root.join(&relative);
             let existed = read_existing(root, &relative)?;
-            let generated = template(stack, &relative, pin)?;
+            let generated = managed_template(stack, delivery, &relative, pin)?;
             let contents = match &existed {
                 Some(previous) if relative == "mise.toml" => {
                     merge_mise(std::str::from_utf8(&previous.contents)?, &generated)?
@@ -166,7 +194,7 @@ pub fn initialize(root: &Path, stack: Stack, pin: &Pin, force: bool) -> Result<V
             Ok(Change {
                 path,
                 previous: existed,
-                contents: Some(contents),
+                contents,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -176,13 +204,7 @@ pub fn initialize(root: &Path, stack: Stack, pin: &Pin, force: bool) -> Result<V
 fn apply(planned: Vec<Change>) -> Result<Vec<PathBuf>> {
     let staged = planned
         .iter()
-        .map(|change| {
-            change
-                .contents
-                .as_ref()
-                .map(|contents| stage(&change.path, contents.as_bytes()))
-                .transpose()
-        })
+        .map(|change| stage(&change.path, change.contents.as_bytes()))
         .collect::<io::Result<Vec<_>>>()?;
     let mut committed = Vec::new();
     for (change, file) in planned.iter().zip(staged) {
@@ -212,7 +234,7 @@ fn apply(planned: Vec<Change>) -> Result<Vec<PathBuf>> {
 struct Change {
     path: PathBuf,
     previous: Option<Snapshot>,
-    contents: Option<String>,
+    contents: String,
 }
 
 struct Snapshot {
@@ -264,7 +286,7 @@ fn stage(destination: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
     Ok(file)
 }
 
-fn commit(change: &Change, file: Option<NamedTempFile>) -> io::Result<()> {
+fn commit(change: &Change, file: NamedTempFile) -> io::Result<()> {
     match &change.previous {
         Some(previous) => {
             let metadata = change.path.symlink_metadata()?;
@@ -273,49 +295,30 @@ fn commit(change: &Change, file: Option<NamedTempFile>) -> io::Result<()> {
                     "destination changed while preparing files",
                 ));
             }
-            match file {
-                Some(file) => {
-                    file.as_file().set_permissions(metadata.permissions())?;
-                    file.persist(&change.path).map_err(|error| error.error)?;
-                }
-                None => fs::remove_file(&change.path)?,
-            }
+            file.as_file()
+                .set_permissions(previous.permissions.clone())?;
+            file.persist(&change.path).map_err(|error| error.error)?;
         }
         None => {
-            if let Some(file) = file {
-                file.persist_noclobber(&change.path)
-                    .map_err(|error| error.error)?;
-            }
+            file.persist_noclobber(&change.path)
+                .map_err(|error| error.error)?;
         }
     }
     Ok(())
 }
 
 fn restore(change: &Change) -> io::Result<()> {
-    let unchanged = match &change.contents {
-        Some(contents) => {
-            change.path.symlink_metadata()?.is_file()
-                && fs::read(&change.path)? == contents.as_bytes()
-        }
-        None => match change.path.symlink_metadata() {
-            Ok(_) => false,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-            Err(error) => return Err(error),
-        },
-    };
-    if !unchanged {
+    if !change.path.symlink_metadata()?.is_file()
+        || fs::read(&change.path)? != change.contents.as_bytes()
+    {
         return Err(io::Error::other("destination changed after it was written"));
     }
     if let Some(previous) = &change.previous {
         let file = stage(&change.path, &previous.contents)?;
         file.as_file()
             .set_permissions(previous.permissions.clone())?;
-        match change.contents {
-            Some(_) => file.persist(&change.path),
-            None => file.persist_noclobber(&change.path),
-        }
-        .map_err(|error| error.error)?;
-    } else if change.contents.is_some() {
+        file.persist(&change.path).map_err(|error| error.error)?;
+    } else {
         fs::remove_file(&change.path)?;
     }
     Ok(())

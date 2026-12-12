@@ -475,7 +475,7 @@ fn r_check_recognizes_exact_delivery_delegation() {
         "on:\n  push:\n  workflow_dispatch:\n    inputs: {{source: {{type: string}}}}\n\
          permissions: {{}}\n\
          jobs:\n  publish:\n    permissions: {{packages: write}}\n    \
-         uses: nicodes/komizo-actions/.github/workflows/publish-packet.yml@{pin}\n    \
+         uses: nicodes/komizo/.github/workflows/publish-packet.yml@{pin}\n    \
          with: {{komizo-ref: {pin}}}\n"
     );
     let path = ".github/workflows/deploy.yml";
@@ -520,11 +520,12 @@ fn r_check_recognizes_exact_delivery_delegation() {
 }
 
 #[test]
-fn r_check_accepts_both_locations_of_the_komizo_delivery_workflows() {
+fn r_check_requires_current_komizo_delivery_workflows() {
     let repo = Repository::new();
     let pin = "13d3902afee594cac69f8a7a5a61980a6e2894a3";
     let path = ".github/workflows/deploy.yml";
-    for provider in ["nicodes/komizo-actions", "nicodes/komizo"] {
+    {
+        let provider = "nicodes/komizo";
         let deploy = format!(
             "on:\n  push:\n  workflow_dispatch:\n    inputs: {{source: {{type: string}}}}\n\
              permissions: {{}}\n\
@@ -534,6 +535,8 @@ fn r_check_accepts_both_locations_of_the_komizo_delivery_workflows() {
         );
         repo.write(path, &deploy);
         assert!(repo.findings().is_empty(), "{provider}");
+        repo.write(path, deploy.replace(provider, "nicodes/komizo-actions"));
+        assert!(!repo.findings().is_empty());
         repo.write(
             path,
             format!("{deploy}    concurrency: deploy-production\n"),

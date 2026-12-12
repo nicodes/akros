@@ -24,7 +24,7 @@ fn r_stack_rust_cli_scaffold_matches_the_checker() {
     fs::create_dir(root.join("tests")).unwrap();
     fs::write(root.join("tests/smoke.txt"), "Example app test\n").unwrap();
     fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
-    let written = akros_init::initialize(root, Stack::RustCli, &pin(), false).unwrap();
+    let written = akros_init::initialize(root, Stack::RustCli, None, &pin(), false).unwrap();
     assert_eq!(written.len(), 8);
     fs::write(
         root.join("mise.lock"),
@@ -103,11 +103,14 @@ fn validation_and_publication_have_separate_cache_access() {
 
 #[test]
 fn rendered_scaffolds_cover_all_enrolled_stacks() {
-    for stack in [
-        Stack::GodotGame,
-        Stack::GodotAddon,
-        Stack::ReactNative,
-        Stack::GithubActions,
+    use akros_config::Delivery::Komizo;
+    for (stack, delivery) in [
+        (Stack::GodotGame, None),
+        (Stack::GodotAddon, None),
+        (Stack::ReactNative, None),
+        (Stack::GithubActions, None),
+        (Stack::GodotGame, Some(Komizo)),
+        (Stack::ReactNative, Some(Komizo)),
     ] {
         let fixture = tempdir().unwrap();
         let root = fixture.path();
@@ -126,12 +129,26 @@ fn rendered_scaffolds_cover_all_enrolled_stacks() {
             fs::write(root.join("app/package.json"), "{}\n").unwrap();
             fs::write(root.join("app/bun.lock"), "{}\n").unwrap();
         }
-        akros_init::initialize(root, stack, &pin(), false).unwrap();
+        akros_init::initialize(root, stack, delivery, &pin(), false).unwrap();
+        assert_eq!(akros_config::Config::load(root).unwrap().delivery, delivery);
+        for name in ["deploy.yml", "ops.yml"] {
+            let path = format!(".github/workflows/{name}");
+            assert_eq!(root.join(&path).exists(), delivery.is_some());
+            assert_eq!(
+                akros_init::template(stack, delivery, &path, &pin()).is_ok(),
+                delivery.is_some()
+            );
+        }
+        assert_eq!(
+            akros_config::Config::load(root).unwrap().stack_version,
+            Some(1)
+        );
         let mise = akros_config::read_toml(root, "mise.toml").unwrap();
         let komizo = mise["tools"].get("github:nicodes/komizo");
-        if matches!(stack, Stack::GodotGame | Stack::ReactNative) {
+        if delivery.is_some() {
+            assert!(akros_init::initialize(root, stack, None, &pin(), true).is_err());
             let tool = komizo.unwrap();
-            assert_eq!(tool["version"].as_str(), Some("v0.7.0"));
+            assert_eq!(tool["version"].as_str(), Some("v0.8.0"));
             assert_eq!(tool["matching"].as_str(), Some("komizo_"));
             let deploy = fs::read_to_string(root.join(".github/workflows/deploy.yml")).unwrap();
             assert!(deploy.contains("komizo packet build deploy/packet.toml"));
@@ -173,14 +190,14 @@ output = "prefix"
     let existing = root.join(".github/dependabot.yml");
     fs::write(&existing, "example: unchanged\n").unwrap();
 
-    assert!(akros_init::initialize(root, Stack::RustCli, &pin(), false).is_err());
+    assert!(akros_init::initialize(root, Stack::RustCli, None, &pin(), false).is_err());
     assert!(!root.join("akros.toml").exists());
     assert_eq!(
         fs::read_to_string(&existing).unwrap(),
         "example: unchanged\n"
     );
 
-    akros_init::initialize(root, Stack::RustCli, &pin(), true).unwrap();
+    akros_init::initialize(root, Stack::RustCli, None, &pin(), true).unwrap();
     let mise = fs::read_to_string(root.join("mise.toml")).unwrap();
     for snippet in [
         "# App-owned comment",

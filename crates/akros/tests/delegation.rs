@@ -110,3 +110,23 @@ fn delegation_preserves_arguments_and_exit_status_for_a_cached_binary() {
         .unwrap();
     assert_eq!(result.status.code(), Some(42));
 }
+
+#[test]
+fn agent_commands_report_missing_configuration_as_json() {
+    let app = tempfile::tempdir().unwrap();
+    for args in [
+        &["check", "--format", "json"][..],
+        &["stack", "plan", "--format", "json"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_akros"))
+            .args(args)
+            .current_dir(app.path())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        let value: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["ok"], false);
+        assert!(value["error"].as_str().unwrap().contains("akros.toml"));
+    }
+}
