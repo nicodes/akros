@@ -22,6 +22,8 @@ mise run test
 
 Run `akros check` from an app with `akros.toml` to validate its Mise configuration, action pin, and workflows. Use `akros check --format json` for a versioned result with an `ok` flag, findings and fixes. Use `akros stack plan --format json` for the stack, delivery selection and ordered Mise test tasks without running them. Use `akros check --format github` for GitHub Actions annotations. Composite action repositories can select `stack = "github-actions"` for the CI, release, and dependency workflow checks.
 
+Run `akros inspect` before setup to see the declared stack, Mise commands, managed test order and configuration findings. Use `akros inspect --format json` for the versioned report, which also records the evaluator, the app's action pin and the declared and locked versions of its stack and delivery tools. Commands are reported as Mise argument arrays. The report reads local configuration and uses the running Akros binary even when the app pins a different evaluator. It leaves setup, task execution and release verification to their explicit commands. The `ok` flag describes the local configuration findings from that evaluator.
+
 `akros init --stack <stack>` scaffolds an existing project. Available stacks are `rust-cli`, `godot-game`, `godot-addon`, `react-native`, and `github-actions`. Commit a Mise lock for the generated tool versions and adapt the build and test tasks to the project's authored entry points. New scaffolds use managed tests. Delivery is optional.
 
 Set `[merge] mode = "review"` and `akros = "auto"` to require manual review of dependency updates while allowing isolated Akros pin updates to merge after the robot verifies the published release, its exact tag commit and exact-head CI. If `akros` is omitted, pin updates inherit the repository's merge mode.
@@ -95,7 +97,7 @@ Use `akros template mise.toml` to review tool versions before changing a pin. Ma
 
 ## Optional Komizo delivery
 
-Run `akros init --stack godot-game --with-komizo` or `akros init --stack react-native --with-komizo` to add [Komizo](https://github.com/nicodes/komizo#build-and-verify-a-packet). Without that flag, initialization skips the deployment and operations workflows and the Komizo tool.
+Run `akros init --stack godot-game --with-komizo` or `akros init --stack react-native --with-komizo` to add [Komizo](https://github.com/nicodes/komizo#plan-build-and-verify-a-packet). Without that flag, initialization skips the deployment and operations workflows and the Komizo tool.
 
 For an existing app, add `delivery = "komizo"` beside `stack` in `akros.toml`. Add this entry to `[tools]` in `mise.toml`.
 

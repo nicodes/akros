@@ -2,10 +2,12 @@
 
 mod dependency_paths;
 mod documentation;
+mod inspection;
 mod mise_pypi;
 mod source;
 mod stack;
 mod tasks;
+pub use inspection::inspect;
 pub use stack::test_plan;
 mod workflow;
 
@@ -53,6 +55,13 @@ impl fmt::Display for Finding {
 }
 
 impl Finding {
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rule": self.rule.id(), "severity": self.severity.as_str(), "path": self.path,
+            "line": self.line, "message": self.message, "fix": self.fix()
+        })
+    }
+
     pub fn fix(&self) -> &'static str {
         explain(self.rule.id()).expect("every check rule has a fix")
     }
@@ -191,6 +200,20 @@ pub fn explain(id: &str) -> Option<&'static str> {
 
 pub fn check(root: &Path) -> Result<Vec<Finding>, Box<dyn std::error::Error>> {
     let config = Config::load(root)?;
+    let inputs = tasks::Inputs::load(root);
+    check_loaded(root, &config, &inputs).map(|result| result.findings)
+}
+
+struct CheckResult {
+    findings: Vec<Finding>,
+    test_plan: Option<Vec<String>>,
+}
+
+fn check_loaded(
+    root: &Path,
+    config: &Config,
+    inputs: &tasks::Inputs,
+) -> Result<CheckResult, Box<dyn std::error::Error>> {
     let mut check = Check {
         root,
         config,
@@ -199,17 +222,20 @@ pub fn check(root: &Path) -> Result<Vec<Finding>, Box<dyn std::error::Error>> {
 
     check.pin();
     let paths = source::paths(root)?;
-    tasks::check(&mut check, &paths);
+    let test_plan = tasks::check(&mut check, &paths, inputs);
     workflow::check(&mut check, &paths);
     source::check(&mut check, &paths);
     documentation::check(&mut check);
 
-    Ok(check.findings)
+    Ok(CheckResult {
+        findings: check.findings,
+        test_plan,
+    })
 }
 
 struct Check<'a> {
     root: &'a Path,
-    config: Config,
+    config: &'a Config,
     findings: Vec<Finding>,
 }
 

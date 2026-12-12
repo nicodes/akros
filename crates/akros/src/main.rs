@@ -4,6 +4,7 @@ mod clean;
 mod enrollment;
 mod github_artifacts;
 mod godot;
+mod inspect;
 mod process_output;
 mod publication;
 mod reconciliation;
@@ -18,6 +19,7 @@ use std::process::ExitCode;
 const HELP: &str = "Usage: akros <command>
 
 Commands:
+  inspect   Describe the app and its declared commands [--format json]
   stack     Preview managed tests with plan [--format json] or run them with test
   check     Check the current repository [--format json|github]
   clean     Remove declared generated outputs
@@ -33,6 +35,18 @@ Commands:
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
+    match arguments.as_slice() {
+        [] => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        [argument] if matches!(argument.to_str(), Some("help" | "--help" | "-h")) => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        [command, rest @ ..] if command == "inspect" => return inspect::run(rest),
+        _ => {}
+    }
     if let Some(result) = runtime::dispatch(&arguments) {
         return result;
     }
@@ -85,13 +99,11 @@ fn main() -> ExitCode {
         _ => {}
     }
     let command = match arguments.as_slice() {
-        [] => Some("help"),
         [argument] => argument.to_str(),
         _ => None,
     };
 
     match command {
-        Some("help" | "--help" | "-h") => println!("{HELP}"),
         Some("version" | "--version" | "-V") => {
             runtime::print_version();
         }
@@ -151,15 +163,7 @@ fn check(format: Option<&str>) -> ExitCode {
                 .iter()
                 .any(|f| f.severity == akros_check::Severity::Error);
             if format == Some("json") {
-                let rows: Vec<_> = findings
-                    .iter()
-                    .map(|f| {
-                        serde_json::json!({
-                            "rule": f.rule.id(), "severity": f.severity.as_str(), "path": f.path,
-                            "line": f.line, "message": f.message, "fix": f.fix()
-                        })
-                    })
-                    .collect();
+                let rows: Vec<_> = findings.iter().map(akros_check::Finding::json).collect();
                 println!(
                     "{}",
                     serde_json::json!({"version": 1, "ok": !failed, "findings": rows})
