@@ -171,6 +171,68 @@ fn fleet_preflights_all_projects_and_only_applies_the_reviewed_changes() {
 }
 
 #[test]
+fn fleet_preflight_rejects_a_newly_coupled_godot_pin_before_editing_any_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let first = project(root, "a");
+    let second = project(root, "b");
+    let simple = "[env]\nGODOT_VERSION = '4.7.2'\n";
+    let coupled = format!("{simple}GODOT_EXPECTED_VERSION = '4.7.2.stable.official.fixture'\n");
+    let second_manifest = second.join("mise.toml");
+    fs::write(&second_manifest, simple).unwrap();
+    let inventory = "version=1\nprojects=['a','b']\n[profiles.python]\npython='3.13.1'\n[profiles.engine]\ngodot='4.7.3'\n[assignments]\na=['python']\nb=['engine']\n";
+    fs::write(root.join("local.toml"), inventory).unwrap();
+
+    let preview = |ok| run(root, &["upgrade", "plan", "--inventory", "local.toml"], ok);
+    let apply = || {
+        run(
+            root,
+            &[
+                "upgrade",
+                "apply",
+                "--inventory",
+                "local.toml",
+                "--plan",
+                "plan.json",
+                "--state-dir",
+                ".operations",
+            ],
+            false,
+        )
+    };
+    let save = |report: &Value| fs::write(root.join("plan.json"), report.to_string()).unwrap();
+    let initial = preview(true);
+    assert_eq!(initial["summary"]["drift"], 2);
+    save(&initial);
+
+    fs::write(&second_manifest, &coupled).unwrap();
+    let stale = apply();
+    assert!(
+        stale["error"]
+            .as_str()
+            .unwrap()
+            .contains("no longer matches")
+    );
+
+    let blocked = preview(false);
+    assert_eq!(blocked["summary"]["blocked"], 1);
+    save(&blocked);
+    assert!(
+        apply()["error"]
+            .as_str()
+            .unwrap()
+            .contains("blocked projects")
+    );
+    assert!(!root.join(".operations").exists());
+    assert_eq!(fs::read_to_string(second_manifest).unwrap(), coupled);
+    assert!(
+        fs::read_to_string(first.join("mise.toml"))
+            .unwrap()
+            .contains("3.12.1")
+    );
+}
+
+#[test]
 fn fleet_evidence_is_scoped_to_each_observed_revision() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -204,6 +266,28 @@ fn fleet_evidence_is_scoped_to_each_observed_revision() {
             );
         }
     }
+}
+
+#[test]
+fn fleet_inspect_preserves_blocked_configuration_diagnostics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let app = project(root, "app");
+    fs::write(app.join("akros.toml"), "version=1\nstack='unknown'\n").unwrap();
+
+    let report = run(root, &["inspect"], false);
+    let row = &report["projects"][0];
+    assert_eq!(row["status"], "blocked");
+    let diagnostic = &row["inspection"]["error"];
+    assert_eq!(diagnostic["code"], "CONFIG_INPUT");
+    assert_eq!(diagnostic["path"], "akros.toml");
+    assert_eq!(diagnostic["severity"], "error");
+    assert!(diagnostic["fix"].is_string());
+    assert_eq!(row["error"], diagnostic["message"]);
+
+    let drift = run(root, &["drift"], false);
+    assert_eq!(drift["projects"][0]["error"], row["error"]);
+    assert!(drift["projects"][0].get("inspection").is_none());
 }
 
 #[test]
