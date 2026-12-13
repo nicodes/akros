@@ -37,6 +37,14 @@ pub(super) fn run(arguments: &[OsString]) -> ExitCode {
 }
 
 fn display(report: &Value) {
+    if let Some(project) = report.get("project").filter(|v| v.is_object()) {
+        println!(
+            "{} · {} · {}",
+            field(&project["name"]),
+            field(&project["kind"]),
+            field(&project["component"])
+        );
+    }
     let evaluator = &report["evaluator"];
     let pin = &report["action_pin"];
     if let Some(tag) = pin["tag"].as_str() {

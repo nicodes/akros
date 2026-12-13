@@ -7,7 +7,7 @@ Akros is a Rust CLI for scaffolding repositories, checking build, test, and rele
 Install Akros with Mise or download an archive for your platform. [GitHub Releases](https://github.com/nicodes/akros/releases)
 
 ```sh
-mise use --global github:nicodes/akros@0.5.0
+mise use --global github:nicodes/akros@0.6.0
 ```
 
 ## Development
@@ -27,6 +27,19 @@ Run `akros inspect` before setup to see the declared stack, Mise commands, manag
 `akros init --stack <stack>` scaffolds an existing project. Available stacks are `rust-cli`, `godot-game`, `godot-addon`, `react-native`, and `github-actions`. Commit a Mise lock for the generated tool versions and adapt the build and test tasks to the project's authored entry points. New scaffolds use managed tests. Delivery is optional.
 
 Set `[merge] mode = "review"` and `akros = "auto"` to require manual review of dependency updates while allowing isolated Akros pin updates to merge after the robot verifies the published release, its exact tag commit and exact-head CI. If `akros` is omitted, pin updates inherit the repository's merge mode.
+
+### Project identity
+
+Identify one project and component per checkout with an optional section in `akros.toml`. Multiple components can share the same project name.
+
+```toml
+[project]
+name = "Harbor"
+kind = "product"
+component = "client"
+```
+
+Choose `foundation`, `tool`, `package`, `product` or `support` for the role of this repository. The role is descriptive. Stack policy and delivery remain explicit. Inspection reports the project, selectable task capabilities, configuration health and recommended actions with diagnostic codes. A missing identity is reported as null. Configuration health describes local checks only.
 
 ### Repository checks
 
@@ -82,7 +95,7 @@ akros fleet inspect --root ./workspace --format json
 akros fleet drift --root ./workspace --inventory ./fleet.toml
 akros fleet upgrade plan --root ./workspace --inventory ./fleet.toml > review.json
 # Read review.json before applying it.
-akros fleet upgrade apply --root ./workspace --inventory ./fleet.toml --plan review.json
+akros fleet upgrade apply --root ./workspace --inventory ./fleet.toml --plan review.json --state-dir ./private-state
 ```
 
 The default root is the current directory. Discovery stops at each Git checkout and selects those with an `akros.toml`. It skips directory symlinks, hidden directories, vendor, node_modules and target. Use an external inventory to select only specific projects, including worktrees in hidden directories. Paths in the inventory are relative to the root. An explicit missing or invalid checkout blocks the plan. Use an active inventory or exclude archived directories when working with historical clones. Discovery does not query a hosting provider.
@@ -105,11 +118,47 @@ rust = "1.94.0"
 
 Omit `projects` to discover the workspace. Profiles add exact version requirements to assigned projects. Give exceptions their own profile. Conflicting requirements block the plan. Profiles cannot change the Akros or Komizo release identity. Update those providers through the repository's reviewed release workflow.
 
-All four operations emit versioned JSON. Inspection includes the full local report per project. Drift returns a nonzero exit code for drift, invalid configuration or blocked projects. A project without managed SDK requirements is marked unmanaged when its configuration passes. Planning can succeed with outstanding changes. Read `configuration_ok`, `edits.changes`, `edits.blocked` and `edits.next_argv` separately.
+These operations emit versioned JSON. Inspection includes the full local report per project. Drift returns a nonzero exit code for drift, invalid configuration or blocked projects. A project without managed SDK requirements is marked unmanaged when its configuration passes. Planning can succeed with outstanding changes. Read `configuration_ok`, `edits.changes`, `edits.blocked` and `edits.next_argv` separately.
 
 Apply recomputes the entire plan before any write and rejects a changed plan or blocked project. It replaces only reviewed, existing, simple version strings in `mise.toml`, preserving comments and other task content. Use exact semantic versions for automated edits. Coupled download options and checksums may require manual review. Writes are atomic per file. A later failure reports which projects were already written. The apply report describes inputs before the changes.
 
 Run each returned lock command in the indicated checkout after review, check the resulting lockfile and repeat the plan. Use the pinned check and the project's setup, build and tests to validate the result. Fleet operations never run project tasks, update locks, publish or deploy.
+
+### Dependencies and change impact
+
+```sh
+akros fleet graph --root ./workspace --inventory ./fleet.toml
+akros fleet dependents services/weather --root ./workspace --inventory ./fleet.toml
+akros fleet impact services/weather --root ./workspace --inventory ./fleet.toml
+```
+
+Use exact checkout paths as keys. Graph commands accept explicit Git checkouts without Akros configuration. To keep ownership or relationships outside a repository, add these tables to the inventory above.
+
+```toml
+[identities."games/harbor"]
+name = "Harbor"
+kind = "product"
+component = "client"
+
+[dependencies]
+"games/harbor" = ["services/weather"]
+```
+
+Conflicting project identities are rejected. Graph edges run from consumer to dependency and include their evidence. Akros compares local manifest references with selected checkouts and their Git origins. Supported sources include Cargo, npm package manifests, Godot add-ons, Mise and GitHub Actions. Explicit edges cover dependencies such as remote APIs. Unselected repositories, implicit runtime use and unsupported manifest formats can leave gaps. The graph reads working files, so check each source before using its results to plan changes.
+
+Dependents lists direct consumers. Impact includes the changed checkout in a dependency-first order and returns the affected consumers separately. Cycles within that set produce a nonzero exit status with the affected projects, cycle groups and a null order.
+
+### Resume an upgrade
+
+Use a private operation directory outside version control. Each upgrade apply requires `--state-dir`. It saves the reviewed plan before writing changes and records progress per checkout.
+
+```sh
+akros operations list --state-dir ./private-state
+akros operations inspect "$id" --state-dir ./private-state
+akros operations resume "$id" --state-dir ./private-state
+```
+
+Select the operation ID returned by apply or list. Resume checks the original workspace, evaluator, commits, configuration and reviewed Mise inputs before continuing. It recognizes completed writes and pauses on unexpected changes. Resolve those changes or generate a fresh plan. Keep operation files private on shared systems. Completion covers the approved edits only. Lock updates, pull requests, CI and deployments remain separate stages.
 
 ### Compare commit evidence
 
@@ -129,6 +178,8 @@ Pass `--evidence results.json` to attach observations from your own CI or deploy
   }
 }
 ```
+
+Use a per-project `"not_applicable": ["authenticated"]` list for stages that do not apply. Providing a receipt for an excluded stage is an error. Unreported stages remain unknown.
 
 The optional stages are `ci`, `deployment`, `live` and `authenticated`. Each observation applies only to the recorded commit. A different revision reports stale and missing evidence reports unknown. Akros compares supplied records without authenticating their issuer. `managed_inputs_match_head` compares only the local Akros configuration, action pin, Mise file and lock to that commit. It can be unknown. Use fresh evidence for every newly committed change.
 

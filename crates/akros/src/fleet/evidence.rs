@@ -14,6 +14,8 @@ pub(super) struct Evidence {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Observations {
+    #[serde(default)]
+    not_applicable: Vec<String>,
     ci: Option<Observation>,
     deployment: Option<Observation>,
     live: Option<Observation>,
@@ -57,16 +59,38 @@ impl Evidence {
         if evidence.version != 1 {
             return Err("Expected evidence version 1".into());
         }
+        for (key, observations) in &evidence.projects {
+            for stage in &observations.not_applicable {
+                let supplied = match stage.as_str() {
+                    "ci" => observations.ci.is_some(),
+                    "deployment" => observations.deployment.is_some(),
+                    "live" => observations.live.is_some(),
+                    "authenticated" => observations.authenticated.is_some(),
+                    _ => return Err(format!("Unknown verification stage {stage} for {key}")),
+                };
+                if supplied {
+                    return Err(format!(
+                        "Conflicting receipt and not_applicable for {key} {stage}"
+                    ));
+                }
+            }
+        }
         Ok(evidence)
     }
     pub fn report(&self, key: &str, head: &str) -> Value {
         let rows = self.projects.get(key);
-        json!({
+        let mut result = json!({
             "origin":"supplied","scope":"committed_revision_only",
             "ci":summarize(rows.and_then(|r|r.ci.as_ref()),head),
             "deployment":summarize(rows.and_then(|r|r.deployment.as_ref()),head),
             "live":summarize(rows.and_then(|r|r.live.as_ref()),head),
             "authenticated":summarize(rows.and_then(|r|r.authenticated.as_ref()),head)
-        })
+        });
+        if let Some(rows) = rows {
+            for stage in &rows.not_applicable {
+                result[stage] = json!({"state":"not_applicable"});
+            }
+        }
+        result
     }
 }

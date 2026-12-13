@@ -47,7 +47,46 @@ impl std::error::Error for Error {}
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct Project {
+    pub name: String,
+    pub kind: String,
+    pub component: String,
+}
+
+impl Project {
+    pub fn validate(&self) -> Result<(), Error> {
+        if !matches!(
+            self.kind.as_str(),
+            "foundation" | "tool" | "package" | "product" | "support"
+        ) {
+            return Err(Error::new(
+                "akros.toml:project.kind",
+                "expected foundation, tool, package, product or support",
+            ));
+        }
+        for (field, value) in [("name", &self.name), ("component", &self.component)] {
+            if value.trim().is_empty()
+                || value.trim() != value
+                || value.len() > 128
+                || value.chars().any(char::is_control)
+            {
+                return Err(Error::new(
+                    format!("akros.toml:project.{field}"),
+                    "expected a trimmed, nonempty label up to 128 bytes without control characters",
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({"name":self.name,"kind":self.kind,"component":self.component})
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
+    pub project: Option<Project>,
     pub version: u32,
     pub stack: Stack,
     pub delivery: Option<Delivery>,
@@ -123,6 +162,9 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), Error> {
+        if let Some(project) = &self.project {
+            project.validate()?;
+        }
         if self.delivery.is_some() && !self.stack.supports_delivery() {
             return Err(Error::new(
                 format!("{CONFIG_PATH}:delivery"),
@@ -493,7 +535,7 @@ impl Rule {
     }
 }
 
-fn is_relative_path(path: &str) -> bool {
+pub fn is_relative_path(path: &str) -> bool {
     !path.is_empty()
         && !path.contains(['\\', ':'])
         && path
