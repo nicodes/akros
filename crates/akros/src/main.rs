@@ -21,7 +21,8 @@ const HELP: &str = "Usage: akros <command>
 
 Commands:
   inspect   Describe the app and its declared commands [--format json]
-  fleet     Inspect a workspace, compare requirements and review Mise upgrades
+  fleet     Inspect, graph dependencies, assess impact and upgrade a workspace
+  operations  List, inspect or resume approved upgrades
   stack     Preview managed tests with plan [--format json] or run them with test
   check     Check the current repository [--format json|github]
   clean     Remove declared generated outputs
@@ -47,6 +48,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         [command, rest @ ..] if command == "inspect" => return inspect::run(rest),
+        [command, rest @ ..] if command == "operations" => return fleet::operations_cli(rest),
         [command, rest @ ..] if command == "fleet" => return fleet::run(rest),
         _ => {}
     }

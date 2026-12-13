@@ -6,7 +6,36 @@ use std::path::Path;
 
 /// Describe the repository with the running Akros version, without bootstrapping any tools.
 pub fn inspect(root: Option<&Path>, evaluator_version: &str, evaluator_commit: &str) -> Value {
+    let mut report = describe(root, evaluator_version, evaluator_commit);
+    let mut capabilities: Vec<_> = report["commands"]
+        .as_object()
+        .into_iter()
+        .flat_map(|commands| commands.keys())
+        .cloned()
+        .collect();
+    capabilities.sort();
+    report["capabilities"] = json!(capabilities);
+    let mut actions = Vec::new();
+    if let Some(error) = report.get("error") {
+        actions.push(error.clone());
+    }
+    for finding in report["findings"].as_array().into_iter().flatten() {
+        actions.push(json!({"code":finding["rule"], "severity":finding["severity"], "path":finding["path"], "line":finding["line"], "fix":finding["fix"]}));
+    }
+    report["configuration_health"] = json!(if report["ok"] != true {
+        "invalid"
+    } else if actions.is_empty() {
+        "valid"
+    } else {
+        "warnings"
+    });
+    report["recommended_actions"] = Value::Array(actions);
+    report
+}
+
+fn describe(root: Option<&Path>, evaluator_version: &str, evaluator_commit: &str) -> Value {
     let mut report = json!({
+        "project":null,
         "version": 1,
         "ok": false,
         "evaluator": {
@@ -73,6 +102,9 @@ pub fn inspect(root: Option<&Path>, evaluator_version: &str, evaluator_commit: &
             return report;
         }
     };
+    if let Some(project) = &config.project {
+        report["project"] = project.json();
+    }
     report["stack"] = json!({
         "name": config.stack.as_str(),
         "version": config.stack_version,
@@ -107,7 +139,7 @@ pub fn inspect(root: Option<&Path>, evaluator_version: &str, evaluator_commit: &
 }
 
 fn diagnostic(path: &str, message: &str, fix: &str) -> Value {
-    json!({"path": path, "message": message, "fix": fix})
+    json!({"code": if path == CONFIG_PATH {"CONFIG_INPUT"} else {"CHECKOUT_INPUT"}, "severity":"error","path": path, "message": message, "fix": fix})
 }
 
 fn tools(config: Option<&Config>, inputs: &tasks::Inputs) -> Map<String, Value> {

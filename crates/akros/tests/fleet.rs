@@ -129,6 +129,8 @@ fn fleet_preflights_all_projects_and_only_applies_the_reviewed_changes() {
             &[
                 "upgrade",
                 "apply",
+                "--state-dir",
+                ".operations",
                 "--inventory",
                 "local.toml",
                 "--plan",
@@ -174,7 +176,7 @@ fn fleet_evidence_is_scoped_to_each_observed_revision() {
     let root = tmp.path();
     let app = project(root, "app");
     let sha = git(&app, &["rev-parse", "HEAD"]);
-    let data = json!({"version":1,"projects":{"app":{
+    let mut data = json!({"version":1,"projects":{"app":{
         "ci":{"source":sha,"reference":"run-1","passed":true},
         "deployment":{"source":"another","reference":"run-2","passed":true},
         "live":{"source":sha,"reference":"run-3","passed":false}
@@ -190,5 +192,119 @@ fn fleet_evidence_is_scoped_to_each_observed_revision() {
         ("authenticated", "unknown"),
     ] {
         assert_eq!(app["verification"][name]["state"], state);
+    }
+    for (stage, ok) in [("authenticated", true), ("live", false), ("bogus", false)] {
+        data["projects"]["app"]["not_applicable"] = json!([stage]);
+        fs::write(root.join("results.json"), data.to_string()).unwrap();
+        let result = run(root, &["inspect", "--evidence", "results.json"], ok);
+        if ok {
+            assert_eq!(
+                result["projects"][0]["verification"][stage]["state"],
+                "not_applicable"
+            );
+        }
+    }
+}
+
+#[test]
+fn fleet_resolves_component_ownership_and_rejects_conflicts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let app = project(root, "app");
+    let identity = "name='Example'\nkind='product'\ncomponent='cli'\n";
+    fs::write(
+        app.join("akros.toml"),
+        format!("version=1\nstack='rust-cli'\n[project]\n{identity}"),
+    )
+    .unwrap();
+    let result = run(root, &["inspect"], true);
+    let row = &result["projects"][0];
+    assert_eq!(row["project"]["component"], "cli");
+    assert_eq!(row["inspection"]["capabilities"], json!(["test"]));
+    assert_eq!(row["inspection"]["configuration_health"], "invalid");
+    assert!(
+        !row["inspection"]["recommended_actions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    fs::write(
+        root.join("inventory"),
+        format!("version=1\n[identities.app]\n{identity}"),
+    )
+    .unwrap();
+    let args = ["inspect", "--inventory", "inventory"];
+    assert_eq!(
+        run(root, &args, true)["projects"][0]["project"]["kind"],
+        "product"
+    );
+    for invalid in [
+        "kind='other'",
+        "name='  '",
+        "component='other'",
+        "component='bad\\nlabel'",
+    ] {
+        let field = invalid.split('=').next().unwrap();
+        let original = identity.lines().find(|s| s.starts_with(field)).unwrap();
+        fs::write(
+            root.join("inventory"),
+            format!(
+                "version=1\n[identities.app]\n{}",
+                identity.replace(original, invalid)
+            ),
+        )
+        .unwrap();
+        assert_eq!(run(root, &args, false)["ok"], false);
+    }
+}
+
+#[test]
+fn graph_includes_explicit_native_projects_and_operation_history_is_queryable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    project(root, "a");
+    let b = project(root, "b");
+    fs::remove_file(b.join("akros.toml")).unwrap();
+    fs::write(root.join("scope.toml"),"version=1\nprojects=['a','b']\n[dependencies]\na=['b']\n[identities.b]\nname='Example'\nkind='tool'\ncomponent='cli'").unwrap();
+    let impact = run(root, &["impact", "b", "--inventory", "scope.toml"], true);
+    assert_eq!(impact["order"], json!(["b", "a"]));
+    assert_eq!(impact["inventory"]["b"]["project"]["name"], "Example");
+    assert_eq!(
+        run(
+            root,
+            &["dependents", "b", "--inventory", "scope.toml"],
+            true
+        )["direct_dependents"],
+        json!(["a"])
+    );
+    let plan = run(root, &["upgrade", "plan"], true);
+    fs::write(root.join("review"), plan.to_string()).unwrap();
+    let result = run(
+        root,
+        &[
+            "upgrade",
+            "apply",
+            "--state-dir",
+            ".journal",
+            "--plan",
+            "review",
+        ],
+        true,
+    );
+    let id = result["operation_id"].as_str().unwrap();
+    for args in [vec!["list"], vec!["inspect", id], vec!["resume", id]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_akros"))
+            .arg("operations")
+            .args(args)
+            .args(["--state-dir", ".journal"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(id));
     }
 }

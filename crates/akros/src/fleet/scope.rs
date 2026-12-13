@@ -8,6 +8,10 @@ use std::path::{Component, Path, PathBuf};
 #[serde(deny_unknown_fields)]
 pub(super) struct Inventory {
     version: u32,
+    #[serde(default)]
+    dependencies: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    identities: BTreeMap<String, akros_config::Project>,
     projects: Option<Vec<String>>,
     #[serde(default)]
     exclude: Vec<String>,
@@ -17,8 +21,14 @@ pub(super) struct Inventory {
     assignments: BTreeMap<String, Vec<String>>,
 }
 
+pub(super) struct Selection {
+    pub members: BTreeMap<String, Pins>,
+    pub dependencies: BTreeMap<String, Vec<String>>,
+    pub identities: BTreeMap<String, akros_config::Project>,
+}
+
 impl Inventory {
-    pub fn load(path: Option<&Path>, root: &Path) -> Result<BTreeMap<String, Pins>, String> {
+    pub fn load(path: Option<&Path>, root: &Path) -> Result<Selection, String> {
         let source = match path {
             Some(file) => read(file)?,
             None => "version = 1".to_owned(),
@@ -77,7 +87,24 @@ impl Inventory {
                 }
             }
         }
-        Ok(selected)
+        for (consumer, dependencies) in &policy.dependencies {
+            for key in std::iter::once(consumer).chain(dependencies) {
+                if !selected.contains_key(key) {
+                    return Err(format!("Dependency references unselected checkout {key}"));
+                }
+            }
+        }
+        for (key, project) in &policy.identities {
+            if !selected.contains_key(key) {
+                return Err(format!("Identity for unselected checkout {key}"));
+            }
+            project.validate().map_err(|e| e.to_string())?;
+        }
+        Ok(Selection {
+            members: selected,
+            dependencies: policy.dependencies,
+            identities: policy.identities,
+        })
     }
 }
 
@@ -152,7 +179,7 @@ fn discover(
     Ok(())
 }
 
-pub(super) fn checkout(root: &Path, key: &str) -> Result<PathBuf, String> {
+pub(super) fn repository(root: &Path, key: &str) -> Result<PathBuf, String> {
     valid(key)?;
     let mut path = root.to_path_buf();
     if key != "." {
@@ -170,6 +197,11 @@ pub(super) fn checkout(root: &Path, key: &str) -> Result<PathBuf, String> {
     {
         return Err("Expected a Git checkout".into());
     }
+    Ok(path)
+}
+
+pub(super) fn checkout(root: &Path, key: &str) -> Result<PathBuf, String> {
+    let path = repository(root, key)?;
     if !path
         .join("akros.toml")
         .symlink_metadata()

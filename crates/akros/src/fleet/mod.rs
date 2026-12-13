@@ -1,5 +1,7 @@
 mod edits;
 mod evidence;
+mod graph;
+mod operations;
 mod scope;
 
 use crate::{regular_file, runtime};
@@ -121,7 +123,7 @@ fn analyze(
     };
     let mut row = json!({
         "path":key,"source":head,"config_sha256":format!("{:x}",Sha256::digest(config.as_bytes())),
-        "stack":report["stack"],"action_pin":report["action_pin"],
+        "project":report["project"], "stack":report["stack"],"action_pin":report["action_pin"],
         "configuration_ok":report["ok"],"status":status,"targets":targets,"edits":edits,
         "verification":evidence.report(key,&head),
         "managed_inputs_match_head":committed_inputs(&path,&head)
@@ -135,12 +137,18 @@ fn analyze(
 fn options() -> Command {
     let mut cmd = Command::new("akros fleet")
         .about("Review local checkouts with the running evaluator. Only apply writes files.")
+        .arg(Arg::new("operation").required(true).value_parser([
+            "inspect",
+            "drift",
+            "upgrade",
+            "graph",
+            "dependents",
+            "impact",
+        ]))
         .arg(
-            Arg::new("operation")
-                .required(true)
-                .value_parser(["inspect", "drift", "plan", "apply", "upgrade"]),
+            Arg::new("step")
+                .help("plan or apply for upgrade, checkout path for impact and dependents"),
         )
-        .arg(Arg::new("step").value_parser(["plan", "apply"]))
         .arg(
             Arg::new("format")
                 .long("format")
@@ -155,6 +163,10 @@ fn options() -> Command {
             "Optional JSON observations keyed by checkout and commit",
         ),
         ("plan", "Reviewed plan JSON required for apply"),
+        (
+            "state-dir",
+            "Private operation directory required for apply",
+        ),
     ] {
         cmd = cmd.arg(
             Arg::new(name)
@@ -172,7 +184,11 @@ fn execute(args: &clap::ArgMatches) -> Result<(Value, bool), String> {
         args.get_one::<String>("operation").unwrap().as_str(),
         args.get_one::<String>("step"),
     ) {
-        ("upgrade", Some(step)) => step.as_str(),
+        ("upgrade", Some(step)) if matches!(step.as_str(), "plan" | "apply") => step.as_str(),
+        (action @ ("impact" | "dependents"), Some(_)) => action,
+        ("impact" | "dependents", None) => {
+            return Err("Supply the exact inventory path of a checkout".into());
+        }
         ("upgrade", None) | (_, Some(_)) => {
             return Err("Use fleet upgrade plan or fleet upgrade apply".into());
         }
@@ -180,6 +196,9 @@ fn execute(args: &clap::ArgMatches) -> Result<(Value, bool), String> {
     };
     if (command == "apply") != option("plan").is_some() {
         return Err("Only apply requires --plan FILE".into());
+    }
+    if (command == "apply") != option("state-dir").is_some() {
+        return Err("Only upgrade apply requires --state-dir DIR".into());
     }
     for name in [
         "GIT_DIR",
@@ -199,17 +218,65 @@ fn execute(args: &clap::ArgMatches) -> Result<(Value, bool), String> {
         .unwrap_or(Path::new("."))
         .canonicalize()
         .map_err(|e| format!("Cannot open workspace: {e}"))?;
-    let members = Inventory::load(option("inventory"), &root)?;
+    let selection = Inventory::load(option("inventory"), &root)?;
+    let members = selection.members;
+    if matches!(command, "graph" | "impact" | "dependents") {
+        if option("evidence").is_some() {
+            return Err("Use fleet inspect to compare verification evidence".into());
+        }
+        let keys = members.keys().cloned().collect();
+        let mut report = graph::run(
+            &root,
+            &keys,
+            &selection.dependencies,
+            command,
+            args.get_one::<String>("step").map(String::as_str),
+        )?;
+        report["version"] = json!(1);
+        report["operation"] = json!(command);
+        let mut projects = BTreeMap::new();
+        for key in &keys {
+            let path = scope::repository(&root, key)?;
+            let declared = if path
+                .join("akros.toml")
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            {
+                let path = checkout(&root, key)?;
+                akros_config::Config::parse(&read(&path.join("akros.toml"))?)
+                    .map_err(|e| format!("{key}: {e}"))?
+                    .project
+            } else {
+                None
+            };
+            let explicit = selection.identities.get(key);
+            if let (Some(a), Some(b)) = (&declared, explicit)
+                && a != b
+            {
+                return Err(format!("Conflicting project identity for {key}"));
+            }
+            projects.insert(key,json!({"project":declared.as_ref().or(explicit).map(akros_config::Project::json),"source":revision(&path)?}));
+        }
+        report["inventory"] = json!(projects);
+        let success = report["ok"] == true;
+        return Ok((report, success));
+    }
     let evidence = Evidence::load(option("evidence"))?;
     let mut projects = Vec::new();
     let mut identities = BTreeSet::new();
     for (key, pins) in members {
-        let row =
+        let mut row =
             analyze(&root, &key, pins, &evidence, command == "inspect").unwrap_or_else(|error| {
                 json!({
                     "path":key,"status":"blocked","error":error
                 })
             });
+        if let Some(identity) = selection.identities.get(&key) {
+            if !row["project"].is_null() && row["project"] != identity.json() {
+                return Err(format!("Conflicting project identity for {key}"));
+            }
+            row["project"] = identity.json();
+        }
         if row["status"] != "blocked"
             && !identities.insert(root.join(&key).canonicalize().map_err(|e| e.to_string())?)
         {
@@ -221,7 +288,7 @@ fn execute(args: &clap::ArgMatches) -> Result<(Value, bool), String> {
     let blocked = count("blocked");
     let drift = count("drift");
     let success = blocked == 0 && (command != "drift" || (drift == 0 && count("invalid") == 0));
-    let mut report = json!({
+    let report = json!({
         "version":1,"operation":if command=="apply" {"plan"} else {command},
         "root":root,"ok":success,
         "evaluator":{"version":runtime::VERSION,"commit":runtime::BUILD_SHA},
@@ -241,35 +308,7 @@ fn execute(args: &clap::ArgMatches) -> Result<(Value, bool), String> {
         if blocked > 0 {
             return Err("Resolve blocked projects before applying changes".into());
         }
-        let mut written = Vec::new();
-        for row in &projects {
-            if row["edits"]["changes"] == json!([]) {
-                continue;
-            }
-            let key = row["path"].as_str().unwrap();
-            let targets: Pins =
-                serde_json::from_value(row["targets"].clone()).map_err(|e| e.to_string())?;
-            let result = checkout(&root, key).and_then(|path| {
-                let current = read(&path.join("akros.toml"))?;
-                if revision(&path)? != row["source"]
-                    || format!("{:x}", Sha256::digest(current.as_bytes())) != row["config_sha256"]
-                {
-                    return Err("Checkout changed after preflight".into());
-                }
-                edits::apply(&path, &targets, &row["edits"])
-            });
-            if let Err(error) = result {
-                return Ok((
-                    json!({"version":1,"operation":"apply","ok":false,"written":written,"project":key,"error":error}),
-                    false,
-                ));
-            }
-            written.push(key);
-        }
-        report["operation"] = json!("apply");
-        report["written"] = json!(written);
-        report["summary_before"] = report.as_object_mut().unwrap().remove("summary").unwrap();
-        report["projects_before"] = report.as_object_mut().unwrap().remove("projects").unwrap();
+        return operations::apply(option("state-dir").unwrap(), report);
     }
     Ok((report, success))
 }
@@ -296,4 +335,54 @@ pub(super) fn run(arguments: &[OsString]) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+pub(super) fn operations_cli(arguments: &[OsString]) -> ExitCode {
+    let cmd = Command::new("akros operations")
+        .about("Inspect or resume local upgrades without re-running completed edits")
+        .arg(
+            Arg::new("action")
+                .required(true)
+                .value_parser(["list", "inspect", "resume"]),
+        )
+        .arg(Arg::new("id").help("Operation ID from an approved apply or operations list"))
+        .arg(
+            Arg::new("format")
+                .long("format")
+                .default_value("json")
+                .value_parser(["json"]),
+        )
+        .arg(
+            Arg::new("state-dir")
+                .long("state-dir")
+                .required(true)
+                .value_parser(clap::value_parser!(PathBuf)),
+        );
+    let args = match cmd.try_get_matches_from(
+        std::iter::once(OsString::from("akros operations")).chain(arguments.iter().cloned()),
+    ) {
+        Ok(args) => args,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() {
+                ExitCode::from(64)
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    };
+    let dir = args.get_one::<PathBuf>("state-dir").unwrap();
+    let result = match (
+        args.get_one::<String>("action").unwrap().as_str(),
+        args.get_one::<String>("id"),
+    ) {
+        ("list", None) => operations::list(dir).map(|v| (v, true)),
+        ("inspect", Some(id)) => operations::inspect(dir, id).map(|v| (v, true)),
+        ("resume", Some(id)) => operations::resume(dir, id),
+        _ => Err("Expected an ID for inspect and resume only".into()),
+    };
+    let (report, ok) =
+        result.unwrap_or_else(|e| (json!({"version":1,"ok":false,"error":e}), false));
+    println!("{report}");
+    ExitCode::from(u8::from(!ok))
 }
