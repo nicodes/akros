@@ -93,10 +93,15 @@ fn analyze(
     let config = read(&path.join("akros.toml"))?;
     let report = akros_check::inspect(Some(&path), runtime::VERSION, runtime::BUILD_SHA);
     if let Some(error) = report.get("error") {
-        return Err(error["message"]
-            .as_str()
-            .unwrap_or("Inspection failed")
-            .to_owned());
+        let mut row = json!({
+            "path": key,
+            "status": "blocked",
+            "error": error["message"].as_str().unwrap_or("Inspection failed"),
+        });
+        if verbose {
+            row["inspection"] = report;
+        }
+        return Ok(row);
     }
     for (name, tool) in report["tools"].as_object().ok_or("No tool inventory")? {
         if let Some(pin) = tool["expected"].get(0).and_then(Value::as_str)

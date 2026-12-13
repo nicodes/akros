@@ -193,6 +193,21 @@ fn declaration<'a>(
         return Err("existing environment version must be a string");
     }
 
+    if path == "env.GODOT_VERSION"
+        && value != target
+        && table(manifest.get("env"))?.is_some_and(|env| {
+            [
+                "GODOT_EXPECTED_VERSION",
+                "GODOT_BINARY_CHECKSUM",
+                "GODOT_TEMPLATES_CHECKSUM",
+            ]
+            .iter()
+            .any(|key| env.contains_key(key))
+        })
+    {
+        return Err("review GODOT_VERSION with its expected version and download checksums");
+    }
+
     if value != target
         && options.is_some_and(|options| {
             options.iter().any(|(key, _)| {
@@ -399,6 +414,33 @@ mod tests {
             fs::read_to_string(manifest).unwrap(),
             "[env]\nGODOT_VERSION = '4.7.2-stable'\n"
         );
+    }
+
+    #[test]
+    fn blocks_godot_environment_edits_with_coupled_download_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("mise.toml");
+        for key in [
+            "GODOT_EXPECTED_VERSION",
+            "GODOT_BINARY_CHECKSUM",
+            "GODOT_TEMPLATES_CHECKSUM",
+        ] {
+            let source = format!("[env]\nGODOT_VERSION = '4.7.2'\n{key} = 'fixture'\n");
+            fs::write(&manifest, &source).unwrap();
+
+            let unchanged = targets(&[("godot", "4.7.2")]);
+            let unchanged = preview(root.path(), &unchanged).unwrap();
+            assert_eq!(unchanged["blocked"], json!([]));
+            assert_eq!(unchanged["changes"], json!([]));
+
+            let requested = targets(&[("godot", "4.7.3")]);
+            let reviewed = preview(root.path(), &requested).unwrap();
+            assert_eq!(reviewed["changes"], json!([]));
+            let reason = reviewed["blocked"][0].as_str().unwrap();
+            assert!(reason.contains("GODOT_VERSION"));
+            assert!(apply(root.path(), &requested, &reviewed).is_err());
+            assert_eq!(fs::read_to_string(&manifest).unwrap(), source);
+        }
     }
 
     #[test]
