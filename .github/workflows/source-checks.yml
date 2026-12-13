@@ -1,0 +1,30 @@
+name: source checks
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: source-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  source-checks:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - ' || '' }}Source checks
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check shell syntax
+        run: |
+          for file in actions/app/bootstrap.sh scripts/*.sh tests/*.sh; do
+            bash -n "$file"
+          done
+      - name: Test the release asset contract
+        run: bash tests/release_assets.sh
