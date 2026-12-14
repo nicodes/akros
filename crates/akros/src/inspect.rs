@@ -36,7 +36,7 @@ pub(super) fn run(arguments: &[OsString]) -> ExitCode {
     ExitCode::from(u8::from(report["ok"] != true))
 }
 
-fn display(report: &Value) {
+pub(super) fn display(report: &Value) {
     if let Some(project) = report.get("project").filter(|v| v.is_object()) {
         println!(
             "{} · {} · {}",
@@ -64,9 +64,24 @@ fn display(report: &Value) {
                 None => "unmanaged tests".to_owned(),
             }
         );
-        if let Some(delivery) = stack["delivery"].as_str() {
-            println!("Delivery via {delivery}");
+    }
+    for recipe in report["recipes"].as_array().into_iter().flatten() {
+        println!(
+            "{} · {} at {}",
+            field(&recipe["id"]),
+            field(&recipe["name"]),
+            field(&recipe["path"])
+        );
+        for ingredient in recipe["ingredients"].as_array().into_iter().flatten() {
+            println!(
+                "  {} ({})",
+                field(&ingredient["name"]),
+                field(&ingredient["source"])
+            );
         }
+    }
+    if let Some(delivery) = report["delivery"].as_str() {
+        println!("Delivery via {delivery}");
     }
     if let Some(commands) = report["commands"].as_object().filter(|map| !map.is_empty()) {
         println!("Mise tasks");

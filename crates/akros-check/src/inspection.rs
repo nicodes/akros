@@ -105,11 +105,17 @@ fn describe(root: Option<&Path>, evaluator_version: &str, evaluator_commit: &str
     if let Some(project) = &config.project {
         report["project"] = project.json();
     }
-    report["stack"] = json!({
-        "name": config.stack.as_str(),
-        "version": config.stack_version,
-        "delivery": config.delivery.map(|_| "komizo")
-    });
+    report["config_version"] = json!(config.version);
+    report["delivery"] = json!(config.delivery.map(|_| "komizo"));
+    report["managed_tests"] = json!(config.stack_version.is_some());
+    report["recipes"] = config.recipe_report();
+    if config.version == 1 {
+        report["stack"] = json!({
+            "name": config.stack.as_str(),
+            "version": config.stack_version,
+            "delivery": config.delivery.map(|_| "komizo")
+        });
+    }
     match check_loaded(root, &config, &inputs) {
         Ok(result) => {
             report["findings"] = json!(
@@ -153,6 +159,11 @@ fn tools(config: Option<&Config>, inputs: &tasks::Inputs) -> Map<String, Value> 
     let names: BTreeSet<_> = ["github:nicodes/akros", "github:nicodes/komizo"]
         .into_iter()
         .chain(selected.iter().copied())
+        .chain(
+            config
+                .into_iter()
+                .flat_map(|c| c.recipes.iter().flat_map(|r| r.sdk_tools().iter().copied())),
+        )
         .chain(expected.keys().map(String::as_str))
         .collect();
     for name in names {

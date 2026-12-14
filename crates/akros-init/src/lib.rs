@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod recipe;
 mod release;
 
 use akros_config::{Config, Delivery, Pin, Stack};
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Item, Table};
 
+pub use recipe::{initialize_recipes, parse_recipe_spec, recipe_template};
 pub use release::{resolve, resolve_with};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -175,30 +177,34 @@ pub fn initialize(
         })
         .chain(workflows)
         .map(|relative| {
-            let path = root.join(&relative);
-            let existed = read_existing(root, &relative)?;
             let generated = managed_template(stack, delivery, &relative, pin)?;
-            let contents = match &existed {
-                Some(previous) if relative == "mise.toml" => {
-                    merge_mise(std::str::from_utf8(&previous.contents)?, &generated)?
-                }
-                Some(_) if !force => {
-                    return Err(format!(
-                        "{} already exists; use --force to replace it",
-                        path.display()
-                    )
-                    .into());
-                }
-                _ => generated,
-            };
-            Ok(Change {
-                path,
-                previous: existed,
-                contents,
-            })
+            plan_change(root, &relative, generated, force)
         })
         .collect::<Result<Vec<_>>>()?;
     apply(planned)
+}
+
+fn plan_change(root: &Path, relative: &str, generated: String, force: bool) -> Result<Change> {
+    let path = root.join(relative);
+    let previous = read_existing(root, relative)?;
+    let contents = match &previous {
+        Some(snapshot) if relative == "mise.toml" => {
+            merge_mise(std::str::from_utf8(&snapshot.contents)?, &generated)?
+        }
+        Some(_) if !force => {
+            return Err(format!(
+                "{} already exists; use --force to replace it",
+                path.display()
+            )
+            .into());
+        }
+        _ => generated,
+    };
+    Ok(Change {
+        path,
+        previous,
+        contents,
+    })
 }
 
 fn apply(planned: Vec<Change>) -> Result<Vec<PathBuf>> {

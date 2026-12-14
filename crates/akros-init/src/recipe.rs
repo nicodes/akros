@@ -1,0 +1,500 @@
+use crate::{DELIVERY_TOOL, Result, apply, plan_change, read_existing, template};
+use akros_config::{Config, Delivery, Pin, Recipe, Stack};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, value};
+
+const RUST_TOOLS: &str = include_str!("../../../templates/rust-cli/mise.toml");
+const JS_TOOLS: &str = include_str!("../../../templates/react-native/mise.toml");
+const GODOT_TOOLS: &str = include_str!("../../../templates/godot-game/mise.toml");
+const ACTIONS_TOOLS: &str = include_str!("../../../templates/github-actions/mise.toml");
+
+const FILES: &[&str] = &[
+    "akros.toml",
+    "mise.toml",
+    ".akros/action.yml",
+    ".github/dependabot.yml",
+    ".github/actionlint.yaml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/merge.yml",
+];
+
+const DELIVERY_WORKFLOWS: &[&str] = &[".github/workflows/deploy.yml", ".github/workflows/ops.yml"];
+
+pub fn parse_recipe_spec(spec: &str) -> Result<Recipe> {
+    let (name, path) = spec.split_once(':').unwrap_or((spec, "."));
+    let recipe = Recipe::new(name, path);
+    recipe.validate()?;
+    Ok(recipe)
+}
+
+pub fn initialize_recipes(
+    root: &Path,
+    recipes: &[Recipe],
+    delivery: Option<Delivery>,
+    pin: &Pin,
+    force: bool,
+) -> Result<Vec<PathBuf>> {
+    if force
+        && delivery.is_none()
+        && let Some(existing) = read_existing(root, "akros.toml")?
+        && Config::parse(std::str::from_utf8(&existing.contents)?)?
+            .delivery
+            .is_some()
+    {
+        return Err("Use --with-komizo to preserve existing delivery setup".into());
+    }
+    let mut planned = FILES
+        .iter()
+        .chain(DELIVERY_WORKFLOWS.iter().filter(|_| delivery.is_some()))
+        .map(|&path| {
+            let generated = recipe_template(recipes, delivery, path, pin)?;
+            plan_change(root, path, generated, force)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mise = planned
+        .iter_mut()
+        .find(|change| change.path == root.join("mise.toml"))
+        .expect("recipe scaffold has Mise configuration");
+    let mut document = mise.contents.parse::<DocumentMut>()?;
+    document["tools"]["github:nicodes/akros"] = value(pin.tag().as_str().trim_start_matches('v'));
+    let test = &mut document["tasks"]["test"];
+    if test.get("run").and_then(Item::as_str) == Some("akros stack test") {
+        test["run"] = value("akros recipe test");
+    }
+    let managed = test.get("run").and_then(Item::as_str) == Some("akros recipe test");
+    mise.contents = document.to_string();
+    if !managed {
+        let config = planned
+            .iter_mut()
+            .find(|change| change.path == root.join("akros.toml"))
+            .expect("recipe scaffold has Akros configuration");
+        config.contents = recipe_config(recipes, delivery, false)?;
+    }
+    apply(planned)
+}
+
+pub fn recipe_template(
+    recipes: &[Recipe],
+    delivery: Option<Delivery>,
+    path: &str,
+    pin: &Pin,
+) -> Result<String> {
+    let config = recipe_config(recipes, delivery, true)?;
+    Ok(match path {
+        "akros.toml" => config,
+        "mise.toml" => mise(recipes, delivery, pin)?,
+        ".github/dependabot.yml" => dependabot(recipes)?,
+        ".github/workflows/ci.yml" => include_str!("recipe-ci.yml").replace(
+            "@CARGO_CACHE@",
+            if recipes.iter().any(is_rust) {
+                "        with:\n          cache: cargo\n"
+            } else {
+                ""
+            },
+        ),
+        path if DELIVERY_WORKFLOWS.contains(&path) && delivery.is_some() => {
+            template(Stack::ReactNative, delivery, path, pin)?
+        }
+        path if FILES.contains(&path) => template(Stack::RustCli, None, path, pin)?,
+        _ => return Err(format!("no recipe template for {path}").into()),
+    })
+}
+
+fn recipe_config(recipes: &[Recipe], delivery: Option<Delivery>, managed: bool) -> Result<String> {
+    let mut document = DocumentMut::new();
+    document["version"] = value(2);
+    if delivery.is_some() {
+        document["delivery"] = value("komizo");
+    }
+    if managed {
+        document["managed_tests"] = value(true);
+    }
+
+    let mut entries = ArrayOfTables::new();
+    for recipe in recipes {
+        let mut entry = Table::new();
+        entry["name"] = value(&recipe.name);
+        entry["path"] = value(&recipe.path);
+        if !recipe.ingredients.is_empty() {
+            entry["ingredients"] = value(recipe.ingredients.iter().collect::<Array>());
+        }
+        if !recipe.exclude.is_empty() {
+            entry["exclude"] = value(recipe.exclude.iter().collect::<Array>());
+        }
+        entries.push(entry);
+    }
+    document["recipes"] = Item::ArrayOfTables(entries);
+    document["merge"]["required_checks"] = value(["Test"].into_iter().collect::<Array>());
+    let rendered = document.to_string();
+    Config::parse(&rendered)?;
+    Ok(rendered)
+}
+
+struct Mise {
+    document: DocumentMut,
+    components: BTreeMap<&'static str, Vec<String>>,
+}
+
+impl Mise {
+    fn new(delivery: Option<Delivery>, pin: &Pin) -> Result<Self> {
+        let base = template(Stack::GithubActions, None, "mise.toml", pin)?;
+        let base = base.parse::<DocumentMut>()?;
+        let mut document = DocumentMut::new();
+        document["tools"] = base["tools"].clone();
+        document["settings"] = base["settings"].clone();
+        if delivery.is_some() {
+            let tool = DELIVERY_TOOL.parse::<DocumentMut>()?;
+            document["tools"]["github:nicodes/komizo"] = tool["github:nicodes/komizo"].clone();
+        }
+        Ok(Self {
+            document,
+            components: BTreeMap::new(),
+        })
+    }
+
+    fn root_task(&mut self, name: &str, description: &str, commands: &[&str]) {
+        let mut steps = commands.iter().copied().collect::<Array>();
+        for task in self.components.get(name).into_iter().flatten() {
+            let mut invocation = InlineTable::new();
+            invocation.insert("task", task.as_str().into());
+            steps.push(invocation);
+        }
+        let run = if steps.len() == 1 && commands.len() == 1 {
+            value(commands[0])
+        } else {
+            value(steps)
+        };
+        self.task(name, description, run);
+    }
+
+    fn component_task(
+        &mut self,
+        recipe: &Recipe,
+        phase: &'static str,
+        description: &str,
+        run: String,
+    ) {
+        let name = format!("recipe:{}:{phase}", recipe.id());
+        let mut task = Table::new();
+        task["description"] = value(format!("{description} ({})", recipe.path));
+        if recipe.path != "." {
+            task["dir"] = value(&recipe.path);
+        }
+        task["run"] = value(run);
+        self.document["tasks"][&name] = Item::Table(task);
+        self.components.entry(phase).or_default().push(name);
+    }
+
+    fn task(&mut self, name: &str, description: &str, run: Item) {
+        let mut task = Table::new();
+        task["description"] = value(description);
+        task["run"] = run;
+        self.document["tasks"][name] = Item::Table(task);
+    }
+
+    fn component_tests(&mut self, recipe: &Recipe) {
+        let prefix = format!("recipe:{}:test", recipe.id());
+        let mut steps = Array::new();
+        for group in ["lint", "unit", "security"] {
+            let task = format!("{prefix}:{group}");
+            if self.document["tasks"].get(&task).is_some() {
+                let mut invocation = InlineTable::new();
+                invocation.insert("task", task.into());
+                steps.push(invocation);
+            }
+        }
+        self.task(&prefix, "Run this recipe's authored tests", value(steps));
+    }
+
+    fn add_tools(&mut self, recipe: &Recipe, source: &str, extras: &[&str]) -> Result<()> {
+        let defaults = source.parse::<DocumentMut>()?;
+        for &name in recipe.sdk_tools().iter().chain(extras) {
+            if self.document["tools"].get(name).is_none() {
+                self.document["tools"][name] = defaults["tools"][name].clone();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mise(recipes: &[Recipe], delivery: Option<Delivery>, pin: &Pin) -> Result<String> {
+    let mut mise = Mise::new(delivery, pin)?;
+    for recipe in recipes {
+        match recipe.name.as_str() {
+            "rust-backend" | "rust-cli" | "rust-package" => add_rust(&mut mise, recipe)?,
+            "typescript-frontend"
+            | "typescript-website"
+            | "typescript-package"
+            | "react-native-app"
+            | "react-native-package" => add_javascript(&mut mise, recipe)?,
+            "godot-app" => add_godot(&mut mise, recipe)?,
+            "godot-addon" => add_godot_addon(&mut mise, recipe)?,
+            "github-actions" => add_actions(&mut mise, recipe)?,
+            name => return Err(format!("no scaffold for recipe {name}").into()),
+        }
+        mise.component_tests(recipe);
+    }
+
+    mise.root_task(
+        "setup",
+        "Install pinned tools and fetch locked dependencies",
+        &["mise install", "mise exec -- akros --fetch"],
+    );
+    mise.root_task("build", "Build and verify the recipe outputs", &[]);
+    mise.root_task(
+        "test",
+        "Run implemented test groups",
+        &["akros recipe test"],
+    );
+    let lint: &[&str] = if recipes.iter().any(|recipe| recipe.name == "github-actions") {
+        &["akros check"]
+    } else {
+        &["akros check", "actionlint"]
+    };
+    mise.root_task("test:lint", "Check repository policy and source", lint);
+    mise.root_task("test:unit", "Run the authored tests", &[]);
+    mise.root_task(
+        "test:security",
+        "Scan source and audit dependencies",
+        &["gitleaks dir --redact ."],
+    );
+    let mut help = "printf '%s\\n' 'mise run setup' 'mise run build' 'mise run test'".to_owned();
+    if mise.components.contains_key("fmt") {
+        mise.root_task("fmt", "Apply source formatting", &[]);
+        help.push_str(" 'mise run fmt'");
+    }
+    mise.root_task("help", "List implemented commands", &[&help]);
+    Ok(mise.document.to_string())
+}
+
+fn is_rust(recipe: &Recipe) -> bool {
+    matches!(
+        recipe.name.as_str(),
+        "rust-backend" | "rust-cli" | "rust-package"
+    )
+}
+
+fn require_file(file: &str, command: &str) -> String {
+    format!(
+        "test -f '{file}' || {{ printf '%s\\n' 'Missing {file} in the recipe directory' >&2; exit 1; }}\n{command}"
+    )
+}
+
+fn add_rust(mise: &mut Mise, recipe: &Recipe) -> Result<()> {
+    mise.add_tools(recipe, RUST_TOOLS, &["aqua:rustsec/rustsec/cargo-audit"])?;
+    mise.document["tools"]["jq"] = value("1.8.1");
+    let (target, artifact) = if recipe.name == "rust-package" {
+        (
+            "--lib",
+            r#".target.kind[] | select(. == "lib" or . == "rlib" or . == "dylib" or . == "cdylib" or . == "staticlib" or . == "proc-macro")"#,
+        )
+    } else {
+        ("--bins", r#".target.kind[] | select(. == "bin")"#)
+    };
+    let build = format!(
+        r#"messages=$(cargo build --locked --release {target} --message-format=json-render-diagnostics) || exit
+artifacts=$(printf '%s\n' "$messages" | jq -ers '[.[] | select(.reason == "compiler-artifact") | select({artifact}) | .filenames[]] | if length == 0 then error("Cargo produced no matching artifacts") else .[] end') || exit
+printf '%s\n' "$artifacts" | while IFS= read -r artifact; do
+    test -s "$artifact" || {{ printf 'Missing Cargo output: %s\n' "$artifact" >&2; exit 1; }}
+done"#
+    );
+    for (phase, description, command) in [
+        (
+            "setup",
+            "Fetch locked Cargo dependencies",
+            "cargo fetch --locked",
+        ),
+        ("build", "Build and verify Cargo artifacts", &build),
+        ("fmt", "Format Rust source", "cargo fmt --all"),
+        (
+            "test:lint",
+            "Check Rust formatting and lint",
+            "cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings",
+        ),
+        ("test:unit", "Run Cargo tests", "cargo test --locked"),
+        (
+            "test:security",
+            "Audit the Cargo workspace lock",
+            "manifest=$(cargo locate-project --workspace --message-format plain) || exit\ncargo audit --file \"${manifest%/*}/Cargo.lock\"",
+        ),
+    ] {
+        mise.component_task(
+            recipe,
+            phase,
+            description,
+            require_file("Cargo.toml", command),
+        );
+    }
+    Ok(())
+}
+
+fn add_javascript(mise: &mut Mise, recipe: &Recipe) -> Result<()> {
+    mise.add_tools(recipe, JS_TOOLS, &[])?;
+    let build = match recipe.name.as_str() {
+        "react-native-app" => {
+            r#"bun x --no-install expo export --platform web --output-dir dist &&
+test -s dist/index.html"#
+        }
+        "react-native-package" | "typescript-package" => "bun run build && bun pm pack --dry-run",
+        _ => {
+            r#"bun run build || exit
+for output in dist build out .next .output; do
+    if test -d "$output" && test -n "$(find "$output" -type f -size +0c -print -quit)"; then
+        exit 0
+    fi
+done
+printf '%s\n' 'Build produced no files in dist, build, out, .next or .output. Set the recipe build task to verify your output path.' >&2
+exit 1"#
+        }
+    };
+    for (phase, description, command) in [
+        (
+            "setup",
+            "Install locked Bun dependencies",
+            "bun install --frozen-lockfile",
+        ),
+        ("build", "Build and verify JavaScript outputs", build),
+        ("test:lint", "Run the package lint script", "bun run lint"),
+        ("test:unit", "Run the package test script", "bun run test"),
+        ("test:security", "Audit the Bun lock", "bun audit"),
+    ] {
+        mise.component_task(
+            recipe,
+            phase,
+            description,
+            require_file("package.json", command),
+        );
+    }
+    Ok(())
+}
+
+fn add_godot(mise: &mut Mise, recipe: &Recipe) -> Result<()> {
+    mise.add_tools(recipe, GODOT_TOOLS, &[])?;
+    mise.component_task(
+        recipe,
+        "build",
+        "Import the Godot project and verify its cache",
+        require_file(
+            "project.godot",
+            r#""${GODOT_BIN:-godot}" --headless --path . --editor --import --quit && test -d .godot"#,
+        ),
+    );
+    mise.component_task(
+        recipe,
+        "test:unit",
+        "Run authored Godot test cases",
+        require_file(
+            "project.godot",
+            "akros godot suite --project . --directory tests --sentinel-prefix PASSED:",
+        ),
+    );
+    Ok(())
+}
+
+fn add_godot_addon(mise: &mut Mise, recipe: &Recipe) -> Result<()> {
+    mise.add_tools(recipe, GODOT_TOOLS, &[])?;
+    let depth = if recipe.path == "." {
+        0
+    } else {
+        recipe.path.split('/').count()
+    };
+    let mut paths = String::from(". ./tests");
+    for level in 1..=depth {
+        let ancestor = "../".repeat(level);
+        paths.push_str(&format!(" {ancestor}. {ancestor}tests"));
+    }
+    let prepare = format!(
+        r#"host=${{AKROS_GODOT_ADDON_HOST:-}}
+if test -z "$host"; then
+    for project in {paths}; do
+        if test -f "$project/project.godot"; then
+            host=$project
+            break
+        fi
+    done
+fi
+test -n "$host" && test -f "$host/project.godot" || {{
+    printf '%s\n' 'Missing Godot host project. Set AKROS_GODOT_ADDON_HOST to the authored host directory, relative to the add-on.' >&2
+    exit 1
+}}"#
+    );
+    for (phase, description, run) in [
+        (
+            "build",
+            "Import the authored Godot add-on host and verify its cache",
+            r#""${GODOT_BIN:-godot}" --headless --path "$host" --editor --import --quit && test -d "$host/.godot""#,
+        ),
+        (
+            "test:unit",
+            "Run the authored Godot add-on host tests",
+            r#"akros godot suite --project "$host" --directory "$host/${AKROS_GODOT_ADDON_TESTS:-tests}" --sentinel-prefix PASSED:"#,
+        ),
+    ] {
+        let command = require_file("plugin.cfg", &format!("{prepare}\n{run}"));
+        mise.component_task(recipe, phase, description, command);
+    }
+    Ok(())
+}
+
+fn add_actions(mise: &mut Mise, recipe: &Recipe) -> Result<()> {
+    mise.add_tools(recipe, ACTIONS_TOOLS, &[])?;
+    mise.component_task(
+        recipe,
+        "build",
+        "Validate the GitHub workflow definitions",
+        "actionlint".to_owned(),
+    );
+    mise.component_task(
+        recipe,
+        "test:unit",
+        "Run authored GitHub Actions fixtures",
+        require_file("tests/actions.sh", "bash tests/actions.sh"),
+    );
+    Ok(())
+}
+
+fn dependabot(recipes: &[Recipe]) -> Result<String> {
+    let mut document: Value = serde_saphyr::from_str(include_str!(
+        "../../../templates/rust-cli/.github/dependabot.yml"
+    ))?;
+    let updates = document["updates"]
+        .as_array_mut()
+        .ok_or("Missing Dependabot updates")?;
+    let mut cargo = updates.pop().ok_or("Missing Cargo Dependabot defaults")?;
+    let mut directories: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for recipe in recipes {
+        let ecosystem = if is_rust(recipe) {
+            "cargo"
+        } else if recipe.sdk_tools().contains(&"bun") {
+            "bun"
+        } else {
+            continue;
+        };
+        directories
+            .entry(ecosystem)
+            .or_default()
+            .insert(if recipe.path == "." {
+                "/".to_owned()
+            } else {
+                format!("/{}", recipe.path)
+            });
+    }
+    if let Some(directories) = directories.get("cargo") {
+        cargo
+            .as_object_mut()
+            .expect("Cargo update is an object")
+            .remove("directory");
+        cargo["directories"] = json!(directories);
+        updates.push(cargo);
+    }
+    if let Some(directories) = directories.get("bun") {
+        updates.push(json!({
+            "package-ecosystem": "bun",
+            "directories": directories,
+            "schedule": {"interval": "weekly"},
+        }));
+    }
+    Ok(serde_saphyr::to_string(&document)?)
+}

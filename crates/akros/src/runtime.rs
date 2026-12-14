@@ -195,11 +195,23 @@ fn failure(arguments: &[OsString], code: u8, message: impl std::fmt::Display) ->
             );
         }
         [command, plan, format, value]
-            if command == "stack" && plan == "plan" && separated(format, value) =>
+            if (command == "recipe" || command == "stack")
+                && plan == "plan"
+                && separated(format, value) =>
         {
             println!(
                 "{}",
                 serde_json::json!({"version": 1, "ok": false, "error": error})
+            );
+        }
+        [command, rest @ ..]
+            if matches!(command.to_str(), Some("setup" | "build" | "test" | "dev"))
+                && (rest.iter().any(|v| v == "--format=json")
+                    || rest.windows(2).any(|w| separated(&w[0], &w[1]))) =>
+        {
+            println!(
+                "{}",
+                serde_json::json!({"version":1,"ok":false,"error":error})
             );
         }
         _ => eprintln!("error: {error}"),

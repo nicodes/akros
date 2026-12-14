@@ -27,7 +27,46 @@ fn read(path: &Path) -> Result<String, String> {
 }
 
 // Match only the exact input bytes. Git filters and application tasks are never invoked.
-fn committed_inputs(root: &Path, head: &str) -> Option<bool> {
+fn committed_inputs(root: &Path, head: &str, recipes: &Value) -> Option<bool> {
+    if recipes.as_array().is_some_and(|items| !items.is_empty()) {
+        // A manifest change can alter discovery even if all four pin files still match.
+        // Check raw bytes, including newly added and removed manifests.
+        let mut paths = BTreeSet::new();
+        for recipe in recipes.as_array()? {
+            let dir = recipe["path"].as_str()?;
+            let dir = Path::new(if dir == "." { "" } else { dir });
+            for name in ["package.json", "project.godot", "plugin.cfg"] {
+                paths.insert(dir.join(name));
+            }
+            for input in recipe["workspace_inputs"].as_array()? {
+                paths.insert(PathBuf::from(input.as_str()?));
+            }
+            for ancestor in dir.ancestors() {
+                paths.insert(ancestor.join("Cargo.toml"));
+            }
+        }
+        let tree = std::process::Command::new("git")
+            .current_dir(root)
+            .args(["ls-tree", "-rz", "--name-only", head])
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .output()
+            .ok()?;
+        if !tree.status.success() {
+            return None;
+        }
+        let tracked: BTreeSet<_> = tree.stdout.split(|b| *b == 0).collect();
+        for path in paths {
+            let rel = path.to_str()?.replace('\\', "/");
+            let exists = root.join(&path).try_exists().ok()?;
+            if exists != tracked.contains(rel.as_bytes()) {
+                return Some(false);
+            }
+            if exists && !matches_head(root, head, &rel)? {
+                return Some(false);
+            }
+        }
+    }
     for file in [
         "akros.toml",
         "mise.toml",
@@ -38,22 +77,26 @@ fn committed_inputs(root: &Path, head: &str) -> Option<bool> {
         {
             return None;
         }
-        let working = read(&root.join(file)).ok()?;
-        let snapshot = std::process::Command::new("git")
-            .current_dir(root)
-            .args(["cat-file", "blob", &format!("{head}:{file}")])
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .output()
-            .ok()?;
-        if !snapshot.status.success() {
-            return None;
-        }
-        if working.as_bytes() != snapshot.stdout {
+        if !matches_head(root, head, file)? {
             return Some(false);
         }
     }
     Some(true)
+}
+
+fn matches_head(root: &Path, head: &str, file: &str) -> Option<bool> {
+    let working = read(&root.join(file)).ok()?;
+    let snapshot = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["cat-file", "blob", &format!("{head}:{file}")])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .output()
+        .ok()?;
+    if !snapshot.status.success() {
+        return None;
+    }
+    Some(working.as_bytes() == snapshot.stdout)
 }
 
 fn revision(root: &Path) -> Result<String, String> {
@@ -128,10 +171,12 @@ fn analyze(
     };
     let mut row = json!({
         "path":key,"source":head,"config_sha256":format!("{:x}",Sha256::digest(config.as_bytes())),
+        "config_version":report["config_version"],"delivery":report["delivery"],
+        "managed_tests":report["managed_tests"],"recipes": report["recipes"],
         "project":report["project"], "stack":report["stack"],"action_pin":report["action_pin"],
         "configuration_ok":report["ok"],"status":status,"targets":targets,"edits":edits,
         "verification":evidence.report(key,&head),
-        "managed_inputs_match_head":committed_inputs(&path,&head)
+        "managed_inputs_match_head":committed_inputs(&path,&head,&report["recipes"])
     });
     if verbose {
         row["inspection"] = report;
