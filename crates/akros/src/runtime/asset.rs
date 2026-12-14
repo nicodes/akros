@@ -132,7 +132,20 @@ fn install_with(cache: &Path, pin: &Pin, github: &mut impl GitHubArtifacts) -> R
     output.sync_all()?;
     executable(&output)?;
     drop(output);
-    let version = Command::new(&binary).arg("--self-version").output()?;
+    // A concurrent fork can briefly inherit the extraction writer until exec.
+    // Retry only failed starts, never a running binary or a failed verifier.
+    let mut attempts = 0;
+    let version = loop {
+        match Command::new(&binary).arg("--self-version").output() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 4 =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10 * attempts));
+            }
+            result => break result?,
+        }
+    };
     let expected = format!("akros {} ({})", pin.tag().as_str(), pin.sha());
     if !version.status.success()
         || !std::str::from_utf8(&version.stdout)?

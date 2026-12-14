@@ -1,4 +1,4 @@
-mod manifests;
+pub(super) mod manifests;
 
 use super::scope::repository;
 use serde::Serialize;

@@ -1,8 +1,8 @@
 name: Akros app setup
-description: Install the pinned Akros release and prepare the caller's locked tools
+description: Prepare dependency merges or install Akros and locked tools
 inputs:
   task:
-    description: Setup, binary-only, or attest mode
+    description: Setup, binary-only, prepare-merge, or attest mode
     default: setup
   cache:
     description: Space-separated caches for the app
@@ -10,6 +10,10 @@ inputs:
   subject-path:
     description: Files to attest in attest mode
     default: ""
+outputs:
+  tree:
+    description: Git tree SHA of the prepared dependency merge
+    value: ${{ steps.merge.outputs.tree }}
 runs:
   using: composite
   steps:
@@ -20,11 +24,17 @@ runs:
         AKROS_SUBJECT_PATH: ${{ inputs.subject-path }}
       run: |
         case "$AKROS_TASK" in
-          setup|binary-only) ;;
+          setup|binary-only|prepare-merge) ;;
           attest) [[ -n "$AKROS_SUBJECT_PATH" ]] ;;
           *) printf 'Unknown Akros action mode %s\n' "$AKROS_TASK" >&2; exit 64 ;;
         esac
+    - name: Prepare dependency merge
+      id: merge
+      if: inputs.task == 'prepare-merge'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/prepare-merge.sh"
     - name: Install the pinned Akros binary
+      if: inputs.task != 'prepare-merge'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}

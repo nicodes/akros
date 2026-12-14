@@ -1,14 +1,53 @@
 use super::read;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::marker::PhantomData;
 use std::path::Path;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Evidence {
     version: u32,
+    #[serde(deserialize_with = "unique_projects")]
     projects: BTreeMap<String, Observations>,
+}
+
+pub(super) fn unique_projects<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Projects<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Projects<T> {
+        type Value = BTreeMap<String, T>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object with unique project paths")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(self, mut entries: M) -> Result<Self::Value, M::Error> {
+            let mut projects = BTreeMap::new();
+            while let Some((path, project)) = entries.next_entry::<String, T>()? {
+                match projects.entry(path) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(project);
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        return Err(de::Error::custom(format!(
+                            "Repeated project {}",
+                            entry.key()
+                        )));
+                    }
+                }
+            }
+            Ok(projects)
+        }
+    }
+
+    deserializer.deserialize_map(Projects(PhantomData))
 }
 
 #[derive(Deserialize)]
@@ -77,6 +116,11 @@ impl Evidence {
         }
         Ok(evidence)
     }
+
+    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.projects.keys().map(String::as_str)
+    }
+
     pub fn report(&self, key: &str, head: &str) -> Value {
         let rows = self.projects.get(key);
         let mut result = json!({

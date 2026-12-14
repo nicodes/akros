@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - name: Check shell syntax
         run: |
-          for file in actions/app/bootstrap.sh scripts/*.sh tests/*.sh; do
+          for file in actions/app/*.sh scripts/*.sh tests/*.sh; do
             bash -n "$file"
           done
       - name: Test the release asset contract

@@ -189,7 +189,7 @@ fn paths(checkout: &Path) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
-fn read(checkout: &Path, path: &str) -> Result<Option<String>, String> {
+pub(in crate::fleet) fn read(checkout: &Path, path: &str) -> Result<Option<String>, String> {
     if !akros_config::is_relative_path(path) {
         return Err("Expected a repository-relative manifest path".into());
     }

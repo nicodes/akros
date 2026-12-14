@@ -39,12 +39,12 @@ run = [
   "cargo fmt --all --check",
   "cargo clippy --locked --release --workspace --all-targets -- -D warnings",
   "actionlint",
-  "shellcheck tests/*.sh actions/app/bootstrap.sh scripts/*.sh",
+  "shellcheck tests/*.sh actions/app/*.sh scripts/*.sh",
 ]
 
 [tasks."test:unit"]
 description = "Run isolated behavior tests"
-run = ["bash tests/cli.sh", "bash tests/cargo_artifacts.sh test", "bash tests/release_assets.sh"]
+run = ["bash tests/cli.sh", "bash tests/prepare_merge.sh", "bash tests/cargo_artifacts.sh test", "bash tests/release_assets.sh"]
 
 [tasks."test:security"]
 description = "Run applicable security checks"

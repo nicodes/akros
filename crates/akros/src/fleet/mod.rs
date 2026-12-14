@@ -1,8 +1,12 @@
+mod convergence;
 mod edits;
 mod evidence;
 mod graph;
 mod operations;
+mod rollout;
 mod scope;
+mod verification;
+mod workflows;
 
 use crate::{regular_file, runtime};
 use clap::{Arg, Command};
@@ -186,9 +190,14 @@ fn analyze(
 
 fn options() -> Command {
     let mut cmd = Command::new("akros fleet")
-        .about("Review local checkouts with the running evaluator. Only apply writes files.")
+        .about("Inspect checkouts, compare dependencies, verify receipts or run reviewed rollouts.")
         .arg(Arg::new("operation").required(true).value_parser([
             "inspect",
+            "verify",
+            "dependencies",
+            "workflows",
+            "rollout",
+            "status",
             "drift",
             "upgrade",
             "graph",
@@ -197,7 +206,7 @@ fn options() -> Command {
         ]))
         .arg(
             Arg::new("step")
-                .help("plan or apply for upgrade, checkout path for impact and dependents"),
+                .help("plan/apply for upgrade, plan/apply/resume for rollout, checkout for impact or dependents"),
         )
         .arg(
             Arg::new("format")
@@ -212,10 +221,12 @@ fn options() -> Command {
             "evidence",
             "Optional JSON observations keyed by checkout and commit",
         ),
-        ("plan", "Reviewed plan JSON required for apply"),
+        ("driver", "Explicit trusted stage executable for rollout"),
+        ("policy", "Required verification stages for fleet verify"),
+        ("plan", "Reviewed plan for apply, resume or status"),
         (
             "state-dir",
-            "Private operation directory required for apply",
+            "Private operation directory for apply, resume or status",
         ),
     ] {
         cmd = cmd.arg(
@@ -225,31 +236,15 @@ fn options() -> Command {
                 .value_parser(clap::value_parser!(PathBuf)),
         );
     }
-    cmd
+    cmd.arg(
+        Arg::new("jobs")
+            .long("jobs")
+            .help("Maximum concurrent rollout projects")
+            .value_parser(clap::value_parser!(u16).range(1..=32)),
+    )
 }
 
-fn execute(args: &clap::ArgMatches) -> Result<(Value, bool), String> {
-    let option = |name: &str| args.get_one::<PathBuf>(name).map(PathBuf::as_path);
-    let command = match (
-        args.get_one::<String>("operation").unwrap().as_str(),
-        args.get_one::<String>("step"),
-    ) {
-        ("upgrade", Some(step)) if matches!(step.as_str(), "plan" | "apply") => step.as_str(),
-        (action @ ("impact" | "dependents"), Some(_)) => action,
-        ("impact" | "dependents", None) => {
-            return Err("Supply the exact inventory path of a checkout".into());
-        }
-        ("upgrade", None) | (_, Some(_)) => {
-            return Err("Use fleet upgrade plan or fleet upgrade apply".into());
-        }
-        (action, None) => action,
-    };
-    if (command == "apply") != option("plan").is_some() {
-        return Err("Only apply requires --plan FILE".into());
-    }
-    if (command == "apply") != option("state-dir").is_some() {
-        return Err("Only upgrade apply requires --state-dir DIR".into());
-    }
+fn reject_git_overrides() -> Result<(), String> {
     for name in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -264,12 +259,75 @@ fn execute(args: &clap::ArgMatches) -> Result<(Value, bool), String> {
             ));
         }
     }
+    Ok(())
+}
+
+fn execute(args: &clap::ArgMatches) -> Result<(Value, bool), String> {
+    let option = |name: &str| args.get_one::<PathBuf>(name).map(PathBuf::as_path);
+    let command = match (
+        args.get_one::<String>("operation").unwrap().as_str(),
+        args.get_one::<String>("step"),
+    ) {
+        ("rollout", Some(step)) if matches!(step.as_str(), "plan" | "apply" | "resume") => {
+            "rollout"
+        }
+        ("rollout", _) => return Err("Use fleet rollout plan, apply or resume".into()),
+        ("upgrade", Some(step)) if matches!(step.as_str(), "plan" | "apply") => step.as_str(),
+        (action @ ("impact" | "dependents"), Some(_)) => action,
+        ("impact" | "dependents", None) => {
+            return Err("Supply the exact inventory path of a checkout".into());
+        }
+        ("upgrade", None) | (_, Some(_)) => {
+            return Err("Use fleet upgrade plan or fleet upgrade apply".into());
+        }
+        (action, None) => action,
+    };
+    reject_git_overrides()?;
+    if matches!(command, "rollout" | "status") {
+        return rollout::execute(args);
+    }
+    if option("driver").is_some() || args.contains_id("jobs") {
+        return Err("Only rollout accepts --driver or --jobs".into());
+    }
+    if (command == "apply") != option("plan").is_some() {
+        return Err("Only apply requires --plan FILE".into());
+    }
+    if (command == "apply") != option("state-dir").is_some() {
+        return Err("Only upgrade apply requires --state-dir DIR".into());
+    }
     let root = option("root")
         .unwrap_or(Path::new("."))
         .canonicalize()
         .map_err(|e| format!("Cannot open workspace: {e}"))?;
+    if matches!(command, "verify" | "dependencies" | "workflows") && option("inventory").is_none() {
+        return Err("Supply --inventory FILE for the reviewed scope".into());
+    }
     let selection = Inventory::load(option("inventory"), &root)?;
     let members = selection.members;
+    if (command == "verify") != option("policy").is_some() {
+        return Err("Only fleet verify requires --policy FILE".into());
+    }
+    if matches!(command, "verify" | "dependencies" | "workflows") {
+        let report = if command == "verify" {
+            verification::report(
+                &root,
+                &members,
+                option("evidence").ok_or("Supply --evidence FILE")?,
+                option("policy").unwrap(),
+            )?
+        } else {
+            if option("evidence").is_some() {
+                return Err("Use fleet verify to check evidence".into());
+            }
+            if command == "workflows" {
+                workflows::report(&root, &members)?
+            } else {
+                convergence::report(&root, &members)?
+            }
+        };
+        let ok = report["ok"] == true;
+        return Ok((report, ok));
+    }
     if matches!(command, "graph" | "impact" | "dependents") {
         if option("evidence").is_some() {
             return Err("Use fleet inspect to compare verification evidence".into());
@@ -435,4 +493,62 @@ pub(super) fn operations_cli(arguments: &[OsString]) -> ExitCode {
         result.unwrap_or_else(|e| (json!({"version":1,"ok":false,"error":e}), false));
     println!("{report}");
     ExitCode::from(u8::from(!ok))
+}
+
+pub(super) fn changed_paths(root: &Path, since: &str) -> Result<Vec<String>, String> {
+    reject_git_overrides()?;
+    let git = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let out = std::process::Command::new("git")
+            .current_dir(root)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .args(args)
+            .output()
+            .map_err(|_| "Cannot read Git revisions")?;
+        if !out.status.success() {
+            return Err(
+                "Cannot resolve change scope. Supply a local commit or run full validation".into(),
+            );
+        }
+        Ok(out.stdout)
+    };
+    let head = revision(root)?;
+    let base = git(&[
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{since}^{{commit}}"),
+    ])?;
+    let base = std::str::from_utf8(&base)
+        .map_err(|_| "Invalid commit")?
+        .trim();
+    let committed = git(&[
+        "diff-tree",
+        "--no-commit-id",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--name-only",
+        "--no-renames",
+        "-r",
+        "-z",
+        base,
+        &head,
+        "--",
+    ])?;
+    let status = verification::status_bytes(root)?;
+    let mut paths = BTreeSet::new();
+    for (raw, skip) in [(&committed, 0), (&status, 3)] {
+        for record in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let file = record.get(skip..).ok_or("Invalid Git path record")?;
+            paths.insert(
+                std::str::from_utf8(file)
+                    .map_err(|_| "Non-UTF8 path. Use full validation")?
+                    .to_owned(),
+            );
+        }
+    }
+    if revision(root)? != head {
+        return Err("HEAD moved. Recompute change scope".into());
+    }
+    Ok(paths.into_iter().collect())
 }
