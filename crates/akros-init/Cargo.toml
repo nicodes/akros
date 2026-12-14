@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 akros-config = { version = "0.0.0", path = "../akros-config" }
 serde_json = "1"
-serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
+serde-saphyr = { version = "3.0", default-features = false, features = ["deserialize", "serialize"] }
 tempfile = "3"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 toml_edit = "0.25"

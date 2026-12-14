@@ -1,5 +1,5 @@
+use akros_config::sha256;
 use regex::bytes::Regex;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -198,10 +198,7 @@ fn inspect(
         && bytes
             .split(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'-' | b'_'))
             .filter(|word| !word.is_empty())
-            .any(|word| {
-                private
-                    .contains(format!("{:x}", Sha256::digest(word.to_ascii_lowercase())).as_str())
-            })
+            .any(|word| private.contains(sha256::digest(word.to_ascii_lowercase()).as_str()))
     {
         violations.push(format!("{source} contains a private identifier"));
     }

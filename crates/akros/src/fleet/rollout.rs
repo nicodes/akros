@@ -3,9 +3,9 @@ use super::{
     operations::{Store, sync_directory},
     read, revision, verification,
 };
+use akros_config::sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -56,15 +56,14 @@ struct Journal {
 }
 
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    sha256::digest(bytes)
 }
 
 fn driver_digest(path: &Path) -> Result<String, String> {
-    let mut file = crate::regular_file::open(path, 128 * 1024 * 1024)
+    let file = crate::regular_file::open(path, 128 * 1024 * 1024)
         .map_err(|_| "Cannot open rollout driver")?;
-    let mut hash = Sha256::new();
-    std::io::copy(&mut file, &mut hash).map_err(|_| "Cannot read rollout driver")?;
-    Ok(format!("{:x}", hash.finalize()))
+    let (digest, _) = sha256::digest_reader(file).map_err(|_| "Cannot read rollout driver")?;
+    Ok(digest)
 }
 
 fn object_id(id: &str) -> bool {

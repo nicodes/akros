@@ -4,8 +4,8 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::Path;
 
+use akros_config::sha256;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use toml_edit::{Document, Item, TableLike, Value as TomlValue};
 
 const SIZE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -105,7 +105,7 @@ fn inspect(root: &Path, targets: &BTreeMap<String, String>) -> Result<Edit, Stri
         }
     }
 
-    let sha256 = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+    let sha256 = |text: &str| sha256::digest(text.as_bytes());
     report["before_sha256"] = json!(sha256(&source));
     report["lock_sha256"] = json!(lock.as_ref().map(|(source, _)| sha256(source)));
     report["changes"] = json!(changes);

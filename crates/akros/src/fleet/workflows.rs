@@ -1,7 +1,7 @@
 use super::{Pins, revision, scope};
+use akros_config::sha256;
 use akros_config::{CONFIG_PATH, Config, Rule, parse_yaml};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
@@ -188,7 +188,7 @@ fn workflow(root: &Path, path: &str) -> Result<Value, Value> {
         .collect();
     Ok(json!({
         "path": path,
-        "sha256": format!("{:x}", Sha256::digest(source.as_bytes())),
+        "sha256": sha256::digest(source.as_bytes()),
         "variant": (path == CI).then(|| ci_variant(document.clone())),
         "name": document["name"].as_str().unwrap_or(path),
         "run_name": document["run-name"],
@@ -220,7 +220,7 @@ fn ci_variant(mut definition: Value) -> String {
         }
     }
     let bytes = serde_json::to_vec(&definition).expect("workflow report contains JSON values");
-    format!("{:x}", Sha256::digest(bytes))
+    sha256::digest(bytes)
 }
 
 fn phase_findings(ci: &Value) -> Vec<Value> {

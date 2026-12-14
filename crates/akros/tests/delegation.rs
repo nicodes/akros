@@ -67,8 +67,8 @@ fn delegation_rejects_an_existing_loop_and_distinguishes_download_failure() {
 #[cfg(unix)]
 #[test]
 fn delegation_preserves_arguments_and_exit_status_for_a_cached_binary() {
+    use akros_config::sha256;
     use serde_json::json;
-    use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
 
     let app = tempfile::tempdir().unwrap();
@@ -93,7 +93,7 @@ fn delegation_preserves_arguments_and_exit_status_for_a_cached_binary() {
             "sha": COMMIT,
             "tag": "v0.0.1",
             "asset_sha256": "a".repeat(64),
-            "binary_sha256": format!("{:x}", Sha256::digest(fixture)),
+            "binary_sha256": sha256::digest(fixture),
             "verified_at": 1,
         }))
         .unwrap(),

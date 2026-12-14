@@ -4,6 +4,7 @@ mod document;
 pub mod ingredients;
 mod pin;
 mod recipe;
+pub mod sha256;
 pub use recipe::Recipe;
 
 pub use document::{accepts_dispatch_inputs, parse_toml, parse_yaml, read_toml, read_yaml};

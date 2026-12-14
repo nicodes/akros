@@ -2,11 +2,11 @@ pub(super) mod addon;
 mod pe;
 
 use crate::github_artifacts::GitHubArtifacts;
+use akros_config::sha256;
 use akros_merge::{Gh, GitHub};
 use flate2::{Compression, GzBuilder};
 use semver::Version;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
@@ -1045,11 +1045,11 @@ fn hash(path: &Path) -> Result<String> {
 }
 
 pub(super) fn hash_reader(input: impl Read, limit: u64) -> Result<String> {
-    let mut digest = Sha256::new();
-    if io::copy(&mut input.take(limit + 1), &mut digest)? > limit {
+    let (digest, bytes) = sha256::digest_reader(input.take(limit + 1))?;
+    if bytes > limit {
         return Err("Release file exceeds its permitted size".into());
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(digest)
 }
 
 fn command_output(command: &mut Command) -> Result<String> {

@@ -1,9 +1,9 @@
 use crate::github_artifacts::GitHubArtifacts;
 use akros_config::Pin;
+use akros_config::sha256;
 use akros_merge::Gh;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -226,12 +226,12 @@ fn checksum_entry<'a>(checksums: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn hash_file(path: &Path) -> Result<String> {
-    let mut digest = Sha256::new();
     let input = crate::regular_file::open(path, MAX_BINARY)?;
-    if io::copy(&mut input.take(MAX_BINARY + 1), &mut digest)? > MAX_BINARY {
+    let (digest, bytes) = sha256::digest_reader(input.take(MAX_BINARY + 1))?;
+    if bytes > MAX_BINARY {
         return Err("Release file exceeds its permitted size".into());
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(digest)
 }
 
 fn unpack(archive: &Path, extension: &str, output: &mut File) -> Result<()> {

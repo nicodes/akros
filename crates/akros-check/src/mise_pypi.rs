@@ -1,6 +1,6 @@
 use crate::{Check, Rule, tasks::versions};
 use akros_config::read_toml;
-use sha2::{Digest, Sha256};
+use akros_config::sha256;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::Path;
@@ -111,11 +111,10 @@ fn verify(
         return Err("generated pyproject.toml does not match the pinned tool");
     }
 
-    let mut hasher = Sha256::new();
-    let mut file = File::open(root.join(lock)).map_err(|_| "cannot read the generated uv.lock")?;
-    std::io::copy(&mut file, &mut hasher).map_err(|_| "cannot read the generated uv.lock")?;
-    if uv.get("digest").and_then(Value::as_str) != Some(&format!("sha256:{:x}", hasher.finalize()))
-    {
+    let file = File::open(root.join(lock)).map_err(|_| "cannot read the generated uv.lock")?;
+    let (digest, _) =
+        sha256::digest_reader(file).map_err(|_| "cannot read the generated uv.lock")?;
+    if uv.get("digest").and_then(Value::as_str) != Some(&format!("sha256:{digest}")) {
         return Err("uv.lock SHA-256 does not match its Mise lock entry");
     }
     Ok(())

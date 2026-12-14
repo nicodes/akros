@@ -90,14 +90,14 @@ dependencies = ["example-cli==1.2.3"]
 "#;
 
 fn mise_pypi_repository() -> Repository {
-    use sha2::{Digest, Sha256};
+    use akros_config::sha256;
 
     let repo = Repository::new();
     repo.write(
         "mise.toml",
         MISE.replace("[tools]", "[tools]\n\"pipx:example-cli\" = \"1.2.3\""),
     );
-    let digest = format!("{:x}", Sha256::digest(PYPI_UV_LOCK));
+    let digest = sha256::digest(PYPI_UV_LOCK);
     repo.write(
         "mise.lock",
         format!(
@@ -377,11 +377,11 @@ fn repository_policy_warns_when_merge_does_not_watch_required_checks() {
 
 #[test]
 fn r_check_requires_reviewed_readme_and_rejects_other_tracked_docs() {
-    use sha2::{Digest, Sha256};
+    use akros_config::sha256;
 
     let repo = Repository::new();
     let body = b"<!-- Generated from private documentation source. -->\n\n# Product usage\n";
-    let digest = format!("{:x}", Sha256::digest(body));
+    let digest = sha256::digest(body);
     repo.write("README.md", body);
     repo.write(
         ".github/readme-source.toml",
@@ -700,11 +700,11 @@ fn r_check_draft_guard_cannot_be_bypassed_by_an_always_true_condition() {
 
 #[test]
 fn r_check_accepts_native_markdown_with_a_reviewed_exact_product_inventory() {
-    use sha2::{Digest, Sha256};
+    use akros_config::sha256;
 
     let repo = Repository::new();
     let body = b"<!-- Generated from private documentation source. -->\n\n# Product usage\n";
-    let digest = format!("{:x}", Sha256::digest(body));
+    let digest = sha256::digest(body);
     repo.write("README.md", body);
     repo.write(".agents/skills/check/SKILL.md", "# Native skill\n");
     repo.write("docs/other.md", "# Private documentation\n");
