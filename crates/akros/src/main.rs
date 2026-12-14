@@ -13,6 +13,7 @@ mod reconciliation;
 mod regular_file;
 mod runtime;
 mod runtime_inputs;
+mod security;
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -23,15 +24,15 @@ const HELP: &str = "Usage: akros <command>
 Commands:
   inspect   Describe the app and its declared commands [--format json]
   doctor    Diagnose local configuration and Mise availability [--format json]
-  plan      Preview setup, build and test, or a single phase [--recipe ID | --changed PATH]
+  plan      Preview setup, build and test, or a single phase [--recipe ID | --changed PATH | --since REV]
   setup     Run the repository setup task
   build     Build and verify outputs
   test      Run implemented tests
   dev       Start the declared development task
   upgrade   Plan or apply reviewed workspace changes with --inventory FILE
-  fleet     Inspect, graph dependencies, assess impact and upgrade a workspace
+  fleet     Inspect dependencies, verify evidence and run resumable rollouts
   operations  List, inspect or resume approved upgrades
-  recipe    Preview managed tests with plan [--format json] or run them with test
+  recipe    Plan and run managed tests or shared security checks
   check     Check the current repository [--format json|github]
   clean     Remove declared generated outputs
   init      Scaffold an app with repeated --recipe NAME[:PATH] [--with-komizo]
@@ -88,6 +89,9 @@ fn main() -> ExitCode {
     match arguments.as_slice() {
         [command, rest @ ..] if matches!(command.to_str(), Some("dev" | "build" | "test")) => {
             return lifecycle::run(command.to_str().unwrap(), rest);
+        }
+        [command, action, rest @ ..] if command == "recipe" && action == "security" => {
+            return security::run(rest);
         }
         [command, action] if command == "recipe" || command == "stack" => {
             return enrollment::finish(stack(action, false));

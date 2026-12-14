@@ -184,9 +184,9 @@ impl Operation {
     }
 }
 
-struct Store(PathBuf);
+pub(super) struct Store(pub(super) PathBuf);
 
-struct OperationLock(File);
+pub(super) struct OperationLock(File);
 
 impl Drop for OperationLock {
     fn drop(&mut self) {
@@ -265,11 +265,11 @@ impl Store {
         Ok(Some(Self(path.canonicalize().map_err(state_error)?)))
     }
 
-    fn required(path: &Path, create: bool) -> Result<Self, String> {
+    pub(super) fn required(path: &Path, create: bool) -> Result<Self, String> {
         Self::open(path, create)?.ok_or_else(|| "Operation state directory does not exist".into())
     }
 
-    fn lock(&self) -> Result<OperationLock, String> {
+    pub(super) fn lock(&self) -> Result<OperationLock, String> {
         let path = self.0.join(".lock");
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -338,7 +338,7 @@ impl Store {
     }
 }
 
-fn sync_directory(path: &Path) -> io::Result<()> {
+pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     #[cfg(windows)]

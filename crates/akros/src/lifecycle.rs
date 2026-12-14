@@ -29,6 +29,10 @@ pub(super) fn run(command: &str, arguments: &[OsString]) -> ExitCode {
                     .help("Prefer this recipe's scoped task when available"),
             )
             .arg(
+                Arg::new("since").long("since").value_name("REV").conflicts_with_all(["recipe","changed"])
+                    .help("Include committed, working tree and untracked changes since a local revision"),
+            )
+            .arg(
                 Arg::new("changed")
                     .long("changed")
                     .action(ArgAction::Append)
@@ -116,10 +120,15 @@ fn evaluate(command: &str, args: &clap::ArgMatches, structured: bool) -> Result<
     } else {
         Some(command)
     };
+    let diff = args
+        .get_one::<String>("since")
+        .map(|r| crate::fleet::changed_paths(root, r))
+        .transpose()?;
     let changed = args
         .get_many::<String>("changed")
         .into_iter()
         .flatten()
+        .chain(diff.iter().flatten())
         .map(String::as_str)
         .collect::<Vec<_>>();
     let mut plan = build_plan(
@@ -128,6 +137,9 @@ fn evaluate(command: &str, args: &clap::ArgMatches, structured: bool) -> Result<
         args.get_one::<String>("recipe").map(String::as_str),
         &changed,
     )?;
+    if !changed.is_empty() || diff.is_some() {
+        plan["changed_paths"] = json!(changed);
+    }
     if command == "plan" {
         return Ok(plan);
     }
@@ -253,6 +265,7 @@ fn build_plan(
     Ok(
         json!({"version":1,"ok":true,"configuration_ok":info["ok"],"evaluator":info["evaluator"],
         "recipes":recipes,"delivery":info["delivery"],"selected":selected,"reason":reason,
+        "scope":if scoped {"component"}else{"repository"},"full_validation_required":true,
         "steps":steps,"next_command":steps[0]["argv"],"repository_tests":info["tests"],
         "recommended_actions":info["recommended_actions"]}),
     )

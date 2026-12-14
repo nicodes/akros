@@ -7,7 +7,7 @@ Akros is a Rust CLI for scaffolding repositories, checking build, test, and rele
 Install Akros with Mise or download an archive for your platform. [GitHub Releases](https://github.com/nicodes/akros/releases)
 
 ```sh
-mise use --global github:nicodes/akros@0.7.0
+mise use --global github:nicodes/akros@0.8.0
 ```
 
 ## Development
@@ -85,6 +85,10 @@ Inspection, diagnosis and planning use the running evaluator offline. Inspect re
 Plan lists setup, build and test in order or previews one phase. Check `configuration_ok` and `recommended_actions` separately from whether a plan could be produced. Setup can bootstrap the project's pinned tools. Build, test and dev delegate to the repository pin and require v0.7.0 or newer. Each command runs only the requested Mise task. Dev requires a declared task. With `--format json`, task logs go to stderr and stdout contains one report.
 
 Use `--recipe ID` for an explicit selection or repeat `--changed PATH` for repository-relative changes. A single unambiguous component can use `recipe:<id>:build`, `recipe:<id>:test` or `recipe:<id>:dev` when declared. Setup always runs at the root. Shared paths, ambiguous ownership, root recipes and missing scoped tasks fall back to the repository task for change-based selection. Use scoped commands for local feedback and always run full validation before merging.
+
+Use `akros plan test --since HEAD --format json` to include staged, unstaged and untracked paths. Supply a local base revision instead of HEAD to include committed changes. A rename considers both paths. Run `akros test --since HEAD` for the selected local test. Check `scope`, `changed_paths`, `next_command` and `full_validation_required` in the plan.
+
+Use `akros recipe security --plan --format json` to preview a redacted Gitleaks scan. Omit `--plan` to run it. Use `--config` to require the root configuration, `--all-sizes` to remove the default 4 MB cutoff, and `--cargo` or `--npm` for root dependency audits. Install these tools through the project's setup task.
 
 Run `akros check` to validate configuration, Mise tasks, workflows and the action pin. Use `--format json` for a versioned result with an `ok` flag, findings and fixes, or `--format github` for annotations. Use `akros recipe plan --format json` to see the managed test sequence without running it.
 
@@ -186,7 +190,66 @@ These operations emit versioned JSON. Inspection includes the full local report 
 
 Apply recomputes the entire plan before any write and rejects a changed plan or blocked project. It replaces only reviewed, existing, simple version strings in `mise.toml`, preserving comments and other task content. Use exact semantic versions for automated edits. Coupled download options and checksums may require manual review. Writes are atomic per file. A later failure reports which projects were already written. The apply report describes inputs before the changes.
 
-Run each returned lock command in the indicated checkout after review, check the resulting lockfile and repeat the plan. Use the pinned check and the project's setup, build and tests to validate the result. Fleet operations never run project tasks, update locks, publish or deploy.
+Run each returned lock command in the indicated checkout after review, check the resulting lockfile and repeat the plan. Use the pinned check and the project's setup, build and tests to validate the result. Local upgrade commands never run project tasks, update locks, publish or deploy.
+
+### Workflow and dependency review
+
+Use a recipe to describe a component and its validation phases. Use ingredients to explain optional tooling or service checks. Keep runner, permission, secret and deployment choices explicit. Existing required check names are part of branch protection. Name direct CI steps running `mise run setup`, `mise run build` and `mise run test` **Setup**, **Build** and **Test**.
+
+```sh
+akros fleet workflows --root ./workspace --inventory ./fleet.toml
+akros fleet dependencies --root ./workspace --inventory ./fleet.toml
+```
+
+The workflow report groups CI variants by recipe and shows ingredients, trigger settings, runners, permissions and step naming findings. It reads the working tree and returns nonzero for blocked or divergent projects. Compare variants before changing any required job or platform.
+
+The dependency report compares direct Cargo, npm and Mise declarations, including inherited Cargo workspace requirements. Use the reported manifest hashes to identify changed inputs. A candidate indicates a possible common version. Check registry availability, lockfiles and tests before adoption. Unsupported selectors require review. The report leaves files unchanged. Differences are findings. Input diagnostics cause a nonzero exit.
+
+For dependency validation, the pinned composite action accepts `task: prepare-merge`. Give the step the reviewed `AKROS_BASE` and `AKROS_HEAD` environment variables. Set `AKROS_PR` for numeric PR validation and `AKROS_MERGE_BASE_DATE=true` for a consistent timestamp across jobs. The action checks the bot dispatch and current main revision and returns the resulting `tree` output. Keep the final tree and clean-worktree checks after the test steps.
+
+### Verification policy
+
+```sh
+akros fleet verify --root ./workspace --inventory ./fleet.toml --policy policy.json --evidence results.json
+```
+
+The policy and evidence must each cover exactly the selected projects. For example, a single-project policy could be `{"version":1,"projects":{"games/harbor":"authenticated"}}`. Evidence uses the format below. The command checks local Git state and supplied observations. Your provider must check the actual service and protect the integrity of those receipts.
+
+| Policy | Required evidence for this revision |
+| --- | --- |
+| `ci` | CI |
+| `inactive` | CI with hosting explicitly inactive |
+| `fixture` | CI and deployment |
+| `public` | CI, deployment and live verification |
+| `authenticated` | CI, deployment, live verification and sign-in |
+
+Review each project's status, code, issues and next action. Missing required, failed or stale observations block verification. Use clean checkouts without submodules or hidden index changes.
+
+### Run a reviewed rollout
+
+Start with a single candidate commit on a feature branch in each selected clean checkout. Review the inventory and policy. Keep state and the provider executable outside your checkouts.
+
+```sh
+akros fleet rollout plan --root ./workspace --inventory ./fleet.toml --policy policy.json --driver "$DRIVER" > rollout.json
+akros fleet rollout apply --plan rollout.json --driver "$DRIVER" --state-dir ./private-state --jobs 4
+akros fleet status --plan rollout.json --state-dir ./private-state
+akros fleet rollout resume --plan rollout.json --driver "$DRIVER" --state-dir ./private-state --jobs 4
+```
+
+Use an absolute path for `DRIVER`. Plan records the executable digest, candidate, branch, base, tree and policy. Inspect the saved plan before applying. Apply and resume invoke the trusted driver with your permissions. Status only reads saved progress. A nonzero result means the rollout is incomplete or blocked. State is written after each accepted stage. Projects can proceed independently, with one worker by default and up to 32. Use separate reviewed plans for dependent waves.
+
+Akros sends one JSON object on standard input with `version`, `operation_id`, `project` (path, policy, base, head, tree, branch), `stage` and prior `receipts`. The provider is responsible for remote identity, current base and head checks, required jobs, protected deployment controls and service authentication. Reconcile existing effects on every retry using operation ID, path and stage. An interruption can occur after an external action but before its receipt is saved.
+
+The driver exits successfully and writes one JSON object under 8 KiB only after verifying the requested stage. Return `stage`, full `source` and a nonempty `reference`. Keep credentials and sensitive logs out of receipts. Exit nonzero to pause a project.
+
+| Stage | Receipt contract |
+| --- | --- |
+| `pull_request` | Candidate head and PR reference |
+| `candidate` | Candidate head, reviewed `base` and passing validation reference |
+| `merge` | Actual merged source, exact `base`, reviewed `tree` and merge reference |
+| `ci`, `deployment`, `live`, `authenticated` | Merged source and stage-specific reference, in policy order |
+
+Keep the driver and its dependencies under trusted, reviewed control. Only the executable itself is hashed. Resume checks the reviewed local candidate before each remaining stage. Completed stages are historical receipts. Recheck the current deployment and main revision before relying on them for a new change.
 
 ### Dependencies and change impact
 

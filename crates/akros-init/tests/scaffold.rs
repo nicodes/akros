@@ -102,6 +102,62 @@ fn validation_and_publication_have_separate_cache_access() {
 }
 
 #[test]
+fn recipe_validation_prepares_dependency_merges_through_the_pinned_action() {
+    let template = include_str!("../src/recipe-ci.yml").replace("@CARGO_CACHE@", "");
+    let workflow: serde_json::Value = serde_saphyr::from_str(&template).unwrap();
+    let wrapper: serde_json::Value = serde_saphyr::from_str(include_str!(
+        "../../../templates/rust-cli/.akros/action.yml"
+    ))
+    .unwrap();
+    let action: serde_json::Value =
+        serde_saphyr::from_str(include_str!("../../../actions/app/action.yml")).unwrap();
+
+    let steps = workflow["jobs"]["test"]["steps"].as_array().unwrap();
+    let preparation = steps.iter().find(|step| step["id"] == "merge").unwrap();
+    assert_eq!(preparation["uses"], "./.akros");
+    assert_eq!(preparation["with"]["task"], "prepare-merge");
+    assert_eq!(preparation["env"]["AKROS_BASE"], "${{ inputs.source }}");
+    assert_eq!(preparation["env"]["AKROS_HEAD"], "${{ inputs.head }}");
+    let checkout_verification = steps.last().unwrap();
+    assert_eq!(
+        checkout_verification["env"]["AKROS_TREE"],
+        "${{ steps.merge.outputs.tree }}"
+    );
+    for (name, command) in [
+        ("Setup", "mise run setup"),
+        ("Build", "mise run build"),
+        ("Test", "mise run test"),
+    ] {
+        assert!(
+            steps
+                .iter()
+                .any(|step| step["name"] == name && step["run"] == command)
+        );
+    }
+
+    assert_eq!(wrapper["runs"]["steps"][0]["id"], "app");
+    assert_eq!(
+        wrapper["outputs"]["tree"]["value"],
+        "${{ steps.app.outputs.tree }}"
+    );
+    assert_eq!(
+        action["outputs"]["tree"]["value"],
+        "${{ steps.merge.outputs.tree }}"
+    );
+    let action_steps = action["runs"]["steps"].as_array().unwrap();
+    let merge = action_steps
+        .iter()
+        .find(|step| step["id"] == "merge")
+        .unwrap();
+    assert_eq!(merge["if"], "inputs.task == 'prepare-merge'");
+    let bootstrap = action_steps
+        .iter()
+        .find(|step| step["name"] == "Install the pinned Akros binary")
+        .unwrap();
+    assert_eq!(bootstrap["if"], "inputs.task != 'prepare-merge'");
+}
+
+#[test]
 fn rendered_scaffolds_cover_all_enrolled_stacks() {
     use akros_config::Delivery::Komizo;
     for (stack, delivery) in [

@@ -30,11 +30,14 @@ jobs:
           version: '2026.9.12'
           sha256: e79ae57945034903aee8aa2ea66b4c7ca9cd4f4edd5a8a78a589cbae6d0f428a
           install: false
-      - run: mise run setup
+      - name: Setup
+        run: mise run setup
         env:
           MISE_LOCKED: '1'
-      - run: mise run build
-      - run: mise run test
+      - name: Build
+        run: mise run build
+      - name: Test
+        run: mise run test
         env:
           GH_TOKEN: ${{ github.token }}
           AKROS_PUBLIC_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}

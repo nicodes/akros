@@ -258,7 +258,7 @@ fn mise(recipes: &[Recipe], delivery: Option<Delivery>, pin: &Pin) -> Result<Str
     mise.root_task(
         "test:security",
         "Scan source and audit dependencies",
-        &["gitleaks dir --redact ."],
+        &["akros recipe security --all-sizes"],
     );
     let mut help = "printf '%s\\n' 'mise run setup' 'mise run build' 'mise run test'".to_owned();
     if mise.components.contains_key("fmt") {
