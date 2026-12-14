@@ -1,6 +1,6 @@
 use crate::{Check, Rule};
 use akros_config::read_toml;
-use sha2::{Digest, Sha256};
+use akros_config::sha256;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path};
@@ -47,7 +47,7 @@ pub(super) fn check(check: &mut Check<'_>) {
         );
         return;
     };
-    let digest = format!("{:x}", Sha256::digest(&readme));
+    let digest = sha256::digest(&readme);
     if policy.get("version").and_then(toml::Value::as_integer) != Some(1)
         || policy.get("sha256").and_then(toml::Value::as_str) != Some(digest.as_str())
     {

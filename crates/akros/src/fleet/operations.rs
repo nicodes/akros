@@ -1,7 +1,7 @@
 use super::{Pins, checkout, edits, read, revision, runtime};
+use akros_config::sha256;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -47,7 +47,7 @@ fn now() -> u64 {
 
 fn plan_id(plan: &Value) -> Result<String, String> {
     let bytes = serde_json::to_vec(plan).map_err(|e| e.to_string())?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(sha256::digest(bytes))
 }
 
 fn valid_id(id: &str) -> bool {
@@ -354,7 +354,7 @@ fn verify_project(
 ) -> Result<(PathBuf, Pins, bool), String> {
     let path = checkout(root, project_key(row)?)?;
     let configuration = read(&path.join("akros.toml"))?;
-    let digest = format!("{:x}", Sha256::digest(configuration.as_bytes()));
+    let digest = sha256::digest(configuration.as_bytes());
     if revision(&path)? != row["source"] || digest != row["config_sha256"] {
         return Err("Checkout source or Akros configuration changed after review".into());
     }
@@ -540,7 +540,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().canonicalize().unwrap();
         let config = "version=1\nstack='rust-cli'\n";
-        let digest = format!("{:x}", Sha256::digest(config.as_bytes()));
+        let digest = sha256::digest(config.as_bytes());
         let targets = Pins::from([("python".into(), "3.13.1".into())]);
         let mut projects = Vec::new();
         for key in ["first", "second"] {

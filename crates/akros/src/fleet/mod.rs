@@ -9,11 +9,11 @@ mod verification;
 mod workflows;
 
 use crate::{regular_file, runtime};
+use akros_config::sha256;
 use clap::{Arg, Command};
 use evidence::Evidence;
 use scope::{Inventory, checkout};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Read;
@@ -174,7 +174,7 @@ fn analyze(
         "aligned"
     };
     let mut row = json!({
-        "path":key,"source":head,"config_sha256":format!("{:x}",Sha256::digest(config.as_bytes())),
+        "path":key,"source":head,"config_sha256":sha256::digest(config.as_bytes()),
         "config_version":report["config_version"],"delivery":report["delivery"],
         "managed_tests":report["managed_tests"],"recipes": report["recipes"],
         "project":report["project"], "stack":report["stack"],"action_pin":report["action_pin"],

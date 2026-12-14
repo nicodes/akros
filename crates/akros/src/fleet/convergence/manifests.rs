@@ -2,8 +2,8 @@ mod cargo;
 
 use super::{Ecosystem, Observation, Report, Requirement, Source, mise_version};
 use crate::fleet::graph::manifests::read;
+use akros_config::sha256;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
@@ -31,10 +31,7 @@ pub(super) fn collect(checkout: &Path, key: &str, report: &mut Report) -> BTreeM
                 continue;
             }
         };
-        files.insert(
-            path.clone(),
-            format!("{:x}", Sha256::digest(contents.as_bytes())),
-        );
+        files.insert(path.clone(), sha256::digest(contents.as_bytes()));
         if path.rsplit('/').next() == Some("package.json") {
             match serde_json::from_str::<serde_json::Map<String, Value>>(&contents) {
                 Ok(document) => package_json(key, &path, &document, report),
