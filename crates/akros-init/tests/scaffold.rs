@@ -210,3 +210,134 @@ output = "prefix"
         assert!(mise.contains(snippet), "missing {snippet} in {mise}");
     }
 }
+
+#[test]
+fn composed_recipes_share_workflows_and_tools_and_pass_repository_checks() {
+    let fixture = tempdir().unwrap();
+    let root = fixture.path();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for path in [
+        "backend",
+        "frontend",
+        "packages/ui",
+        "games/demo/addons/sample",
+        "tests",
+    ] {
+        fs::create_dir_all(root.join(path)).unwrap();
+    }
+    for (path, contents) in [
+        (
+            "backend/Cargo.toml",
+            "[package]\nname = 'example'\nversion = '0.1.0'\n",
+        ),
+        ("backend/Cargo.lock", "version = 4\n"),
+        ("frontend/package.json", "{}"),
+        ("frontend/bun.lock", "{}"),
+        ("packages/ui/package.json", "{}"),
+        ("packages/ui/bun.lock", "{}"),
+        ("games/demo/project.godot", "config_version = 5\n"),
+        ("games/demo/addons/sample/plugin.cfg", "[plugin]\n"),
+        ("tests/actions.sh", "bash -n tests/actions.sh\n"),
+    ] {
+        fs::write(root.join(path), contents).unwrap();
+    }
+    let recipes: Vec<_> = [
+        "rust-backend:backend",
+        "typescript-frontend:frontend",
+        "typescript-package:packages/ui",
+        "godot-addon:games/demo/addons/sample",
+        "github-actions",
+    ]
+    .into_iter()
+    .map(|spec| akros_init::parse_recipe_spec(spec).unwrap())
+    .collect();
+    let delivery = Some(akros_config::Delivery::Komizo);
+    let pin = Pin::from_release(SHA, ReleaseTag::parse("v0.7.0").unwrap()).unwrap();
+    let written = akros_init::initialize_recipes(root, &recipes, delivery, &pin, false).unwrap();
+    assert_eq!(written.len(), 9);
+    let config = akros_config::Config::load(root).unwrap();
+    assert_eq!(config.version, 2);
+    assert_eq!(config.recipes, recipes);
+    assert_eq!(config.merge.required_checks, ["Test"]);
+    assert_eq!(Pin::load(root).unwrap(), pin);
+
+    let mise = akros_config::read_toml(root, "mise.toml").unwrap();
+    let build = mise["tasks"]["build"]["run"].as_array().unwrap();
+    assert_eq!(build.len(), recipes.len());
+    assert_eq!(build[2]["task"].as_str(), Some("recipe:packages.ui:build"));
+    let scoped = &mise["tasks"]["recipe:packages.ui:test"]["run"];
+    assert_eq!(scoped.as_array().unwrap().len(), 3);
+    assert_eq!(
+        scoped[1]["task"].as_str(),
+        Some("recipe:packages.ui:test:unit")
+    );
+    assert_eq!(
+        mise["tasks"]["recipe:frontend:build"]["dir"].as_str(),
+        Some("frontend")
+    );
+    assert_eq!(mise["tools"]["bun"].as_str(), Some("1.4.1"));
+    let addon_build = mise["tasks"]["recipe:games.demo.addons.sample:build"]["run"]
+        .as_str()
+        .unwrap();
+    assert!(addon_build.contains("test -f 'plugin.cfg'"));
+    assert!(addon_build.contains("../../."));
+    let mut locks = String::new();
+    for (name, spec) in mise["tools"].as_table().unwrap() {
+        let version = spec
+            .as_str()
+            .or_else(|| spec.get("version").and_then(toml::Value::as_str))
+            .unwrap();
+        locks.push_str(&format!("[[tools.{name:?}]]\nversion = {version:?}\n"));
+    }
+    fs::write(root.join("mise.lock"), locks).unwrap();
+    let findings = akros_check::check(root).unwrap();
+    assert!(findings.is_empty(), "{findings:#?}");
+    let command = Command::new("actionlint")
+        .current_dir(root)
+        .env("MISE_TRUSTED_CONFIG_PATHS", root)
+        .status();
+    if std::env::var_os("CI").is_some() {
+        assert!(command.unwrap().success());
+    } else if let Ok(status) = command {
+        assert!(status.success());
+    }
+}
+
+#[test]
+fn recipes_refuse_unsafe_paths_and_leave_authored_tasks_in_place() {
+    for spec in [
+        "unknown",
+        "rust-cli:",
+        "rust-cli:../outside",
+        "rust-cli:src//tools",
+    ] {
+        assert!(akros_init::parse_recipe_spec(spec).is_err(), "{spec}");
+    }
+    let fixture = tempdir().unwrap();
+    let root = fixture.path();
+    let recipes = [akros_init::parse_recipe_spec("github-actions").unwrap()];
+    let pin = Pin::from_release(SHA, ReleaseTag::parse("v0.7.0").unwrap()).unwrap();
+    let source = r#"# Owned by the repository.
+[tasks.build]
+description = "Build the action distribution"
+run = "./scripts/build-action"
+[tasks.test]
+description = "Run the existing test groups"
+depends = ["test:lint", "test:unit", "test:security"]
+"#;
+    fs::write(root.join("mise.toml"), source).unwrap();
+    akros_init::initialize_recipes(root, &recipes, None, &pin, false).unwrap();
+    let config = akros_config::Config::load(root).unwrap();
+    assert_eq!(config.stack_version, None);
+    let mise = fs::read_to_string(root.join("mise.toml")).unwrap();
+    assert!(mise.contains(source));
+    assert!(mise.contains("recipe:github-actions:build"));
+    assert!(akros_init::initialize_recipes(root, &recipes, None, &pin, false).is_err());
+}

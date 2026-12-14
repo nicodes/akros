@@ -6,6 +6,7 @@ mod fleet;
 mod github_artifacts;
 mod godot;
 mod inspect;
+mod lifecycle;
 mod process_output;
 mod publication;
 mod reconciliation;
@@ -21,13 +22,20 @@ const HELP: &str = "Usage: akros <command>
 
 Commands:
   inspect   Describe the app and its declared commands [--format json]
+  doctor    Diagnose local configuration and Mise availability [--format json]
+  plan      Preview setup, build and test, or a single phase [--recipe ID | --changed PATH]
+  setup     Run the repository setup task
+  build     Build and verify outputs
+  test      Run implemented tests
+  dev       Start the declared development task
+  upgrade   Plan or apply reviewed workspace changes with --inventory FILE
   fleet     Inspect, graph dependencies, assess impact and upgrade a workspace
   operations  List, inspect or resume approved upgrades
-  stack     Preview managed tests with plan [--format json] or run them with test
+  recipe    Preview managed tests with plan [--format json] or run them with test
   check     Check the current repository [--format json|github]
   clean     Remove declared generated outputs
-  init      Scaffold an app with --stack <stack> [--with-komizo]
-  template  Display a current stack template
+  init      Scaffold an app with repeated --recipe NAME[:PATH] [--with-komizo]
+  template  Display a current recipe template
   merge     Check or reconcile dependency updates
   package   Archive a built application
   release   Plan, verify, or publish an application release
@@ -48,6 +56,28 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         [command, rest @ ..] if command == "inspect" => return inspect::run(rest),
+        [command, rest @ ..]
+            if matches!(command.to_str(), Some("plan" | "doctor" | "setup"))
+                || (matches!(command.to_str(), Some("setup" | "dev" | "build" | "test"))
+                    && rest.iter().any(|a| a == "--help" || a == "-h")) =>
+        {
+            return lifecycle::run(command.to_str().unwrap(), rest);
+        }
+        [command, ..] if command == "upgrade" => {
+            if !arguments.iter().any(|a| {
+                a == "--inventory"
+                    || a.to_str().is_some_and(|s| s.starts_with("--inventory="))
+                    || a == "--help"
+                    || a == "-h"
+            }) {
+                println!(
+                    "{}",
+                    serde_json::json!({"version":1,"ok":false,"error":"Use akros upgrade plan or apply with --inventory FILE"})
+                );
+                return ExitCode::from(64);
+            }
+            return fleet::run(&arguments);
+        }
         [command, rest @ ..] if command == "operations" => return fleet::operations_cli(rest),
         [command, rest @ ..] if command == "fleet" => return fleet::run(rest),
         _ => {}
@@ -56,11 +86,14 @@ fn main() -> ExitCode {
         return result;
     }
     match arguments.as_slice() {
-        [command, action] if command == "stack" => {
+        [command, rest @ ..] if matches!(command.to_str(), Some("dev" | "build" | "test")) => {
+            return lifecycle::run(command.to_str().unwrap(), rest);
+        }
+        [command, action] if command == "recipe" || command == "stack" => {
             return enrollment::finish(stack(action, false));
         }
         [command, action, format, value]
-            if command == "stack"
+            if (command == "recipe" || command == "stack")
                 && action == "plan"
                 && format == "--format"
                 && value == "json" =>
@@ -200,7 +233,7 @@ fn check(format: Option<&str>) -> ExitCode {
 
 fn stack(action: &OsStr, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     if action != "plan" && action != "test" {
-        return Err("Usage: akros stack plan [--format json] | test".into());
+        return Err("Usage: akros recipe plan [--format json] | test".into());
     }
     let root = akros_check::find_root(&env::current_dir()?)
         .ok_or("Missing akros.toml")?
@@ -208,13 +241,15 @@ fn stack(action: &OsStr, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let tests = akros_check::test_plan(&root)?;
     if json {
         let config = akros_config::Config::load(&root)?;
-        println!(
-            "{}",
-            serde_json::json!({
-                "version": 1, "ok": true, "stack": config.stack.as_str(), "stack_version": config.stack_version,
-                "delivery": config.delivery.map(|_| "komizo"), "tasks": tests
-            })
-        );
+        let mut report = serde_json::json!({"version": 1,"ok": true,
+            "delivery": config.delivery.map(|_| "komizo"), "tasks":tests});
+        if config.version == 2 {
+            report["recipes"] = config.recipe_report();
+        } else {
+            report["stack"] = config.stack.as_str().into();
+            report["stack_version"] = config.stack_version.into();
+        }
+        println!("{report}");
         return Ok(());
     }
     if action == "test" && env::var_os("AKROS_RUNNING_TESTS").is_some() {

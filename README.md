@@ -7,7 +7,7 @@ Akros is a Rust CLI for scaffolding repositories, checking build, test, and rele
 Install Akros with Mise or download an archive for your platform. [GitHub Releases](https://github.com/nicodes/akros/releases)
 
 ```sh
-mise use --global github:nicodes/akros@0.6.0
+mise use --global github:nicodes/akros@0.7.0
 ```
 
 ## Development
@@ -20,11 +20,75 @@ mise run build
 mise run test
 ```
 
-Run `akros check` from an app with `akros.toml` to validate its Mise configuration, action pin, and workflows. Use `akros check --format json` for a versioned result with an `ok` flag, findings and fixes. Use `akros stack plan --format json` for the stack, delivery selection and ordered Mise test tasks without running them. Use `akros check --format github` for GitHub Actions annotations. Composite action repositories can select `stack = "github-actions"` for the CI, release, and dependency workflow checks.
+## Compose a repository
 
-Run `akros inspect` before setup to see the declared stack, Mise commands, managed test order and configuration findings. Use `akros inspect --format json` for the versioned report, which also records the evaluator, the app's action pin and the declared and locked versions of its stack and delivery tools. Commands are reported as Mise argument arrays. The report reads local configuration and uses the running Akros binary even when the app pins a different evaluator. It leaves setup, task execution and release verification to their explicit commands. The `ok` flag describes the local configuration findings from that evaluator.
+A **recipe** identifies what you build and where its source lives. An **ingredient** describes technology used there. A repository shares one tool lock, a root command per phase and one CI workflow. Delivery is optional.
 
-`akros init --stack <stack>` scaffolds an existing project. Available stacks are `rust-cli`, `godot-game`, `godot-addon`, `react-native`, and `github-actions`. Commit a Mise lock for the generated tool versions and adapt the build and test tasks to the project's authored entry points. New scaffolds use managed tests. Delivery is optional.
+For an existing API and website, run the following from the repository root.
+
+```sh
+akros init --recipe rust-backend:api --recipe typescript-website:web
+mise lock
+akros doctor --format json
+akros plan --format json
+```
+
+Review the generated tasks against your build outputs and tests. Commit the lock and the generated configuration. The generated CI runs a source check on pull request updates. Request full validation by marking a draft ready or adding the `full-validation` label for the current revision. Require the full Test job before merging. Main runs the full suite.
+
+For a single component, omit the path in the CLI. Use `path = "."` in `akros.toml`. The following example adds an explicit database ingredient.
+
+```toml
+version = 2
+managed_tests = true
+
+[[recipes]]
+name = "rust-backend"
+path = "api"
+ingredients = ["postgres"]
+
+[[recipes]]
+name = "typescript-website"
+path = "web"
+```
+
+| Recipe | Expected source |
+| --- | --- |
+| `rust-backend`, `rust-cli`, `rust-package` | Cargo.toml |
+| `typescript-frontend`, `typescript-website`, `typescript-package` | package.json |
+| `react-native-app`, `react-native-package` | package.json |
+| `godot-app`, `godot-addon` | project.godot or plugin.cfg, respectively |
+| `github-actions` | Workflow definitions and authored action tests |
+
+For Godot add-ons, Akros looks for the nearest host project in the add-on directory, its ancestors and their tests directories. Set `AKROS_GODOT_ADDON_HOST` relative to the add-on and `AKROS_GODOT_ADDON_TESTS` relative to that host for a custom layout.
+
+IDs come from the recipe path with slashes replaced by dots. Root recipes use their name. An ID collision, invalid relative path or unknown name fails validation. Declare recipes in build order. Use `akros inspect` to see IDs, paths, tool pins, detected ingredients and their sources.
+
+Akros reads direct Cargo dependencies, inherited workspace dependencies requested by a member, and package.json dependencies in each recipe directory. It recognizes `astro`, `axum`, `clerk`, `expo`, `nativewind`, `playwright`, `qwik`, `react`, `react-native`, `solidjs`, `sqlx`, `tailwind`, `testcontainers`, `tokio`, `vite` and `vitest`. Use `exclude = ["vite"]` to suppress a detection. Explicit declarations take precedence over discovery. A name cannot appear in both lists.
+
+Declare `docker`, `ghenv`, `godot-test`, `podman`, `postgres`, `redis`, `s3` and `sqlite` explicitly. Ingredients are descriptive. Service provisioning, credentials, migrations and delivery stay under explicit project control.
+
+### Agent commands
+
+```sh
+akros inspect --format json
+akros doctor --format json
+akros plan test --changed api/src/main.rs --format json
+akros setup
+akros build
+akros test --recipe api
+akros test
+akros check --format json
+```
+
+Inspection, diagnosis and planning use the running evaluator offline. Inspect returns the app pin, evaluator identity, recipe data, declared commands as Mise argument arrays, test order, tool declarations and lock versions. Doctor also checks for Mise on PATH. These checks leave installed SDKs, credentials, services and remote release verification to their explicit setup or verification steps. Review `evaluator.matches_action_pin` before treating a result as authoritative.
+
+Plan lists setup, build and test in order or previews one phase. Check `configuration_ok` and `recommended_actions` separately from whether a plan could be produced. Setup can bootstrap the project's pinned tools. Build, test and dev delegate to the repository pin and require v0.7.0 or newer. Each command runs only the requested Mise task. Dev requires a declared task. With `--format json`, task logs go to stderr and stdout contains one report.
+
+Use `--recipe ID` for an explicit selection or repeat `--changed PATH` for repository-relative changes. A single unambiguous component can use `recipe:<id>:build`, `recipe:<id>:test` or `recipe:<id>:dev` when declared. Setup always runs at the root. Shared paths, ambiguous ownership, root recipes and missing scoped tasks fall back to the repository task for change-based selection. Use scoped commands for local feedback and always run full validation before merging.
+
+Run `akros check` to validate configuration, Mise tasks, workflows and the action pin. Use `--format json` for a versioned result with an `ok` flag, findings and fixes, or `--format github` for annotations. Use `akros recipe plan --format json` to see the managed test sequence without running it.
+
+To migrate a version 1 declaration, pin Akros v0.7.0 or later in the action and Mise lock. Set `version = 2`, replace `stack` with one or more recipes, move `components` to `sdks` and replace `stack_version = 1` with `managed_tests = true`. Update the managed runner to `akros recipe test`. Existing repository-owned tests can omit `managed_tests`. Keep top-level settings above any recipe tables. Run `akros check` and compare test plans before merging.
 
 Set `[merge] mode = "review"` and `akros = "auto"` to require manual review of dependency updates while allowing isolated Akros pin updates to merge after the robot verifies the published release, its exact tag commit and exact-head CI. If `akros` is omitted, pin updates inherit the repository's merge mode.
 
@@ -39,7 +103,7 @@ kind = "product"
 component = "client"
 ```
 
-Choose `foundation`, `tool`, `package`, `product` or `support` for the role of this repository. The role is descriptive. Stack policy and delivery remain explicit. Inspection reports the project, selectable task capabilities, configuration health and recommended actions with diagnostic codes. A missing identity is reported as null. Configuration health describes local checks only.
+Choose `foundation`, `tool`, `package`, `product` or `support` for the role of this repository. The role is descriptive. Recipe policy and delivery remain explicit. Inspection reports the project, selectable commands, configuration health and recommended actions with diagnostic codes. A missing identity is reported as null. Configuration health describes local checks only.
 
 ### Repository checks
 
@@ -93,9 +157,9 @@ Run the installed Akros binary against local Git checkouts. No account, server o
 ```sh
 akros fleet inspect --root ./workspace --format json
 akros fleet drift --root ./workspace --inventory ./fleet.toml
-akros fleet upgrade plan --root ./workspace --inventory ./fleet.toml > review.json
+akros upgrade plan --root ./workspace --inventory ./fleet.toml > review.json
 # Read review.json before applying it.
-akros fleet upgrade apply --root ./workspace --inventory ./fleet.toml --plan review.json --state-dir ./private-state
+akros upgrade apply --root ./workspace --inventory ./fleet.toml --plan review.json --state-dir ./private-state
 ```
 
 The default root is the current directory. Discovery stops at each Git checkout and selects those with an `akros.toml`. It skips directory symlinks, hidden directories, vendor, node_modules and target. Use an external inventory to select only specific projects, including worktrees in hidden directories. Paths in the inventory are relative to the root. An explicit missing or invalid checkout blocks the plan. Use an active inventory or exclude archived directories when working with historical clones. Discovery does not query a hosting provider.
@@ -181,35 +245,35 @@ Pass `--evidence results.json` to attach observations from your own CI or deploy
 
 Use a per-project `"not_applicable": ["authenticated"]` list for stages that do not apply. Providing a receipt for an excluded stage is an error. Unreported stages remain unknown.
 
-The optional stages are `ci`, `deployment`, `live` and `authenticated`. Each observation applies only to the recorded commit. A different revision reports stale and missing evidence reports unknown. Akros compares supplied records without authenticating their issuer. `managed_inputs_match_head` compares only the local Akros configuration, action pin, Mise file and lock to that commit. It can be unknown. Use fresh evidence for every newly committed change.
+The optional stages are `ci`, `deployment`, `live` and `authenticated`. Each observation applies only to the recorded commit. A different revision reports stale and missing evidence reports unknown. Akros compares supplied records without authenticating their issuer. `managed_inputs_match_head` compares the local Akros configuration, action pin, Mise file, lock and recipe manifest inputs to that commit. It can be unknown. Use fresh evidence for every newly committed change.
 
 ### Compose SDK requirements
 
-In a project's `akros.toml`, add the SDKs used alongside its primary stack. A game with native code might use the following configuration.
+In a project's `akros.toml`, add the SDKs used alongside the recipes. A game with native code might use the following configuration.
 
 ```toml
-version = 1
-stack = "godot-game"
-stack_version = 1
-components = ["rust"]
+version = 2
+managed_tests = true
+sdks = ["rust"]
+recipes = [{name = "godot-app", path = "."}]
 
 [tool_versions]
 python = "3.13.11"
 ```
 
-The optional components are `rust`, `godot`, `node` and `bun`. Each selects the corresponding template SDK version. Explicit components and custom pins are enforced even without managed tests. The primary stack keeps its SDK defaults when `stack_version = 1`. Pin other tools in `[tool_versions]` and keep the matching declarations and locks in Mise. Inspect reports expected, declared and locked versions. Check reports all SDK mismatches together.
+The optional SDKs are `rust`, `godot`, `node` and `bun`. Each selects the corresponding template SDK version. Explicit SDKs and custom pins are enforced even without managed tests. Managed tests enforce the union of recipe SDK defaults. Pin other tools in `[tool_versions]` and keep the matching declarations and locks in Mise. Inspect reports expected, declared and locked versions. Check reports all SDK mismatches together.
 
 ## Managed test groups
 
-For a project with a pinned Akros release, set `stack_version = 1` beside `stack` in `akros.toml`. Keep the product test tasks in `mise.toml`. Give the top-level test task a description and one command.
+For a project with a pinned Akros release, set `managed_tests = true` at the top level in `akros.toml`. Keep the product test tasks in `mise.toml`. Give the top-level test task a description and one command.
 
 ```toml
 [tasks.test]
 description = "Run the project tests"
-run = "akros stack test"
+run = "akros recipe test"
 ```
 
-Run `akros stack plan` to review the commands, then `mise run test` to run them in order. Define `test:lint` and `test:security`. Other declared `test:*` tasks are included automatically. A failing group stops the run.
+Run `akros recipe plan` to review the commands, then `mise run test` to run them in order. Define `test:lint` and `test:security`. Other declared `test:*` tasks are included automatically. A failing group stops the run.
 
 To run specific groups first or last, add an optional `[test_order]` table to `akros.toml`. For example, if your project defines these groups, use the following configuration.
 
@@ -221,13 +285,13 @@ last = ["test:integration"]
 
 Each list runs in the order given. Unlisted tests keep their normal order between the two lists. Both lists are optional. Repeated names and missing groups fail validation.
 
-Use `akros template mise.toml` to review tool versions before changing a pin. Managed projects check the stack template’s Rust, Godot, Node and Bun, or Actionlint versions as applicable. Projects that supply their own Godot installation can declare the matching stable version in `env.GODOT_VERSION`. Run `akros check` after updating the tools and lockfile. Omit `stack_version` to retain the original task configuration.
+Use `akros template mise.toml` to review tool versions before changing a pin. Managed projects check the recipe template’s Rust, Godot, Node and Bun, or Actionlint versions as applicable. Projects that supply their own Godot installation can declare the matching stable version in `env.GODOT_VERSION`. Run `akros check` after updating the tools and lockfile. Omit `managed_tests` to retain the original task configuration.
 
 ## Optional Komizo delivery
 
-Run `akros init --stack godot-game --with-komizo` or `akros init --stack react-native --with-komizo` to add [Komizo](https://github.com/nicodes/komizo#plan-build-and-verify-a-packet). Without that flag, initialization skips the deployment and operations workflows and the Komizo tool.
+Run `akros init --recipe godot-app --with-komizo` or `akros init --recipe react-native-app --with-komizo` to add [Komizo](https://github.com/nicodes/komizo#plan-build-and-verify-a-packet). Without that flag, initialization skips the deployment and operations workflows and the Komizo tool.
 
-For an existing app, add `delivery = "komizo"` beside `stack` in `akros.toml`. Add this entry to `[tools]` in `mise.toml`.
+For an existing app, add `delivery = "komizo"` at the top level in `akros.toml`. Add this entry to `[tools]` in `mise.toml`.
 
 ```toml
 "github:nicodes/komizo" = { version = "v0.8.0", os = ["linux", "macos"], matching = "komizo_", bin = "komizo" }

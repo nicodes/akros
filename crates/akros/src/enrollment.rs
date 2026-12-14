@@ -1,5 +1,5 @@
 use akros_config::{Config, Delivery, Pin, Stack};
-use clap::{Arg, ArgAction, Command, error::ErrorKind};
+use clap::{Arg, ArgAction, ArgGroup, Command, error::ErrorKind};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
@@ -9,6 +9,14 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
     let mut command = Command::new("akros init")
         .about("Scaffold a repository")
+        .group(ArgGroup::new("profile").args(["recipe", "stack"]).required(true))
+        .arg(
+            Arg::new("recipe")
+                .long("recipe")
+                .value_name("TYPE[:PATH]")
+                .action(ArgAction::Append)
+                .help("Add a recipe at a repository-relative path (defaults to .); repeat to compose recipes"),
+        )
         .arg(
             Arg::new("stack")
                 .long("stack")
@@ -18,11 +26,10 @@ pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
                     "godot-addon",
                     "react-native",
                     "github-actions",
-                ])
-                .required(true),
+                ]),
         )
         .arg(Arg::new("with-komizo").long("with-komizo").action(ArgAction::SetTrue)
-             .help("Add the Komizo client and delivery workflows to a Godot game or React Native app"))
+             .help("Add the Komizo client and delivery workflows"))
         .arg(Arg::new("version").long("version").value_name("TAG"))
         .arg(Arg::new("force").long("force").action(ArgAction::SetTrue));
     let arguments = command.try_get_matches_from_mut(
@@ -31,12 +38,11 @@ pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
     let version = arguments.get_one::<String>("version").map(String::as_str);
     let stack = arguments
         .get_one::<String>("stack")
-        .and_then(|value| Stack::parse(value))
-        .ok_or("akros init requires --stack")?;
+        .and_then(|value| Stack::parse(value));
     let delivery = arguments
         .get_flag("with-komizo")
         .then_some(Delivery::Komizo);
-    if delivery.is_some() && !stack.supports_delivery() {
+    if delivery.is_some() && stack.is_some_and(|stack| !stack.supports_delivery()) {
         return Err(command
             .error(
                 ErrorKind::ArgumentConflict,
@@ -44,10 +50,45 @@ pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
             )
             .into());
     }
+    let recipes = arguments
+        .get_many::<String>("recipe")
+        .into_iter()
+        .flatten()
+        .map(|spec| {
+            akros_init::parse_recipe_spec(spec)
+                .map_err(|error| command.error(ErrorKind::InvalidValue, error.to_string()))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if stack.is_none()
+        && let Some(version) = version
+    {
+        require_recipe_release(version)
+            .map_err(|error| command.error(ErrorKind::InvalidValue, error.to_string()))?;
+    }
     let root = env::current_dir()?;
     let pin = akros_init::resolve(version)?;
-    for path in akros_init::initialize(&root, stack, delivery, &pin, arguments.get_flag("force"))? {
+    let force = arguments.get_flag("force");
+    let paths = match stack {
+        Some(stack) => akros_init::initialize(&root, stack, delivery, &pin, force)?,
+        None => {
+            require_recipe_release(pin.tag().as_str())?;
+            akros_init::initialize_recipes(&root, &recipes, delivery, &pin, force)?
+        }
+    };
+    for path in paths {
         println!("{}", path.strip_prefix(&root)?.display());
+    }
+    Ok(())
+}
+
+fn require_recipe_release(tag: &str) -> Result<()> {
+    let version = tag
+        .strip_prefix('v')
+        .ok_or("Expected a release tag in vX.Y.Z format")?;
+    if semver::Version::parse(version)? < semver::Version::new(0, 7, 0) {
+        return Err(
+            format!("Recipes require Akros v0.7.0 or newer, but {tag} was selected").into(),
+        );
     }
     Ok(())
 }
@@ -59,6 +100,13 @@ pub(super) fn template(path: &OsStr) -> Result<()> {
         .ok_or("No akros.toml found in this directory or its parents")?;
     let config = Config::load(root)?;
     let pin = Pin::load(root)?;
+    if config.version == 2 {
+        print!(
+            "{}",
+            akros_init::recipe_template(&config.recipes, config.delivery, path, &pin)?
+        );
+        return Ok(());
+    }
     let render = if config.stack_version.is_some() {
         akros_init::managed_template
     } else {

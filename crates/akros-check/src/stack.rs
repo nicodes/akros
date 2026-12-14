@@ -70,12 +70,15 @@ pub(super) fn plan(config: &Config, mise: &Value) -> Result<Vec<String>, String>
         .get("test")
         .and_then(Value::as_table)
         .ok_or("Missing test task")?;
-    if caller.get("run").and_then(Value::as_str) != Some("akros stack test")
+    if caller.get("run").and_then(Value::as_str) != Some(config.test_command())
         || caller
             .keys()
             .any(|name| !matches!(name.as_str(), "description" | "run"))
     {
-        return Err("Use only a description and run = \"akros stack test\" for tasks.test".into());
+        return Err(format!(
+            "Use only a description and run = {:?} for tasks.test",
+            config.test_command()
+        ));
     }
     let groups = groups(tasks)?;
     let Some(order) = &config.test_order else {
@@ -123,7 +126,12 @@ fn groups(tasks: &Table) -> Result<Vec<String>, String> {
 pub fn test_plan(root: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let config = Config::load(root)?;
     if config.stack_version != Some(1) {
-        return Err("Set stack_version = 1 in akros.toml to use managed tests".into());
+        return Err(if config.version == 2 {
+            "Set managed_tests = true in akros.toml to use managed tests"
+        } else {
+            "Set stack_version = 1 in akros.toml to use managed tests"
+        }
+        .into());
     }
     let mise = read_toml(root, "mise.toml")?;
     let lock = read_toml(root, "mise.lock")?;

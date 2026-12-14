@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod document;
+pub mod ingredients;
 mod pin;
+mod recipe;
+pub use recipe::Recipe;
 
 pub use document::{accepts_dispatch_inputs, parse_toml, parse_yaml, read_toml, read_yaml};
 pub use pin::{ACTION, PIN_PATH, Pin, ReleaseTag};
@@ -85,20 +88,39 @@ impl Project {
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
+struct Input {
     pub project: Option<Project>,
     pub version: u32,
-    pub stack: Stack,
+    stack: Option<Stack>,
+    recipes: Option<Vec<Recipe>>,
+    sdks: Option<Vec<Sdk>>,
+    managed_tests: Option<bool>,
     pub delivery: Option<Delivery>,
     pub stack_version: Option<u32>,
-    #[serde(default)]
-    pub components: Vec<Sdk>,
+    components: Option<Vec<Sdk>>,
     #[serde(default)]
     pub tool_versions: BTreeMap<String, String>,
     pub test_order: Option<TestOrder>,
     #[serde(default)]
     pub merge: MergePolicy,
     #[serde(default)]
+    pub check: CheckPolicy,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Config {
+    pub project: Option<Project>,
+    pub version: u32,
+    pub stack: Stack,
+    pub recipes: Vec<Recipe>,
+    pub resolved: BTreeMap<String, Vec<ingredients::Ingredient>>,
+    pub workspace_inputs: BTreeMap<String, BTreeSet<String>>,
+    pub delivery: Option<Delivery>,
+    pub stack_version: Option<u32>,
+    pub components: Vec<Sdk>,
+    pub tool_versions: BTreeMap<String, String>,
+    pub test_order: Option<TestOrder>,
+    pub merge: MergePolicy,
     pub check: CheckPolicy,
 }
 
@@ -113,16 +135,73 @@ impl Config {
     pub fn parse(source: &str) -> Result<Self, Error> {
         let decoder = toml::de::Deserializer::parse(source)
             .map_err(|error| Error::new(CONFIG_PATH, error.message()))?;
-        let config: Self = serde_path_to_error::deserialize(decoder).map_err(|error| {
+        let raw: Input = serde_path_to_error::deserialize(decoder).map_err(|error| {
             let location = format!("{CONFIG_PATH}:{}", error.path());
             Error::new(location, error.into_inner().message())
         })?;
+        let (stack, recipes, stack_version, components) = match raw.version {
+            1 if raw.recipes.is_none() && raw.managed_tests.is_none() && raw.sdks.is_none() => (
+                raw.stack
+                    .ok_or_else(|| Error::new("akros.toml:stack", "missing stack"))?,
+                vec![],
+                raw.stack_version,
+                raw.components.unwrap_or_default(),
+            ),
+            2 if raw.stack.is_none() && raw.stack_version.is_none() && raw.components.is_none() => {
+                let recipes = raw.recipes.unwrap_or_default();
+                recipe::validate(&recipes)?;
+                (
+                    Stack::Recipes,
+                    recipes,
+                    raw.managed_tests.unwrap_or(false).then_some(1),
+                    raw.sdks.unwrap_or_default(),
+                )
+            }
+            _ => {
+                return Err(Error::new(
+                    "akros.toml:version",
+                    "use version 1 with stack, or version 2 with recipes, managed_tests and sdks",
+                ));
+            }
+        };
+        let config = Self {
+            project: raw.project,
+            version: raw.version,
+            stack,
+            recipes,
+            resolved: BTreeMap::new(),
+            workspace_inputs: BTreeMap::new(),
+            delivery: raw.delivery,
+            stack_version,
+            components,
+            tool_versions: raw.tool_versions,
+            test_order: raw.test_order,
+            merge: raw.merge,
+            check: raw.check,
+        };
         config.validate()?;
         Ok(config)
     }
 
     pub fn load(root: &Path) -> Result<Self, Error> {
-        let config = Self::parse(&read_text(root, CONFIG_PATH)?)?;
+        let mut config = Self::parse(&read_text(root, CONFIG_PATH)?)?;
+        for r in &config.recipes {
+            let inputs = config.workspace_inputs.entry(r.id()).or_default();
+            let discovered = ingredients::discover_with_inputs(root, r, inputs)?;
+            if let Some(manifest) = r.manifest()
+                && !root
+                    .join(&r.path)
+                    .join(manifest)
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file())
+            {
+                return Err(Error::new(
+                    format!("akros.toml:recipes.{}.path", r.id()),
+                    format!("{} requires {manifest} in {}", r.name, r.path),
+                ));
+            }
+            config.resolved.insert(r.id(), discovered);
+        }
         for (index, exemption) in config.check.allow.iter().enumerate() {
             let location = format!("{CONFIG_PATH}:check.allow[{index}].path");
             let exists = root.join(&exemption.path).try_exists().map_err(|error| {
@@ -152,13 +231,38 @@ impl Config {
     }
 
     pub fn managed_sdk_tools(&self) -> impl Iterator<Item = &'static str> + '_ {
-        let defaults = self
-            .stack_version
-            .map_or(&[][..], |_| self.stack.sdk_tools());
-        defaults
-            .iter()
-            .copied()
-            .chain(self.components.iter().map(|sdk| sdk.tool()))
+        let mut tools = Vec::new();
+        if self.stack_version.is_some() {
+            tools.extend(self.stack.sdk_tools().iter().copied());
+            for recipe in &self.recipes {
+                tools.extend(recipe.sdk_tools().iter().copied());
+            }
+        }
+        tools.extend(self.components.iter().map(|sdk| sdk.tool()));
+        let mut seen = BTreeSet::new();
+        tools.into_iter().filter(move |name| seen.insert(*name))
+    }
+
+    pub fn recipe_report(&self) -> serde_json::Value {
+        serde_json::Value::Array(
+            self.recipes
+                .iter()
+                .map(|recipe| {
+                    let id = recipe.id();
+                    serde_json::json!({"id":id,"name":recipe.name,"path":recipe.path,
+                "sdks":recipe.sdk_tools(),"ingredients":self.resolved.get(&id),
+                "workspace_inputs": self.workspace_inputs.get(&id),"exclude":recipe.exclude})
+                })
+                .collect(),
+        )
+    }
+
+    pub fn test_command(&self) -> &'static str {
+        if self.version == 2 {
+            "akros recipe test"
+        } else {
+            "akros stack test"
+        }
     }
 
     fn validate(&self) -> Result<(), Error> {
@@ -180,14 +284,25 @@ impl Config {
         if self.test_order.is_some() && self.stack_version.is_none() {
             return Err(Error::new(
                 format!("{CONFIG_PATH}:test_order"),
-                "set stack_version = 1 to order managed test groups",
+                if self.version == 2 {
+                    "set managed_tests = true to order managed test groups"
+                } else {
+                    "set stack_version = 1 to order managed test groups"
+                },
             ));
         }
         let mut components = BTreeSet::new();
         for (index, sdk) in self.components.iter().enumerate() {
             if !components.insert(sdk.tool()) {
                 return Err(Error::new(
-                    format!("{CONFIG_PATH}:components[{index}]"),
+                    format!(
+                        "{CONFIG_PATH}:{}[{index}]",
+                        if self.version == 2 {
+                            "sdks"
+                        } else {
+                            "components"
+                        }
+                    ),
                     "duplicate SDK component",
                 ));
             }
@@ -214,12 +329,6 @@ impl Config {
                     "tool version is already managed by Akros",
                 ));
             }
-        }
-        if self.version != 1 {
-            return Err(Error::new(
-                format!("{CONFIG_PATH}:version"),
-                "expected version 1",
-            ));
         }
         if !(1..=20).contains(&self.merge.max_group_size) {
             return Err(Error::new(
@@ -289,6 +398,8 @@ pub enum Stack {
     GodotGame,
     GodotAddon,
     GithubActions,
+    #[serde(skip)]
+    Recipes,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -307,11 +418,12 @@ impl Stack {
             Self::ReactNative => REACT_NATIVE,
             Self::GodotGame | Self::GodotAddon => GODOT,
             Self::GithubActions => &["actionlint"],
+            Self::Recipes => &[],
         }
     }
 
     pub fn supports_delivery(self) -> bool {
-        matches!(self, Self::GodotGame | Self::ReactNative)
+        matches!(self, Self::GodotGame | Self::ReactNative | Self::Recipes)
     }
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -333,6 +445,7 @@ impl Stack {
             Self::GodotGame => "godot-game",
             Self::GodotAddon => "godot-addon",
             Self::GithubActions => "github-actions",
+            Self::Recipes => "recipes",
         }
     }
 
@@ -341,8 +454,10 @@ impl Stack {
             Self::RustCli | Self::GodotAddon | Self::GithubActions => {
                 &["ci.yml", "release.yml", "merge.yml"]
             }
-            Self::GodotGame | Self::ReactNative if delivery.is_none() => &["ci.yml", "merge.yml"],
-            Self::GodotGame | Self::ReactNative => {
+            Self::GodotGame | Self::ReactNative | Self::Recipes if delivery.is_none() => {
+                &["ci.yml", "merge.yml"]
+            }
+            Self::GodotGame | Self::ReactNative | Self::Recipes => {
                 &["ci.yml", "deploy.yml", "ops.yml", "merge.yml"]
             }
         }

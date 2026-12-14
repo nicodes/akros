@@ -412,6 +412,16 @@ fn check_job(
             .trim_end_matches("}}")
             .trim();
         let draft_guard = condition == "github.event.pull_request.draft != true"
+            || check.config.version == 2
+                && matches!(
+                    condition
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .as_str(),
+                    "github.event_name == 'pull_request' && github.event.pull_request.draft != true"
+                        | "github.event.pull_request.draft != true && (github.event_name != 'pull_request' || github.event.action == 'ready_for_review' || github.event.action == 'labeled' && github.event.label.name == 'full-validation')"
+                )
             || aggregates_ci(workflow, job, steps)
                 && condition == "always() && github.event.pull_request.draft != true";
         if !draft_guard || !draft_name.contains("github.event.pull_request.draft") {
