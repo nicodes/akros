@@ -1041,6 +1041,385 @@ fn r_check_points_each_delegation_cause_at_its_line() {
     }
 }
 
+/// The queued preview caller from the Komizo README section "Queued pull request previews",
+/// copied verbatim from nicodes/komizo commit 773739b3acbb7578fd2ccefe93a67c9050565ebf. It is
+/// unchanged at 770885399172a603b27f25391fe45e24c3bc6149.
+const QUEUED_PREVIEW: &str = r#"concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && format('komizo-preview-pr-{0}', inputs.pr) || format('komizo-preview-run-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+name: Preview
+'on':
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: [Preview signal]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [up, down]
+        default: up
+      pr:
+        type: string
+        default: ''
+      expected-head:
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  accept:
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/preview')
+    permissions:
+      actions: write
+      contents: read
+      issues: write
+      pull-requests: read
+    uses: nicodes/komizo/.github/workflows/accept-packet-preview.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      komizo-ref: 0123456789abcdef0123456789abcdef01234567
+      application: mailroom
+
+  dispatch:
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    uses: nicodes/komizo/.github/workflows/dispatch-packet-preview.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      komizo-ref: 0123456789abcdef0123456789abcdef01234567
+
+  plan:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.pr != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      action: ${{ steps.select.outputs.action }}
+      enabled: ${{ steps.select.outputs.enabled }}
+      head: ${{ steps.select.outputs.head }}
+      plan: ${{ steps.select.outputs.plan }}
+      pr: ${{ steps.select.outputs.pr }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: nicodes/komizo
+          ref: 0123456789abcdef0123456789abcdef01234567
+          persist-credentials: false
+          path: _packet_actions
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B _packet_actions/actions/scripts/packet_preview.py mailroom --queued
+
+  # The build, attest, publish and apply jobs follow unchanged.
+"#;
+
+const QUEUE_BLOCK: &str = "concurrency:\n  group: ${{ github.event_name == 'workflow_dispatch' && format('komizo-preview-pr-{0}', inputs.pr) || format('komizo-preview-run-{0}', github.run_id) }}\n  cancel-in-progress: false\n";
+
+const PREVIEW_PATH: &str = ".github/workflows/preview.yml";
+
+const ACCEPT_JOB: &str = "  accept:
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/preview')
+    permissions:
+      actions: write
+      contents: read
+      issues: write
+      pull-requests: read
+    uses: nicodes/komizo/.github/workflows/accept-packet-preview.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      komizo-ref: 0123456789abcdef0123456789abcdef01234567
+      application: mailroom
+
+";
+
+/// The same caller before the queue: no queue block, no accept job, and a plan job that also
+/// runs for comments.
+fn unqueued_preview() -> String {
+    let old = QUEUED_PREVIEW
+        .replacen(&format!("{QUEUE_BLOCK}\n"), "", 1)
+        .replacen(ACCEPT_JOB, "", 1)
+        .replacen(
+            "github.event_name == 'workflow_dispatch' && inputs.pr != ''",
+            "(github.event_name == 'issue_comment' || inputs.pr != '')",
+            1,
+        )
+        .replacen(" --queued", "", 1);
+    assert!(!old.contains("concurrency") && !old.contains("accept"));
+    old
+}
+
+/// Findings as rule, line and message, in the order they are reported.
+fn summary(repo: &Repository) -> Vec<(Rule, usize, String)> {
+    repo.findings()
+        .into_iter()
+        .map(|finding| (finding.rule, finding.line, finding.message))
+        .collect()
+}
+
+/// The README example omits the build, attest, publish and apply jobs, and its plan job runs
+/// Komizo's script without the local Akros action. That is the only finding, and the caller
+/// before the queue has it too.
+fn plan_without_akros() -> (Rule, usize, String) {
+    (
+        Rule::Structure,
+        1,
+        "Set up plan with the local ./.akros action".to_owned(),
+    )
+}
+
+#[test]
+fn r_check_accepts_the_queued_preview_caller_from_the_komizo_readme() {
+    assert!(QUEUED_PREVIEW.starts_with(QUEUE_BLOCK));
+    assert!(QUEUED_PREVIEW.contains(ACCEPT_JOB));
+    let repo = Repository::new();
+    repo.write(PREVIEW_PATH, QUEUED_PREVIEW);
+    assert_eq!(summary(&repo), [plan_without_akros()]);
+    // With the plan job in Akros's own shape, the caller passes with no findings at all.
+    repo.write(
+        PREVIEW_PATH,
+        QUEUED_PREVIEW.replace(
+            "          path: _packet_actions\n",
+            "          path: _packet_actions\n      - uses: ./.akros\n        with: {task: setup}\n",
+        ),
+    );
+    assert_eq!(summary(&repo), []);
+}
+
+#[test]
+fn r_check_reports_an_unqueued_preview_caller_as_before() {
+    let repo = Repository::new();
+    repo.write(PREVIEW_PATH, unqueued_preview());
+    assert_eq!(summary(&repo), [plan_without_akros()]);
+    // An old caller that grants a write scope outside the earlier set keeps that finding.
+    repo.write(
+        PREVIEW_PATH,
+        unqueued_preview().replacen("      actions: write\n", "      issues: write\n", 1),
+    );
+    assert_eq!(
+        summary(&repo),
+        [
+            (
+                Rule::Permissions,
+                1,
+                "Declare least-privilege permissions for dispatch".to_owned()
+            ),
+            plan_without_akros(),
+        ]
+    );
+    // The queue block alone is a harmless first migration step, so it asks for nothing.
+    repo.write(
+        PREVIEW_PATH,
+        format!("{QUEUE_BLOCK}\n{}", unqueued_preview()),
+    );
+    assert_eq!(summary(&repo), [plan_without_akros()]);
+    // A tab or carriage return is no concern of the queue check without an accept job.
+    repo.write(
+        PREVIEW_PATH,
+        unqueued_preview()
+            .replacen("name: Preview\n", "# a\tcomment\nname: Preview\n", 1)
+            .replace('\n', "\r\n"),
+    );
+    assert_eq!(summary(&repo), [plan_without_akros()]);
+}
+
+#[test]
+fn r_check_requires_the_komizo_queue_block_for_the_preview_acceptor() {
+    let repo = Repository::new();
+    for (source, rule, line, message) in [
+        (
+            QUEUED_PREVIEW.replacen(QUEUE_BLOCK, "", 1),
+            Rule::PreviewQueue,
+            2,
+            "Open preview.yml with the queue block",
+        ),
+        (
+            QUEUED_PREVIEW.replacen("cancel-in-progress: false", "cancel-in-progress: true", 1),
+            Rule::PreviewQueue,
+            1,
+            "Open preview.yml with the queue block",
+        ),
+        (
+            format!("run-name: Preview\n{QUEUED_PREVIEW}"),
+            Rule::PreviewQueue,
+            1,
+            "Open preview.yml with the queue block",
+        ),
+        (
+            QUEUED_PREVIEW.replacen(QUEUE_BLOCK, &format!("{QUEUE_BLOCK}  queue: true\n"), 1),
+            Rule::PreviewQueue,
+            4,
+            "Remove this line from the concurrency block",
+        ),
+        (
+            format!("\u{feff}{QUEUED_PREVIEW}"),
+            Rule::PreviewBytes,
+            1,
+            "Remove a byte-order mark from preview.yml",
+        ),
+        (
+            QUEUED_PREVIEW.replace('\n', "\r\n"),
+            Rule::PreviewBytes,
+            1,
+            "Remove carriage returns from preview.yml",
+        ),
+        (
+            QUEUED_PREVIEW.replacen("name: Preview\n", "name: Preview\t# tab\n", 1),
+            Rule::PreviewBytes,
+            5,
+            "Remove tabs from preview.yml",
+        ),
+        (
+            QUEUED_PREVIEW.replacen("name: Preview\n", "# Preview\u{2028}\nname: Preview\n", 1),
+            Rule::PreviewBytes,
+            5,
+            "Remove the character U+2028 from preview.yml",
+        ),
+    ] {
+        repo.write(PREVIEW_PATH, &source);
+        let findings = repo.findings();
+        let new: Vec<_> = findings
+            .iter()
+            .filter(|finding| matches!(finding.rule, Rule::PreviewQueue | Rule::PreviewBytes))
+            .collect();
+        assert_eq!(new.len(), 1, "{source}\n{findings:#?}");
+        let finding = new[0];
+        assert_eq!((finding.rule, finding.line), (rule, line), "{finding:#?}");
+        assert_eq!(finding.severity, Severity::Warning);
+        assert!(finding.message.starts_with(message), "{finding:#?}");
+        assert!(
+            finding
+                .message
+                .contains("Job accept calls accept-packet-preview.yml, and Komizo refuses"),
+            "{finding:#?}"
+        );
+        assert!(finding.fix().contains("Queued pull request previews"));
+        // Nothing else about the caller changes.
+        assert_eq!(findings.len(), 2, "{findings:#?}");
+    }
+    let opening = {
+        repo.write(PREVIEW_PATH, QUEUED_PREVIEW.replacen(QUEUE_BLOCK, "", 1));
+        rule_findings(&repo, Rule::PreviewQueue).remove(0).message
+    };
+    for line in QUEUE_BLOCK.lines() {
+        assert!(
+            opening.contains(&format!("\"{}\"", line.trim_start())),
+            "{opening}"
+        );
+    }
+}
+
+#[test]
+fn r_check_limits_the_preview_acceptor_to_its_own_permissions() {
+    let repo = Repository::new();
+    let accept = |permissions: &str| {
+        QUEUED_PREVIEW.replacen(
+            "      actions: write\n      contents: read\n      issues: write\n      pull-requests: read\n    uses: nicodes/komizo/.github/workflows/accept",
+            &format!("{permissions}    uses: nicodes/komizo/.github/workflows/accept"),
+            1,
+        )
+    };
+    assert_ne!(accept(""), QUEUED_PREVIEW);
+    for broader in [
+        "      actions: write\n      contents: write\n      issues: write\n      pull-requests: read\n",
+        "      actions: write\n      contents: read\n      issues: write\n      pull-requests: write\n",
+        "      actions: write\n      contents: read\n      issues: write\n      pull-requests: read\n      packages: write\n",
+        "      actions: write\n      contents: read\n      issues: write\n      pull-requests: read\n      checks: read\n",
+    ] {
+        repo.write(PREVIEW_PATH, accept(broader));
+        assert_eq!(
+            summary(&repo),
+            [
+                (
+                    Rule::Permissions,
+                    1,
+                    "Declare least-privilege permissions for accept".to_owned()
+                ),
+                plan_without_akros(),
+            ],
+            "{broader}"
+        );
+    }
+    repo.write(
+        PREVIEW_PATH,
+        accept("      actions: write\n      issues: write\n"),
+    );
+    assert_eq!(summary(&repo), [plan_without_akros()]);
+    // The same grant on another preview job is still reported.
+    repo.write(
+        PREVIEW_PATH,
+        QUEUED_PREVIEW.replacen(
+            "      actions: write\n      contents: read\n      pull-requests: read\n    uses: nicodes/komizo/.github/workflows/dispatch",
+            "      actions: write\n      contents: read\n      issues: write\n      pull-requests: read\n    uses: nicodes/komizo/.github/workflows/dispatch",
+            1,
+        ),
+    );
+    assert_eq!(
+        rule_findings(&repo, Rule::Permissions)
+            .into_iter()
+            .map(|finding| finding.message)
+            .collect::<Vec<_>>(),
+        ["Declare least-privilege permissions for dispatch"]
+    );
+}
+
+#[test]
+fn r_check_keeps_the_preview_acceptor_in_preview_yml() {
+    let repo = Repository::new();
+    let job = ACCEPT_JOB
+        .replace("issues: write", "packages: write")
+        .replace("      actions: write\n", "");
+    repo.write(".github/workflows/deploy.yml", delivery(&job));
+    let findings = delivery_findings(&repo);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0].delivery_cause(), Some(DeliveryCause::Route));
+    assert!(
+        findings[0]
+            .message
+            .contains("accept-packet-preview.yml, which belongs in preview.yml, not deploy.yml"),
+        "{findings:#?}"
+    );
+    assert!(rule_findings(&repo, Rule::PreviewQueue).is_empty());
+}
+
+#[test]
+fn fix_delivery_refs_aligns_the_preview_acceptor() {
+    let repo = Repository::new();
+    let pin = "0123456789abcdef0123456789abcdef01234567";
+    // Dependabot moved both reusable workflow pins; the plan job's checkout is not compared.
+    let stale = QUEUED_PREVIEW.replace(&format!(".yml@{pin}"), &format!(".yml@{NEW}"));
+    assert_eq!(stale.matches(NEW).count(), 2);
+    repo.write(PREVIEW_PATH, &stale);
+    let findings = delivery_findings(&repo);
+    assert_eq!(
+        findings
+            .iter()
+            .map(|finding| finding.message.as_str())
+            .collect::<Vec<_>>(),
+        ["accept", "dispatch"].map(|job| format!(
+            "komizo-ref {pin} in job {job} must equal the pinned workflow commit {NEW}. Run akros fix delivery-refs"
+        )),
+        "{findings:#?}"
+    );
+    let plan = akros_check::delivery_refs::plan(&repo.0).unwrap();
+    assert!(plan.refusals.is_empty(), "{:?}", plan.refusals);
+    assert_eq!(plan.changes.len(), 2);
+    assert!(plan.apply(&repo.0).failure.is_none());
+    let fixed = fs::read_to_string(repo.0.join(PREVIEW_PATH)).unwrap();
+    assert_eq!(
+        fixed,
+        stale.replace(&format!("komizo-ref: {pin}"), &format!("komizo-ref: {NEW}"))
+    );
+    assert!(delivery_findings(&repo).is_empty());
+    assert_eq!(summary(&repo), [plan_without_akros()]);
+}
+
 const REUSABLE: &str = r#"name: Deliver
 'on':
   workflow_call:

@@ -231,6 +231,14 @@ pub fn explain(id: &str) -> Option<&'static str> {
             "Set cache-mode: read at the top of ci.yml and give cache-mode: write only to <job>-main copies limited to the trusted run: a push to main, or a dispatch on main without a head input.",
         ),
         (
+            Rule::PreviewQueue,
+            "A preview.yml with a job that calls Komizo's accept-packet-preview.yml must open with Komizo's three-line queue concurrency block, byte for byte as the Komizo README section \"Queued pull request previews\" gives it. Only blank lines and lines that start with # may come before it, and no other line may be indented under it. Komizo refuses a queued caller whose file does not meet its caller contract, which also restricts every later top-level line. Akros checks only the opening block.",
+        ),
+        (
+            Rule::PreviewBytes,
+            "Save preview.yml as UTF-8 without a byte-order mark, with LF line endings, with spaces instead of tabs, and with no other control character or Unicode line or paragraph separator. Komizo refuses a queued caller whose file does not meet its caller contract, described in the Komizo README section \"Queued pull request previews\".",
+        ),
+        (
             Rule::Documentation,
             "Keep the reviewed README projection and its digest, and maintain other documentation in the private source repository.",
         ),
@@ -387,7 +395,9 @@ impl Check<'_> {
                 | Rule::TaskShape
                 | Rule::MergeChecks
                 | Rule::MergeSkipped
-                | Rule::CacheMode => Severity::Warning,
+                | Rule::CacheMode
+                | Rule::PreviewQueue
+                | Rule::PreviewBytes => Severity::Warning,
                 _ => Severity::Error,
             },
             path: path.to_owned(),
