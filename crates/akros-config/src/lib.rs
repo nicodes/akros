@@ -603,6 +603,8 @@ pub enum Rule {
     TaskShape,
     #[serde(rename = "C-MERGE-CHECKS")]
     MergeChecks,
+    #[serde(rename = "C-MERGE-SKIPPED")]
+    MergeSkipped,
     #[serde(rename = "C-DOC")]
     Documentation,
 }
@@ -634,6 +636,7 @@ impl Rule {
             Self::MiseVersion => "C-MISE-VERSION",
             Self::TaskShape => "C-TASK-SHAPE",
             Self::MergeChecks => "C-MERGE-CHECKS",
+            Self::MergeSkipped => "C-MERGE-SKIPPED",
             Self::Documentation => "C-DOC",
         }
     }
@@ -647,6 +650,7 @@ impl Rule {
                 | Self::Runners
                 | Self::Images
                 | Self::DependabotPaths
+                | Self::MergeSkipped
         )
     }
 }
