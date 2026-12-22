@@ -38,6 +38,8 @@ struct Replay {
     pull_reads: usize,
     deny_workflow_permission: bool,
     age_days: Option<i64>,
+    release: Option<&'static str>,
+    last_read: String,
     writes: Vec<(String, Value)>,
 }
 
@@ -76,6 +78,7 @@ impl GitHub for Replay {
             return match (method, route) {
                 ("PUT", "/pulls/7/merge") => {
                     assert_eq!(body, json!({"sha": HEAD, "merge_method": "merge"}));
+                    assert_eq!(self.last_read, "/actions/workflows/release.yml/runs");
                     if self.deny_workflow_permission {
                         return Err("GitHub denied workflow permission (HTTP 403)".into());
                     }
@@ -115,6 +118,7 @@ impl GitHub for Replay {
                 _ => Err(format!("unexpected write {method} {route}").into()),
             };
         }
+        self.last_read = route.to_owned();
         let repository = json!({"full_name": REPO});
         let value = match route {
             "" => json!({"allow_merge_commit": true}),
@@ -252,6 +256,30 @@ impl GitHub for Replay {
                 }
                 runs.push(run);
                 json!({"workflow_runs": runs})
+            }
+            "/actions/workflows/release.yml/runs" => {
+                let since = (OffsetDateTime::now_utc() - time::Duration::days(35)).date();
+                assert!(endpoint.ends_with(&format!(
+                    "?branch=main&created=%3E%3D{since}&per_page=100&page=1"
+                )));
+                let mut run = json!({"id": 40, "workflow_id": 20, "run_attempt": 1,
+                    "event": "workflow_dispatch", "path": ".github/workflows/release.yml",
+                    "head_sha": BASE, "head_branch": "main", "head_repository": repository,
+                    "repository": repository, "status": "in_progress", "conclusion": null});
+                match self.release {
+                    None => return Err("Not Found (HTTP 404)".into()),
+                    Some("unavailable") => return Err("Server Error (HTTP 502)".into()),
+                    Some("finished") => {
+                        run["status"] = json!("completed");
+                        run["conclusion"] = json!("failure");
+                    }
+                    Some("other-branch") => run["head_branch"] = json!("other"),
+                    Some("other-repository") => run["repository"]["full_name"] = json!("owner/other"),
+                    Some("other-workflow") => run["path"] = json!(".github/workflows/other.yml"),
+                    Some("queued" | "waiting") => run["status"] = json!(self.release),
+                    _ => {}
+                }
+                json!({"workflow_runs": [run]})
             }
             "/actions/runs/35/attempts/1/jobs" => json!({"jobs": [{
                 "name": "packet", "head_sha": BASE, "run_attempt": 1, "status": "completed",
@@ -771,5 +799,70 @@ fn r_merge_checks_dry_run_draft_and_skipped_validation_never_write() {
             .unwrap();
         assert_eq!(report.state, state);
         assert!(replay.writes.is_empty());
+    }
+}
+
+#[test]
+fn r_merge_leaves_main_alone_while_a_release_runs() {
+    let policy = MergePolicy::default();
+    for (release, state, reason) in [
+        (None, State::Merged, "Exact tested tree merged"),
+        (Some("finished"), State::Merged, "Exact tested tree merged"),
+        (
+            Some("other-branch"),
+            State::Merged,
+            "Exact tested tree merged",
+        ),
+        (
+            Some("other-repository"),
+            State::Merged,
+            "Exact tested tree merged",
+        ),
+        (
+            Some("other-workflow"),
+            State::Merged,
+            "Exact tested tree merged",
+        ),
+        (
+            Some("in_progress"),
+            State::Paused,
+            "A release is running on main",
+        ),
+        (
+            Some("queued"),
+            State::Paused,
+            "A release is running on main",
+        ),
+        (
+            Some("waiting"),
+            State::Paused,
+            "A release is running on main",
+        ),
+        (
+            Some("unavailable"),
+            State::Paused,
+            "could not tell whether a release is running",
+        ),
+    ] {
+        let mut replay = Replay {
+            release,
+            ..Replay::default()
+        };
+        let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+        assert!(engine.reconcile_main(BASE).unwrap());
+        let report = engine.apply(7, BASE).unwrap();
+        assert_eq!(report.state, state, "{release:?}");
+        assert!(
+            report.reason.contains(reason),
+            "{release:?}: {}",
+            report.reason
+        );
+        let evidence = serde_json::to_value(&report).unwrap();
+        assert_eq!(evidence["state"], json!(state));
+        assert_eq!(evidence["reason"], json!(report.reason));
+        assert_eq!(replay.merged, state == State::Merged, "{release:?}");
+        if state == State::Paused {
+            assert!(replay.writes.is_empty(), "{release:?}: {:?}", replay.writes);
+        }
     }
 }

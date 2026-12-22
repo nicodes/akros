@@ -19,6 +19,10 @@ const VERIFY_WORKFLOWS: &[&str] = &["verify-production.yml", "verify-public-rele
 const PROPOSED_MERGE_INPUTS: &[&str] = &["source", "pr", "head"];
 const PAUSE_TITLE: &str = "akros: main is red — merges paused";
 const PAUSE_MARKER: &str = "<!-- akros:main-paused -->";
+/// `akros release publish` runs only from this workflow on main.
+const RELEASE_WORKFLOW: &str = ".github/workflows/release.yml";
+/// GitHub cancels any workflow run that reaches 35 days, waiting and approval included.
+const RELEASE_RUN_DAYS: i64 = 35;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -608,6 +612,11 @@ impl<'a, G: GitHub> Engine<'a, G> {
             evaluation.reason = "Pull request head or main changed before merge";
             return Ok(());
         }
+        if let Some(reason) = self.release_running() {
+            evaluation.state = State::Paused;
+            evaluation.reason = reason;
+            return Ok(());
+        }
         let merge = match self.github.request(
             "PUT",
             &format!("repos/{repository}/pulls/{number}/merge"),
@@ -654,6 +663,38 @@ impl<'a, G: GitHub> Engine<'a, G> {
             }
         }
         Ok(())
+    }
+
+    /// A release that requires the current main fails when main moves during its run, so leave main
+    /// alone while a release run on main is unfinished. Keep this the last read before the merge.
+    /// GitHub ends every run within 35 days, so a stuck release cannot hold merges longer than that.
+    /// When GitHub cannot answer, do not merge.
+    fn release_running(&mut self) -> Option<&'static str> {
+        let since = (OffsetDateTime::now_utc() - time::Duration::days(RELEASE_RUN_DAYS)).date();
+        let runs: Vec<Run> = match pages(
+            self.github,
+            &format!(
+                "repos/{}/actions/workflows/release.yml/runs?branch={BASE}&created=%3E%3D{since}",
+                self.repository
+            ),
+            Some("workflow_runs"),
+        ) {
+            Ok(runs) => runs,
+            Err(error) if http_status(error.as_ref()) == Some(404) => return None,
+            Err(_) => {
+                return Some(
+                    "Akros could not tell whether a release is running, so it will merge on a later run",
+                );
+            }
+        };
+        runs.iter()
+            .any(|run| {
+                run.status != "completed"
+                    && run.path == RELEASE_WORKFLOW
+                    && run.head_branch.as_deref() == Some(BASE)
+                    && run.repository.matches(self.repository)
+            })
+            .then_some("A release is running on main, so Akros will merge on a later run")
     }
 
     fn verify_and_dispatch(

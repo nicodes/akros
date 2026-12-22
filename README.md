@@ -96,6 +96,8 @@ To migrate a version 1 declaration, pin Akros v0.7.0 or later in the action and 
 
 Set `[merge] mode = "review"` and `akros = "auto"` to require manual review of dependency updates while allowing isolated Akros pin updates to merge after the robot verifies the published release, its exact tag commit and exact-head CI. If `akros` is omitted, pin updates inherit the repository's merge mode.
 
+The merge robot does not merge while a `release.yml` run on `main` is queued, in progress or waiting, because a release that requires the current main fails when `main` moves. As the last read before each merge it lists that workflow's runs from the past 35 days, the longest GitHub lets a run last. It reports the pause and tries again on its next run: a watched CI completion, its daily schedule or a manual dispatch. If GitHub cannot say whether a release is running, the robot does not merge.
+
 ### Project identity
 
 Identify one project and component per checkout with an optional section in `akros.toml`. Multiple components can share the same project name.
