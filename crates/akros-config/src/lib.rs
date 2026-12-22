@@ -609,6 +609,14 @@ pub enum Rule {
     MergeSkipped,
     #[serde(rename = "C-CACHE-MODE")]
     CacheMode,
+    #[serde(rename = "C-PREVIEW-QUEUE")]
+    PreviewQueue,
+    #[serde(rename = "C-PREVIEW-BYTES")]
+    PreviewBytes,
+    #[serde(rename = "C-PREVIEW-PLAN")]
+    PreviewPlan,
+    #[serde(rename = "C-PREVIEW-ACTION")]
+    PreviewAction,
     #[serde(rename = "C-DOC")]
     Documentation,
 }
@@ -642,6 +650,10 @@ impl Rule {
             Self::MergeChecks => "C-MERGE-CHECKS",
             Self::MergeSkipped => "C-MERGE-SKIPPED",
             Self::CacheMode => "C-CACHE-MODE",
+            Self::PreviewQueue => "C-PREVIEW-QUEUE",
+            Self::PreviewBytes => "C-PREVIEW-BYTES",
+            Self::PreviewPlan => "C-PREVIEW-PLAN",
+            Self::PreviewAction => "C-PREVIEW-ACTION",
             Self::Documentation => "C-DOC",
         }
     }

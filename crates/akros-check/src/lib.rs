@@ -231,6 +231,22 @@ pub fn explain(id: &str) -> Option<&'static str> {
             "Set cache-mode: read at the top of ci.yml and give cache-mode: write only to <job>-main copies limited to the trusted run: a push to main, or a dispatch on main without a head input.",
         ),
         (
+            Rule::PreviewQueue,
+            "A preview.yml with a job that calls Komizo's accept-packet-preview.yml must open with Komizo's three-line queue concurrency block, byte for byte as the Komizo README section \"Queued pull request previews\" gives it. Only blank lines and lines that start with # may come before it, and no other line may be indented under it. Komizo refuses a queued caller whose file does not meet its caller contract, which also restricts every later top-level line. Akros checks only the opening block.",
+        ),
+        (
+            Rule::PreviewBytes,
+            "Save preview.yml as UTF-8 without a byte-order mark, with LF line endings, with spaces instead of tabs, and with no other control character or Unicode line or paragraph separator. Komizo refuses a queued caller whose file does not meet its caller contract, described in the Komizo README section \"Queued pull request previews\".",
+        ),
+        (
+            Rule::PreviewPlan,
+            "In a preview.yml with a job that calls Komizo's accept-packet-preview.yml, at least one job must run Komizo's preview selection. Run each job that does only for manual dispatches, with github.event_name == 'workflow_dispatch' as a top-level && term of its if (a parenthesised && chain counts; a term under || or ! does not), and pass --queued in every invocation, as the Komizo README section \"Queued pull request previews\" shows. Akros recognises the selection by the script's file name, packet_preview.py, as a word of a run command, quoted or not; a module invocation, a path held in a variable or a step with shell: python is not recognised.",
+        ),
+        (
+            Rule::PreviewAction,
+            "In a preview.yml with a job that calls Komizo's accept-packet-preview.yml, read the action from the selection job's outputs, needs.<plan job>.outputs.action, never from inputs.action, in every later job and in the workflow-level env, as the Komizo README section \"Queued pull request previews\" requires. The selection job itself and top-level keys such as run-name may read the input. The rule guards against honest mistakes; it does not chase deliberate escapes such as fromJSON(toJSON(inputs)).action.",
+        ),
+        (
             Rule::Documentation,
             "Keep the reviewed README projection and its digest, and maintain other documentation in the private source repository.",
         ),
@@ -387,7 +403,11 @@ impl Check<'_> {
                 | Rule::TaskShape
                 | Rule::MergeChecks
                 | Rule::MergeSkipped
-                | Rule::CacheMode => Severity::Warning,
+                | Rule::CacheMode
+                | Rule::PreviewQueue
+                | Rule::PreviewBytes
+                | Rule::PreviewPlan
+                | Rule::PreviewAction => Severity::Warning,
                 _ => Severity::Error,
             },
             path: path.to_owned(),

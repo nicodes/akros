@@ -1,5 +1,5 @@
 use crate::trusted::{self, TRUSTED};
-use crate::{Check, DeliveryCause, Rule, Scope};
+use crate::{Check, DeliveryCause, Rule, Scope, delivery_refs};
 use akros_config::expression::{self, Token};
 use akros_config::proof::{self, triggers};
 use akros_config::{accepts_dispatch_inputs, read_yaml};
@@ -200,6 +200,12 @@ fn check_workflow(
     for (job_name, job) in jobs {
         let follow_up = path == proof::DEPLOY && deploy_follow_ups.contains(job_name);
         check_job(check, path, name, job_name, job, follow_up, &triggers);
+    }
+    if name == "preview.yml"
+        && let Some((job_name, _)) = jobs.iter().find(|(_, job)| accepts_preview(job))
+    {
+        check_preview_queue(check, path, job_name);
+        check_queued_jobs(check, path, job_name, &document, jobs);
     }
     if name == "ci.yml" {
         check_cache_mode(check, path, &document, jobs);
@@ -583,9 +589,15 @@ fn check_job(
             1,
             format!("Pull request job {name} must be read-only"),
         );
-    } else if permissions
-        .is_none_or(|permissions| !valid_permissions(workflow, permissions, triggers, follow_up))
-    {
+    } else if permissions.is_none_or(|permissions| {
+        !valid_permissions(
+            workflow,
+            accepts_preview(job),
+            permissions,
+            triggers,
+            follow_up,
+        )
+    }) {
         check.report_scoped(
             Rule::Permissions,
             path,
@@ -801,6 +813,7 @@ const DELIVERY_ROUTES: &[(&str, &[&str], &[&str])] = &[
             "publish-preview-packet.yml",
             "preview-packet-effects.yml",
             "dispatch-packet-preview.yml",
+            ACCEPT_PREVIEW,
         ],
         &["issue_comment", "workflow_dispatch", "workflow_run"],
     ),
@@ -812,6 +825,391 @@ const DELIVERY_ROUTES: &[(&str, &[&str], &[&str])] = &[
 ];
 
 const KOMIZO_WORKFLOWS: &str = "nicodes/komizo/.github/workflows/";
+
+/// The Komizo workflow that turns a `/preview` comment into a queued dispatch of `preview.yml`.
+const ACCEPT_PREVIEW: &str = "accept-packet-preview.yml";
+
+/// Whether a job calls Komizo's preview acceptor, at any pin. Only the exact provider path
+/// counts; another letter case is a delegation finding of its own.
+fn accepts_preview(job: &Value) -> bool {
+    job.get("steps").is_none()
+        && job["uses"]
+            .as_str()
+            .and_then(|action| action.rsplit_once('@'))
+            .and_then(|(action, _)| action.strip_prefix(KOMIZO_WORKFLOWS))
+            == Some(ACCEPT_PREVIEW)
+}
+
+/// The lines a queued caller's `preview.yml` must open with, as Komizo's `QUEUE` spells them.
+const PREVIEW_QUEUE: [&str; 3] = [
+    "concurrency:",
+    "  group: ${{ github.event_name == 'workflow_dispatch' && format('komizo-preview-pr-{0}', inputs.pr) || format('komizo-preview-run-{0}', github.run_id) }}",
+    "  cancel-in-progress: false",
+];
+
+/// Why a queued caller's `preview.yml` does not open with Komizo's queue, by the line rule of
+/// Komizo's `queue_mismatch`. Lines are one-based.
+#[derive(Debug, PartialEq, Eq)]
+enum QueueFault {
+    /// The file contains a byte-order mark, carriage returns, tabs, or another control or line
+    /// separator character, named in that order, the last by its first occurrence.
+    Bytes { line: usize, found: Vec<String> },
+    /// The first line that is neither empty nor a `#` comment does not start the exact block.
+    Opening { line: usize },
+    /// Another line is indented under the block.
+    Extra { line: usize },
+}
+
+/// A character Komizo refuses anywhere in a queued caller: a byte-order mark, or one in Unicode
+/// category Cc (control, which includes carriage return, tab and NEL), Zl or Zp.
+fn refused_character(character: char) -> bool {
+    character != '\n'
+        && (character == '\u{feff}'
+            || character.is_control()
+            || matches!(character, '\u{2028}' | '\u{2029}'))
+}
+
+fn queue_fault(text: &str) -> Option<QueueFault> {
+    if let Some(line) = text
+        .split('\n')
+        .position(|line| line.contains(refused_character))
+    {
+        let mut found: Vec<String> = [
+            ('\u{feff}', "a byte-order mark"),
+            ('\r', "carriage returns"),
+            ('\t', "tabs"),
+        ]
+        .into_iter()
+        .filter(|(marker, _)| text.contains(*marker))
+        .map(|(_, name)| name.to_owned())
+        .collect();
+        if let Some(other) = text.chars().find(|character| {
+            refused_character(*character) && !matches!(character, '\u{feff}' | '\r' | '\t')
+        }) {
+            found.push(format!("the character U+{:04X}", u32::from(other)));
+        }
+        return Some(QueueFault::Bytes {
+            line: line + 1,
+            found,
+        });
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let start = lines
+        .iter()
+        .position(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or(lines.len());
+    if lines.get(start..start + PREVIEW_QUEUE.len()) != Some(&PREVIEW_QUEUE[..]) {
+        return Some(QueueFault::Opening {
+            line: (start + 1).min(lines.len()),
+        });
+    }
+    let after = start + PREVIEW_QUEUE.len();
+    for (index, line) in lines.iter().enumerate().skip(after) {
+        if !line.is_empty() && !line.starts_with([' ', '#']) {
+            break;
+        }
+        // With control characters refused, Rust's whitespace is Python's `strip` here.
+        let content = line.trim();
+        if !content.is_empty() && !content.starts_with('#') {
+            return Some(QueueFault::Extra { line: index + 1 });
+        }
+    }
+    None
+}
+
+/// A queued caller's `preview.yml` must open with Komizo's queue, which Komizo proves by reading
+/// the file before it accepts a comment or admits a queued run. Komizo also holds every later
+/// top-level line to a strict grammar; that part is left to Komizo.
+fn check_preview_queue(check: &mut Check<'_>, path: &str, job: &str) {
+    let fault = match delivery_refs::read_capped(&check.root.join(path)) {
+        Ok(text) => queue_fault(&text),
+        Err(error) => {
+            check.report(
+                Rule::PreviewQueue,
+                path,
+                format!("Read preview.yml to check the queue block that job {job} needs: {error}"),
+            );
+            return;
+        }
+    };
+    let why = format!("Job {job} calls {ACCEPT_PREVIEW}, and Komizo refuses a queued caller");
+    match fault {
+        None => {}
+        Some(QueueFault::Bytes { line, found }) => {
+            let found = match found.as_slice() {
+                [only] => only.clone(),
+                [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+                [] => unreachable!("a byte fault names what it found"),
+            };
+            check.report_at(
+                Rule::PreviewBytes,
+                path,
+                line,
+                format!("Remove {found} from preview.yml, first at this line. {why} whose file contains a byte-order mark, a control character or a line separator"),
+            );
+        }
+        Some(QueueFault::Opening { line }) => check.report_at(
+            Rule::PreviewQueue,
+            path,
+            line,
+            format!(
+                "Open preview.yml with the queue block: the line \"{}\" at column 0, then \"{}\" and \"{}\", each indented two spaces, with only blank lines and # comment lines before it. {why} without it",
+                PREVIEW_QUEUE[0],
+                PREVIEW_QUEUE[1].trim_start(),
+                PREVIEW_QUEUE[2].trim_start(),
+            ),
+        ),
+        Some(QueueFault::Extra { line }) => check.report_at(
+            Rule::PreviewQueue,
+            path,
+            line,
+            format!(
+                "Remove this line from the concurrency block that opens preview.yml, which must hold only group and cancel-in-progress, each indented two spaces. {why} whose queue block declares more"
+            ),
+        ),
+    }
+}
+
+/// The Komizo script that selects and admits a preview request in the caller's plan job.
+const PREVIEW_SELECTION: &str = "actions/scripts/packet_preview.py";
+/// The script's file name, which is how a `run` command is recognised as invoking it.
+const SELECTION_FILE: &str = "packet_preview.py";
+
+/// The arguments of every invocation of the selection script in a `run` script, one list per
+/// invocation. A word invokes it when, without surrounding quotes, it is the file name or a path
+/// ending in `/` and the file name. Backslash line continuations are joined, and an invocation's
+/// arguments end at a newline, `;`, `|` or `&`.
+fn selection_invocations(script: &str) -> Vec<Vec<String>> {
+    let joined = script.replace("\\\n", " ");
+    let mut invocations = Vec::new();
+    for command in joined.split(['\n', ';', '|', '&']) {
+        let words: Vec<String> = command
+            .split_whitespace()
+            .map(|word| word.trim_matches(['"', '\'']).to_owned())
+            .collect();
+        for (index, word) in words.iter().enumerate() {
+            if word == SELECTION_FILE
+                || word
+                    .strip_suffix(SELECTION_FILE)
+                    .is_some_and(|directory| directory.ends_with('/'))
+            {
+                invocations.push(words[index + 1..].to_vec());
+            }
+        }
+    }
+    invocations
+}
+
+/// Every invocation of the selection script in a job's steps.
+fn job_selections(job: &Value) -> Vec<Vec<String>> {
+    job["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|step| step["run"].as_str())
+        .flat_map(selection_invocations)
+        .collect()
+}
+
+/// The terms of a condition read as a conjunction, with each term that is itself a parenthesised
+/// `&&` chain replaced by its own terms. A term with a top-level `||`, or a negation, stays whole.
+/// The shared splitter is left alone, so other rules read conditions as before.
+fn flat_conjuncts(tokens: &[Token]) -> Vec<&[Token]> {
+    let terms = expression::conjuncts(tokens);
+    if terms.len() == 1 {
+        return terms;
+    }
+    terms.into_iter().flat_map(flat_conjuncts).collect()
+}
+
+/// Whether a job condition has `github.event_name == 'workflow_dispatch'` as a top-level `&&`
+/// term, looking through parenthesised `&&` chains. The condition is tokenized, so text inside a
+/// string literal is never a term, and a term under `||` or `!` does not match.
+fn runs_only_for_dispatch(job: &Value) -> bool {
+    match condition_of(job) {
+        Condition::Never => true,
+        Condition::Expression(tokens) => flat_conjuncts(&tokens)
+            .into_iter()
+            .any(|term| expression::compares(term, "github.event_name", "==", "workflow_dispatch")),
+        Condition::Unreadable => false,
+    }
+}
+
+/// Whether an expression reads the `action` input: `inputs.action`, `github.event.inputs.action`
+/// or `inputs['action']`, in any letter case.
+fn reads_action_input(tokens: &[Token]) -> bool {
+    tokens.iter().enumerate().any(|(index, token)| match token {
+        Token::Word(word) => {
+            let word = word.to_ascii_lowercase();
+            ["inputs.action", "github.event.inputs.action"]
+                .iter()
+                .any(|name| {
+                    word == *name
+                        || word
+                            .strip_prefix(name)
+                            .is_some_and(|rest| rest.starts_with('.'))
+                })
+                || matches!(word.as_str(), "inputs" | "github.event.inputs")
+                    && matches!(
+                        &tokens[index + 1..],
+                        [Token::OpenIndex, Token::Text(key), Token::CloseIndex, ..]
+                            if key.eq_ignore_ascii_case("action")
+                    )
+        }
+        _ => false,
+    })
+}
+
+/// For an expression the tokenizer cannot read: whether its text could name the `action` input.
+fn mentions_action_input(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("inputs.action") || text.contains("inputs[")
+}
+
+/// Whether a value embeds an expression that reads the `action` input. A bare condition is read
+/// whole; any other string is read inside each `${{ }}`.
+fn embeds_action_input(value: &Value, bare: bool) -> bool {
+    match value {
+        Value::String(text) if bare => expression::tokenize(text).map_or_else(
+            || mentions_action_input(text),
+            |tokens| reads_action_input(&tokens),
+        ),
+        Value::String(text) => text.split("${{").skip(1).any(|part| {
+            let inner = part.split_once("}}").map_or(part, |(inner, _)| inner);
+            expression::tokenize(inner).map_or_else(
+                || mentions_action_input(inner),
+                |tokens| reads_action_input(&tokens),
+            )
+        }),
+        Value::Array(values) => values.iter().any(|value| embeds_action_input(value, false)),
+        Value::Object(entries) => entries
+            .values()
+            .any(|value| embeds_action_input(value, false)),
+        _ => false,
+    }
+}
+
+/// The first job-level key of a job whose value reads the `action` input. The job's and each
+/// step's `if` are bare conditions.
+fn action_input_key(job: &Value) -> Option<&str> {
+    job.as_object()?.iter().find_map(|(key, value)| {
+        let reads = match key.as_str() {
+            "if" => embeds_action_input(value, true),
+            "steps" => value.as_array().into_iter().flatten().any(|step| {
+                step.as_object().is_some_and(|step| {
+                    step.iter()
+                        .any(|(key, value)| embeds_action_input(value, key == "if"))
+                })
+            }),
+            _ => embeds_action_input(value, false),
+        };
+        reads.then_some(key.as_str())
+    })
+}
+
+/// The rest of Komizo's queued caller contract. The accept job queues every request as a manual
+/// dispatch, so the selection job must run only for those, with `--queued`; and an automatic
+/// activation whose preview is no longer wanted becomes a removal in the plan's output while the
+/// dispatch input still says `up`, so no later job and no workflow-level `env` may act on the
+/// input.
+fn check_queued_jobs(
+    check: &mut Check<'_>,
+    path: &str,
+    accept: &str,
+    document: &Value,
+    jobs: &Map<String, Value>,
+) {
+    let mut selections = BTreeSet::new();
+    for (name, job) in jobs {
+        let invocations = job_selections(job);
+        if invocations.is_empty() {
+            continue;
+        }
+        selections.insert(name.as_str());
+        if !runs_only_for_dispatch(job) {
+            let line = check.job_line(path, name, "if");
+            check.report_at(
+                Rule::PreviewPlan,
+                path,
+                line,
+                format!(
+                    "Run job {name} only for manual dispatches: make github.event_name == 'workflow_dispatch' a top-level && term of its if, as in if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.pr != ''. Job {accept} queues each /preview comment as a dispatch, so {name} on the comment run builds a second time, or fails with --queued"
+                ),
+            );
+        }
+        if invocations
+            .iter()
+            .any(|arguments| !arguments.iter().any(|word| word == "--queued"))
+        {
+            let line = check.job_line(path, name, "run");
+            check.report_at(
+                Rule::PreviewPlan,
+                path,
+                line,
+                format!(
+                    "Pass --queued to {PREVIEW_SELECTION} in job {name}, as in run: python3 -I -B _packet_actions/{PREVIEW_SELECTION} <application> --queued, in every invocation. Job {accept} queues requests, and without --queued Komizo refuses a queued run once the pull request's head moves"
+                ),
+            );
+        }
+    }
+    let plan = selections.first().copied().unwrap_or("plan");
+    if selections.is_empty() {
+        let line = check.job_line(path, accept, "uses");
+        check.report_at(
+            Rule::PreviewPlan,
+            path,
+            line,
+            format!(
+                "No job in preview.yml runs Komizo's preview selection with --queued. Job {accept} queues each /preview comment as a dispatch, so add a plan job with if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.pr != '' and a step run: python3 -I -B _packet_actions/{PREVIEW_SELECTION} <application> --queued, as in the Komizo README"
+            ),
+        );
+    }
+    if let Some(environment) = document.get("env")
+        && embeds_action_input(environment, false)
+    {
+        let line = delivery_refs::read_capped(&check.root.join(path))
+            .ok()
+            .map_or(1, |source| top_level_env_line(&source));
+        check.report_at(
+            Rule::PreviewAction,
+            path,
+            line,
+            format!(
+                "Remove the read of inputs.action from the top-level env of preview.yml, which every job sees, and read needs.{plan}.outputs.action in the jobs that need it. Job {accept} queues requests, and a queued activation whose preview is no longer wanted becomes a removal in the plan's output while inputs.action still says up"
+            ),
+        );
+    }
+    for (name, job) in jobs {
+        if selections.contains(name.as_str()) {
+            continue;
+        }
+        if let Some(key) = action_input_key(job) {
+            let line = check.job_line(path, name, key);
+            check.report_at(
+                Rule::PreviewAction,
+                path,
+                line,
+                format!(
+                    "Read needs.{plan}.outputs.action instead of inputs.action in job {name}. Job {accept} queues requests, and a queued activation whose preview is no longer wanted becomes a removal in the plan's output while inputs.action still says up"
+                ),
+            );
+        }
+    }
+}
+
+/// The one-based line of the first entry of the top-level `env` that names the action input,
+/// else the line of `env:` itself, else 1.
+fn top_level_env_line(source: &str) -> usize {
+    let lines: Vec<&str> = source.lines().collect();
+    let Some(start) = lines.iter().position(|line| line.starts_with("env:")) else {
+        return 1;
+    };
+    lines[start + 1..]
+        .iter()
+        .take_while(|line| line.is_empty() || line.starts_with([' ', '#']))
+        .position(|line| !line.trim_start().starts_with('#') && mentions_action_input(line))
+        .map_or(start + 1, |offset| start + offset + 2)
+}
 
 const FIX_DELIVERY_REFS: &str = "Run akros fix delivery-refs to set komizo-ref to the commit pinned in uses, then review the diff.";
 
@@ -1090,6 +1488,7 @@ fn checkout_is_safe(step: &Value) -> bool {
 
 fn valid_permissions(
     workflow: &str,
+    accept: bool,
     permissions: &Map<String, Value>,
     triggers: &BTreeSet<&str>,
     follow_up: bool,
@@ -1111,6 +1510,13 @@ fn valid_permissions(
                     matches!(scope, "read" | "write")
                 }
                 "checks" | "statuses" => scope == "read",
+                _ => false,
+            },
+            // The accept job labels the pull request and dispatches preview.yml, and gets
+            // nothing else.
+            "preview.yml" if accept => match key.as_str() {
+                "actions" | "issues" => matches!(scope, "read" | "write"),
+                "contents" | "pull-requests" => scope == "read",
                 _ => false,
             },
             "preview.yml" if key == "pull-requests" => scope == "read",
@@ -1379,12 +1785,14 @@ mod tests {
         let write = json!({"pull-requests": "write"});
         assert!(valid_permissions(
             "preview.yml",
+            false,
             read.as_object().unwrap(),
             &events,
             false,
         ));
         assert!(!valid_permissions(
             "preview.yml",
+            false,
             write.as_object().unwrap(),
             &events,
             false,
@@ -1510,5 +1918,276 @@ mod tests {
             delivery_delegation("deploy.yml", "publish", &local, &triggers),
             Delegation::Other
         );
+    }
+
+    #[test]
+    fn preview_acceptor_is_a_preview_route_with_its_own_permissions() {
+        let job = call(
+            ACCEPT_PREVIEW,
+            json!({"komizo-ref": PIN, "application": "mailroom"}),
+        );
+        let events = BTreeSet::from(["issue_comment", "workflow_dispatch", "workflow_run"]);
+        assert!(accepts_preview(&job));
+        assert!(delegates("preview.yml", &job, &events));
+        let misplaced = rejection("deploy.yml", &job, &["push"]);
+        assert!(
+            misplaced.message.contains(
+                "accept-packet-preview.yml, which belongs in preview.yml, not deploy.yml"
+            ),
+            "{misplaced:?}"
+        );
+        let mut stepped = job.clone();
+        stepped["steps"] = json!([]);
+        let cased =
+            json!({"uses": format!("Nicodes/Komizo/.github/workflows/{ACCEPT_PREVIEW}@{PIN}")});
+        let other = call("dispatch-packet-preview.yml", json!({"komizo-ref": PIN}));
+        for job in [&stepped, &cased, &other] {
+            assert!(!accepts_preview(job), "{job}");
+        }
+
+        let allowed = |accept: bool, permissions: Value| {
+            valid_permissions(
+                "preview.yml",
+                accept,
+                permissions.as_object().unwrap(),
+                &events,
+                false,
+            )
+        };
+        let exact = json!({
+            "actions": "write", "contents": "read", "issues": "write", "pull-requests": "read",
+        });
+        assert!(allowed(true, exact.clone()));
+        assert!(allowed(true, json!({"actions": "read", "issues": "none"})));
+        // Any other job in preview.yml keeps the earlier rule.
+        assert!(!allowed(false, exact.clone()));
+        assert!(!allowed(false, json!({"issues": "write"})));
+        assert!(allowed(
+            false,
+            json!({"actions": "write", "packages": "write"})
+        ));
+        for (key, scope) in [
+            ("contents", "write"),
+            ("pull-requests", "write"),
+            ("id-token", "write"),
+            ("packages", "read"),
+            ("checks", "read"),
+            ("actions", "admin"),
+        ] {
+            let mut broader = exact.clone();
+            broader[key] = json!(scope);
+            assert!(!allowed(true, broader), "{key}: {scope}");
+        }
+        assert!(!valid_permissions(
+            "deploy.yml",
+            false,
+            json!({"issues": "write"}).as_object().unwrap(),
+            &BTreeSet::from(["push"]),
+            false,
+        ));
+    }
+
+    const QUEUE: &str = "concurrency:\n  group: ${{ github.event_name == 'workflow_dispatch' && format('komizo-preview-pr-{0}', inputs.pr) || format('komizo-preview-run-{0}', github.run_id) }}\n  cancel-in-progress: false\n";
+
+    #[test]
+    fn queue_block_follows_komizo_line_rule() {
+        let rest = "\nname: Preview\n'on':\n  issue_comment:\n";
+        for text in [
+            format!("{QUEUE}{rest}"),
+            format!("# Preview\n\n#\n{QUEUE}  # a comment\n\n   \n#x\n{rest}"),
+            QUEUE.trim_end().to_owned(),
+        ] {
+            assert_eq!(queue_fault(&text), None, "{text}");
+        }
+        for (text, fault) in [
+            (
+                format!("name: Preview\n{QUEUE}"),
+                QueueFault::Opening { line: 1 },
+            ),
+            // Only an empty line or one that starts with # may come first.
+            (format!(" \n{QUEUE}"), QueueFault::Opening { line: 1 }),
+            (
+                format!("  # indented\n{QUEUE}"),
+                QueueFault::Opening { line: 1 },
+            ),
+            (
+                format!("# a\n\n{}", QUEUE.replace("false", "true")),
+                QueueFault::Opening { line: 3 },
+            ),
+            (
+                QUEUE.replace("false\n", "false \n"),
+                QueueFault::Opening { line: 1 },
+            ),
+            (
+                QUEUE.replace("  group", "    group"),
+                QueueFault::Opening { line: 1 },
+            ),
+            (
+                QUEUE.replacen("\n", "\n\n", 1),
+                QueueFault::Opening { line: 1 },
+            ),
+            (
+                "# only comments\n".to_owned(),
+                QueueFault::Opening { line: 2 },
+            ),
+            (String::new(), QueueFault::Opening { line: 1 }),
+            (
+                format!("{QUEUE}  queue: extra\n{rest}"),
+                QueueFault::Extra { line: 4 },
+            ),
+            (
+                format!("{QUEUE}\n# note\n    nested: true\n"),
+                QueueFault::Extra { line: 6 },
+            ),
+            (
+                format!("\u{feff}{QUEUE}"),
+                QueueFault::Bytes {
+                    line: 1,
+                    found: vec!["a byte-order mark".to_owned()],
+                },
+            ),
+            (
+                format!("{QUEUE}{rest}").replace('\n', "\r\n"),
+                QueueFault::Bytes {
+                    line: 1,
+                    found: vec!["carriage returns".to_owned()],
+                },
+            ),
+            (
+                format!("{QUEUE}jobs:\n\taccept: {{}}\n\u{feff}\n"),
+                QueueFault::Bytes {
+                    line: 5,
+                    found: vec!["a byte-order mark".to_owned(), "tabs".to_owned()],
+                },
+            ),
+            (
+                format!("{QUEUE}name: Preview\u{85}x\n\u{2028}\n\u{0}\n"),
+                QueueFault::Bytes {
+                    line: 4,
+                    found: vec!["the character U+0085".to_owned()],
+                },
+            ),
+            (
+                format!("{QUEUE}# \u{2029}\n"),
+                QueueFault::Bytes {
+                    line: 4,
+                    found: vec!["the character U+2029".to_owned()],
+                },
+            ),
+        ] {
+            assert_eq!(queue_fault(&text), Some(fault), "{text:?}");
+        }
+        // A top-level line ends the block; Komizo's later grammar is not Akros's to repeat.
+        assert_eq!(queue_fault(&format!("{QUEUE}run-name: \"quoted\"\n")), None);
+    }
+
+    #[test]
+    fn queued_plan_terms_are_read_as_expressions() {
+        let job = |condition: &str| json!({"if": condition});
+        for condition in [
+            "github.event_name == 'workflow_dispatch'",
+            "${{ github.ref == 'refs/heads/main' && (GITHUB.EVENT_NAME == 'workflow_dispatch') }}",
+            "'workflow_dispatch' == github.event_name && inputs.pr != ''",
+        ] {
+            assert!(runs_only_for_dispatch(&job(condition)), "{condition}");
+        }
+        for condition in [
+            "a || github.event_name == 'workflow_dispatch'",
+            "(a || github.event_name == 'workflow_dispatch') && b",
+            "github.event_name != 'workflow_dispatch'",
+            "a == 'github.event_name == ''workflow_dispatch'''",
+            "${{ github.event_name == 'workflow_dispatch' }} && b",
+        ] {
+            assert!(!runs_only_for_dispatch(&job(condition)), "{condition}");
+        }
+        assert!(!runs_only_for_dispatch(&json!({})));
+        assert!(runs_only_for_dispatch(&json!({"if": false})));
+
+        for (script, invocations) in [
+            (
+                "python3 -I -B _packet_actions/actions/scripts/packet_preview.py app --queued",
+                vec![vec!["app", "--queued"]],
+            ),
+            (
+                "python3 -I -B \"_packet_actions/actions/scripts/packet_preview.py\" app",
+                vec![vec!["app"]],
+            ),
+            (
+                "python3 '_packet_actions/actions/scripts/packet_preview.py' app '--queued'",
+                vec![vec!["app", "--queued"]],
+            ),
+            (
+                "cd _packet_actions/actions/scripts && python3 packet_preview.py app --queued",
+                vec![vec!["app", "--queued"]],
+            ),
+            (
+                "python3 x/actions/scripts/packet_preview.py \\\n  app \\\n  --queued\necho done",
+                vec![vec!["app", "--queued"]],
+            ),
+            (
+                "python3 actions/scripts/packet_preview.py app; echo --queued",
+                vec![vec!["app"]],
+            ),
+            (
+                "python3 a/packet_preview.py app --queued\npython3 a/packet_preview.py app",
+                vec![vec!["app", "--queued"], vec!["app"]],
+            ),
+            (
+                "python3 actions/scripts/packet_preview_accept.py app",
+                vec![],
+            ),
+            (
+                "python3 actions/scripts/packet_preview_signal.py app",
+                vec![],
+            ),
+            ("echo actions/scripts/packet_preview.pyc", vec![]),
+            ("python3 actions/scripts/my_packet_preview.py app", vec![]),
+            ("python3 my_packet_preview.py app", vec![]),
+        ] {
+            assert_eq!(selection_invocations(script), invocations, "{script}");
+        }
+        for condition in [
+            "github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && inputs.pr != '')",
+            "(github.ref == 'refs/heads/main' && (inputs.pr != '' && (github.event_name == 'workflow_dispatch')))",
+        ] {
+            assert!(runs_only_for_dispatch(&job(condition)), "{condition}");
+        }
+        for condition in [
+            "a && (b || github.event_name == 'workflow_dispatch')",
+            "a && !(github.event_name == 'workflow_dispatch' && b)",
+            "!(github.event_name != 'workflow_dispatch')",
+        ] {
+            assert!(!runs_only_for_dispatch(&job(condition)), "{condition}");
+        }
+        assert_eq!(
+            top_level_env_line(
+                "name: x\nenv:\n  # inputs.action\n  A: b\n  ACTION: ${{ inputs.action }}\njobs: {}\n"
+            ),
+            5
+        );
+        assert_eq!(
+            top_level_env_line("env: {ACTION: '${{ inputs.action }}'}\n"),
+            1
+        );
+
+        let reads = |text: &str| reads_action_input(&expression::tokenize(text).unwrap());
+        for text in [
+            "inputs.action",
+            "INPUTS.Action == 'up'",
+            "github.event.inputs.action",
+            "inputs['action']",
+            "format('{0}', inputs.action.x)",
+        ] {
+            assert!(reads(text), "{text}");
+        }
+        for text in [
+            "inputs.actions",
+            "needs.plan.outputs.action",
+            "'inputs.action'",
+            "inputs['pr']",
+            "steps.inputs.action",
+        ] {
+            assert!(!reads(text), "{text}");
+        }
     }
 }
