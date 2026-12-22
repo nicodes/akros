@@ -7,7 +7,7 @@ Akros is a Rust CLI for scaffolding repositories, checking build, test, and rele
 Install Akros with Mise or download an archive for your platform. [GitHub Releases](https://github.com/nicodes/akros/releases)
 
 ```sh
-mise use --global github:nicodes/akros@0.8.0
+mise use --global github:nicodes/akros@0.9.0
 ```
 
 ## Development
