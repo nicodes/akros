@@ -989,6 +989,271 @@ fn r_check_warns_when_merge_starts_for_skipped_watched_runs() {
     assert!(repo.findings().is_empty());
 }
 
+const MERGE_PATH: &str = ".github/workflows/merge.yml";
+const EVENT_BRANCH: &str = "github.event_name != 'workflow_run'";
+const GUARD: &str = "github.event.workflow_run.conclusion != 'skipped'";
+
+/// A merge.yml with the given trigger block and jobs, each a name and the lines between its name
+/// and its permissions.
+fn merge_workflow(triggers: &str, jobs: &[(&str, &str)]) -> String {
+    let mut workflow = format!("name: merge\non:\n{triggers}permissions: {{}}\njobs:\n");
+    for (name, lines) in jobs {
+        workflow.push_str(&format!(
+            "  {name}:\n{lines}    permissions: {{}}\n    runs-on: ubuntu-24.04\n    steps: [{{run: 'true'}}]\n"
+        ));
+    }
+    workflow
+}
+
+const WATCHED: &str = "  workflow_run:\n    workflows: [ci]\n    types: [completed]\n  schedule: [{cron: '17 6 * * *'}]\n";
+
+/// The C-MERGE-SKIPPED findings as job name and printed replacement, if any.
+fn merge_skips(repo: &Repository) -> Vec<(String, Option<String>)> {
+    repo.findings()
+        .into_iter()
+        .filter(|finding| finding.rule == Rule::MergeSkipped)
+        .map(|finding| {
+            assert_eq!(finding.severity, Severity::Warning);
+            assert_eq!(finding.path, MERGE_PATH);
+            assert_eq!(finding.line, 1);
+            if let Some(rest) = finding.message.strip_prefix("Set the if condition of job ") {
+                let (job, rest) = rest.split_once(" to ").unwrap();
+                let replacement = rest
+                    .strip_suffix(" so a skipped watched run, such as CI for a draft pull request, starts no runner")
+                    .unwrap();
+                (job.to_owned(), Some(replacement.to_owned()))
+            } else {
+                let job = finding
+                    .message
+                    .strip_prefix("Write the if condition of job ")
+                    .and_then(|rest| rest.split_once(' '))
+                    .unwrap()
+                    .0;
+                assert_eq!(
+                    finding.message,
+                    format!("Write the if condition of job {job} as an expression that excludes a watched run that concluded skipped, such as CI for a draft pull request, so it starts no runner")
+                );
+                (job.to_owned(), None)
+            }
+        })
+        .collect()
+}
+
+/// The findings for one merge job with the given `if:` value, written as raw YAML.
+fn merge_skips_for(repo: &Repository, condition: &str) -> Vec<(String, Option<String>)> {
+    repo.write(
+        MERGE_PATH,
+        merge_workflow(WATCHED, &[("merge", &format!("    if: {condition}\n"))]),
+    );
+    merge_skips(repo)
+}
+
+#[test]
+fn r_check_recognises_merge_skip_guards_by_structure() {
+    let repo = Repository::new();
+    for guarded in [
+        format!("\"{GUARD}\""),
+        "\"github.event.workflow_run.conclusion!='skipped'\"".to_owned(),
+        "\"'skipped' != github.event.workflow_run.conclusion\"".to_owned(),
+        "\"github.event.workflow_run.conclusion == 'success'\"".to_owned(),
+        format!("\"${{{{ {EVENT_BRANCH} || ({GUARD}) }}}}\""),
+        format!("\"{GUARD} || {EVENT_BRANCH}\""),
+        format!("\"(({EVENT_BRANCH}) || {GUARD} && github.actor != 'robot')\""),
+        format!("\"github.repository_owner == 'example' && ({EVENT_BRANCH} || {GUARD})\""),
+        format!(">-\n      {EVENT_BRANCH} ||\n      (github.actor != 'robot' &&\n      {GUARD})"),
+        "false".to_owned(),
+    ] {
+        assert_eq!(merge_skips_for(&repo, &guarded), [], "{guarded}");
+    }
+}
+
+#[test]
+fn r_check_reports_merge_skip_conditions_it_does_not_recognise() {
+    let repo = Repository::new();
+    let cases = [
+        // No condition, or a literal true.
+        ("true", format!("{EVENT_BRANCH} || {GUARD}")),
+        // A further branch after the guarded one still starts for a skipped run.
+        (
+            &*format!("\"{EVENT_BRANCH} || {GUARD} || github.actor == 'robot'\""),
+            format!("{EVENT_BRANCH} || ({GUARD} && ({GUARD} || github.actor == 'robot'))"),
+        ),
+        (
+            &*format!("\"{EVENT_BRANCH} || !({GUARD})\""),
+            format!("{EVENT_BRANCH} || ({GUARD} && !({GUARD}))"),
+        ),
+        (
+            &*format!("\"{EVENT_BRANCH} || (github.actor == 'a' || github.actor == 'b')\""),
+            format!("{EVENT_BRANCH} || ({GUARD} && (github.actor == 'a' || github.actor == 'b'))"),
+        ),
+        (
+            &*format!("\"{GUARD} || github.event_name == 'schedule'\""),
+            format!("({EVENT_BRANCH} || {GUARD}) && ({GUARD} || github.event_name == 'schedule')"),
+        ),
+        (
+            "\"github.event.workflow_run.conclusion != 'skipped ' && (github.actor  ==  'robot')\"",
+            format!(
+                "({EVENT_BRANCH} || {GUARD}) && (github.event.workflow_run.conclusion != 'skipped ' && (github.actor == 'robot'))"
+            ),
+        ),
+    ];
+    for (condition, expected) in cases {
+        assert_eq!(
+            merge_skips_for(&repo, condition),
+            [("merge".to_owned(), Some(expected.clone()))],
+            "{condition}"
+        );
+        // The printed condition is itself recognised.
+        assert_eq!(
+            merge_skips_for(&repo, &format!(">-\n      {expected}")),
+            [],
+            "{expected}"
+        );
+    }
+    // A condition that is neither a boolean nor a readable expression gets no replacement.
+    for condition in [
+        "1",
+        "[true]",
+        "\"github.actor ~ 'robot'\"",
+        "\"(github.actor\"",
+    ] {
+        assert_eq!(
+            merge_skips_for(&repo, condition),
+            [("merge".to_owned(), None)],
+            "{condition}"
+        );
+    }
+}
+
+#[test]
+fn r_check_merge_skip_followers_inherit_only_without_status_functions() {
+    let repo = Repository::new();
+    let guarded = format!("    if: \"{EVENT_BRANCH} || {GUARD}\"\n");
+    let follower = |needs: &str, condition: &str| {
+        repo.write(
+            MERGE_PATH,
+            merge_workflow(
+                WATCHED,
+                &[
+                    ("merge", &guarded),
+                    ("open", ""),
+                    ("report", &format!("    needs: {needs}\n{condition}")),
+                ],
+            ),
+        );
+        merge_skips(&repo)
+            .into_iter()
+            .map(|(job, _)| job)
+            .collect::<Vec<_>>()
+    };
+    for condition in [
+        "",
+        "    if: success()\n",
+        "    if: github.actor != 'robot'\n",
+    ] {
+        assert_eq!(follower("merge", condition), ["open"], "{condition}");
+        assert_eq!(
+            follower("[open, merge]", condition),
+            ["open"],
+            "{condition}"
+        );
+    }
+    for condition in [
+        "    if: always()\n",
+        "    if: always ()\n",
+        "    if: failure()\n",
+        "    if: cancelled()\n",
+        "    if: ${{ !cancelled() }}\n",
+        "    if: 1\n",
+    ] {
+        assert_eq!(
+            follower("merge", condition),
+            ["open", "report"],
+            "{condition}"
+        );
+    }
+    // A follower of an unguarded job is reported with it.
+    assert_eq!(follower("open", ""), ["open", "report"]);
+    assert_eq!(follower("[open]", ""), ["open", "report"]);
+    // A follower of a disabled job never starts either.
+    repo.write(
+        MERGE_PATH,
+        merge_workflow(
+            WATCHED,
+            &[
+                ("disabled", "    if: false\n"),
+                ("report", "    needs: disabled\n"),
+            ],
+        ),
+    );
+    assert_eq!(merge_skips(&repo), []);
+}
+
+#[test]
+fn r_check_merge_skips_cover_reusable_jobs_and_only_watched_runs() {
+    let repo = Repository::new();
+    let reusable = |condition: &str| {
+        format!(
+            "name: merge\non:\n{WATCHED}permissions: {{}}\njobs:\n  call:\n{condition}    permissions: {{}}\n    uses: ./.github/workflows/reusable.yml\n"
+        )
+    };
+    repo.write(MERGE_PATH, reusable(""));
+    assert_eq!(
+        merge_skips(&repo),
+        [(
+            "call".to_owned(),
+            Some(format!("{EVENT_BRANCH} || {GUARD}"))
+        )]
+    );
+    repo.write(MERGE_PATH, reusable(&format!("    if: \"{GUARD}\"\n")));
+    assert_eq!(merge_skips(&repo), []);
+
+    // Without a workflow_run trigger no skipped run can start a job.
+    repo.write(
+        MERGE_PATH,
+        merge_workflow(
+            "  schedule: [{cron: '17 6 * * *'}]\n  workflow_dispatch:\n",
+            &[("merge", "")],
+        ),
+    );
+    assert_eq!(merge_skips(&repo), []);
+}
+
+#[test]
+fn r_check_exempts_merge_skips_for_one_job() {
+    let repo = Repository::new();
+    repo.write(
+        "akros.toml",
+        r#"version = 1
+stack = "rust-cli"
+[[check.allow]]
+rule = "C-MERGE-SKIPPED"
+path = ".github/workflows/merge.yml"
+job = "nightly"
+reason = "Starts only on schedule, never for a workflow run."
+"#,
+    );
+    repo.write(
+        MERGE_PATH,
+        merge_workflow(
+            WATCHED,
+            &[
+                ("nightly", "    if: github.event_name == 'schedule'\n"),
+                ("merge", "    if: github.event_name == 'schedule'\n"),
+            ],
+        ),
+    );
+    assert_eq!(
+        merge_skips(&repo),
+        [(
+            "merge".to_owned(),
+            Some(format!(
+                "({EVENT_BRANCH} || {GUARD}) && (github.event_name == 'schedule')"
+            ))
+        )]
+    );
+}
+
 #[test]
 fn r_check_requires_verification_the_robot_can_dispatch_after_deploy() {
     let repo = Repository::new();

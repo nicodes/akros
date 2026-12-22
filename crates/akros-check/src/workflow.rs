@@ -1,3 +1,4 @@
+use crate::expression::{self, Token};
 use crate::{Check, Rule, Scope};
 use akros_config::{accepts_dispatch_inputs, read_yaml};
 use serde_json::{Map, Value};
@@ -192,30 +193,85 @@ fn check_merge_coverage(check: &mut Check<'_>, paths: &BTreeSet<String>) {
 
 const WORKFLOW_RUN_EVENT: &str = "github.event_name != 'workflow_run'";
 const NOT_SKIPPED: &str = "github.event.workflow_run.conclusion != 'skipped'";
+const CONCLUSION: &str = "github.event.workflow_run.conclusion";
+
+enum Condition {
+    /// `if: false`: the job never starts.
+    Never,
+    /// The tokens of the condition; empty when there is none or it is `true`.
+    Expression(Vec<Token>),
+    /// A condition that is neither a boolean nor an expression the tokenizer reads.
+    Unreadable,
+}
+
+fn condition_of(job: &Value) -> Condition {
+    match job.get("if") {
+        None | Some(Value::Bool(true)) => Condition::Expression(Vec::new()),
+        Some(Value::Bool(false)) => Condition::Never,
+        Some(Value::String(condition)) => {
+            expression::tokenize(condition).map_or(Condition::Unreadable, Condition::Expression)
+        }
+        Some(_) => Condition::Unreadable,
+    }
+}
+
+fn is_event_branch(term: &[Token]) -> bool {
+    expression::compares(term, "github.event_name", "!=", "workflow_run")
+}
+
+fn is_guard(term: &[Token]) -> bool {
+    expression::compares(term, CONCLUSION, "!=", "skipped")
+        || expression::compares(term, CONCLUSION, "==", "success")
+}
+
+/// Whether a condition, read as a top-level conjunction, has a term that is the guard, or a term
+/// `github.event_name != 'workflow_run' || X` with exactly those two branches in either order,
+/// where X read as a top-level conjunction has the guard as a term. The guard is
+/// `github.event.workflow_run.conclusion != 'skipped'` or `== 'success'`, operands in either order.
+fn guards_skipped_runs(tokens: &[Token]) -> bool {
+    let has_guard = |tokens: &[Token]| expression::conjuncts(tokens).into_iter().any(is_guard);
+    expression::conjuncts(tokens).into_iter().any(|term| {
+        is_guard(term)
+            || match expression::split(term, "||").as_slice() {
+                [first, second] => {
+                    (is_event_branch(first) && has_guard(second))
+                        || (is_event_branch(second) && has_guard(first))
+                }
+                _ => false,
+            }
+    })
+}
 
 /// GitHub fires `workflow_run` when a watched run completes, including a run whose jobs were all
 /// skipped, such as CI for a draft pull request. A skipped run gives the robot nothing to act on,
-/// so each merge job must exclude it in its own condition to allocate no runner.
+/// so each merge job should exclude it in its own condition to allocate no runner.
+///
+/// A job counts as guarded when its condition has `if: false`, when [`guards_skipped_runs`]
+/// recognises its condition, or when it needs a guarded job and calls no status function
+/// (`always()`, `failure()` or `cancelled()`) that would start it after that job is skipped.
+/// Every other job is reported, including equivalent hand-written guards this reading does not
+/// recognise; those can be exempted for the job with `[[check.allow]]`.
 fn check_merge_skips(check: &mut Check<'_>, path: &str, jobs: &Map<String, Value>) {
-    let condition_of = |job: &Value| {
-        let condition = job["if"].as_str().unwrap_or_default().trim();
-        let condition = condition
-            .strip_prefix("${{")
-            .and_then(|condition| condition.strip_suffix("}}"))
-            .unwrap_or(condition);
-        condition.split_whitespace().collect::<Vec<_>>().join(" ")
-    };
+    let conditions = jobs
+        .iter()
+        .map(|(name, job)| (name.as_str(), condition_of(job)))
+        .collect::<Vec<_>>();
     let mut guarded = BTreeSet::new();
     loop {
         let count = guarded.len();
-        for (name, job) in jobs {
-            let condition = condition_of(job);
+        for (name, condition) in &conditions {
+            let (own, overrides) = match condition {
+                Condition::Never => (true, true),
+                Condition::Expression(tokens) => (
+                    guards_skipped_runs(tokens),
+                    expression::calls(tokens, &["always", "failure", "cancelled"]),
+                ),
+                Condition::Unreadable => (false, true),
+            };
             // A job that needs a guarded job is skipped with it unless a status function overrides
             // the implicit success() check.
-            let inherited = !["always(", "failure(", "cancelled("]
-                .iter()
-                .any(|function| condition.contains(function))
-                && match &job["needs"] {
+            let inherited = !overrides
+                && match &jobs[*name]["needs"] {
                     Value::String(need) => guarded.contains(need.as_str()),
                     Value::Array(needs) => needs
                         .iter()
@@ -223,36 +279,60 @@ fn check_merge_skips(check: &mut Check<'_>, path: &str, jobs: &Map<String, Value
                         .any(|need| guarded.contains(need)),
                     _ => false,
                 };
-            if condition.contains(NOT_SKIPPED) || inherited {
-                guarded.insert(name.as_str());
+            if own || inherited {
+                guarded.insert(*name);
             }
         }
         if guarded.len() == count {
             break;
         }
     }
-    for (name, job) in jobs {
-        if guarded.contains(name.as_str()) {
+    for (name, condition) in &conditions {
+        if guarded.contains(name) {
             continue;
         }
-        let condition = condition_of(job);
-        let replacement = if condition.is_empty() {
-            format!("{WORKFLOW_RUN_EVENT} || {NOT_SKIPPED}")
-        } else if let Some(rest) = condition
-            .strip_prefix(WORKFLOW_RUN_EVENT)
-            .and_then(|rest| rest.strip_prefix(" || "))
-            .filter(|rest| !rest.contains("||"))
-        {
-            format!("{WORKFLOW_RUN_EVENT} || ({NOT_SKIPPED} && {rest})")
-        } else {
-            format!("({WORKFLOW_RUN_EVENT} || {NOT_SKIPPED}) && ({condition})")
+        let message = match condition {
+            Condition::Expression(tokens) => format!(
+                "Set the if condition of job {name} to {} so a skipped watched run, such as CI for a draft pull request, starts no runner",
+                merge_skip_replacement(tokens)
+            ),
+            Condition::Never | Condition::Unreadable => format!(
+                "Write the if condition of job {name} as an expression that excludes a watched run that concluded skipped, such as CI for a draft pull request, so it starts no runner"
+            ),
         };
-        check.report(
-            Rule::MergeSkipped,
-            path,
-            format!("Set the if condition of job {name} to {replacement} so a skipped watched run, such as CI for a draft pull request, starts no runner"),
-        );
+        check.report_scoped(Rule::MergeSkipped, path, 1, Some(Scope::Job(name)), message);
     }
+}
+
+/// The condition to print for an unguarded job. [`guards_skipped_runs`] accepts each form.
+fn merge_skip_replacement(tokens: &[Token]) -> String {
+    if tokens.is_empty() {
+        return format!("{WORKFLOW_RUN_EVENT} || {NOT_SKIPPED}");
+    }
+    let branches = expression::split(tokens, "||");
+    let rest = branches
+        .iter()
+        .filter(|branch| !is_event_branch(branch))
+        .map(|branch| {
+            if expression::split(branch, "||").len() > 1 {
+                format!("({})", expression::render(branch))
+            } else {
+                expression::render(branch)
+            }
+        })
+        .collect::<Vec<_>>();
+    if rest.len() < branches.len() && !rest.is_empty() {
+        let rest = if rest.len() > 1 {
+            format!("({})", rest.join(" || "))
+        } else {
+            rest.into_iter().next().unwrap_or_default()
+        };
+        return format!("{WORKFLOW_RUN_EVENT} || ({NOT_SKIPPED} && {rest})");
+    }
+    format!(
+        "({WORKFLOW_RUN_EVENT} || {NOT_SKIPPED}) && ({})",
+        expression::render(expression::strip(tokens))
+    )
 }
 
 fn komizo_provider(action: &str) -> Option<&str> {

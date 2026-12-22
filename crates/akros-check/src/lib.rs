@@ -2,6 +2,7 @@
 
 mod dependency_paths;
 mod documentation;
+mod expression;
 mod inspection;
 mod mise_pypi;
 mod source;
@@ -190,7 +191,7 @@ pub fn explain(id: &str) -> Option<&'static str> {
         ),
         (
             Rule::MergeSkipped,
-            "Start merge.yml jobs for a watched workflow_run only when that run did not conclude skipped, so draft pull request updates allocate no runner.",
+            "Start merge.yml jobs for a watched workflow_run only when that run did not conclude skipped, so draft pull request updates allocate no runner. Akros recognises github.event.workflow_run.conclusion != 'skipped' or == 'success' as an && term of the job condition or of the branch after github.event_name != 'workflow_run' ||, and a job that needs a guarded job without calling a status function. Exempt an equivalent hand-written guard for that job with [[check.allow]].",
         ),
         (
             Rule::Documentation,

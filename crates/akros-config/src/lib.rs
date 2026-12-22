@@ -650,6 +650,7 @@ impl Rule {
                 | Self::Runners
                 | Self::Images
                 | Self::DependabotPaths
+                | Self::MergeSkipped
         )
     }
 }

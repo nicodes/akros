@@ -121,7 +121,7 @@ Findings include a rule, file and line, and a fix. Run `akros check --explain <r
 | C-DOC | Error | v0.0.5 |
 | C-PARSE | Error | v0.0.26 |
 | C-DISPATCH, C-DEPS-PATHS, C-MISE-VERSION, C-TASK-SHAPE, C-MERGE-CHECKS | Warning | v0.0.26 |
-| C-MERGE-SKIPPED | Warning | v0.9.0 |
+| C-MERGE-SKIPPED | Warning | Next release |
 
 Use `[[check.allow]]` with the exemptible rule, repository-relative path, and reason. A `job` or `task` field narrows a workflow or Mise exemption. For an intentionally unmanaged vendor or fixture lockfile, give `C-DEPS-PATHS` an explicit file or directory exemption. Invalid workflow YAML, write access in pull request jobs, and Mise task auto-installation are enforced regardless of exemptions.
 
