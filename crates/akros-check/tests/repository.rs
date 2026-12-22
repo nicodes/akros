@@ -1,4 +1,4 @@
-use akros_check::{Finding, Severity, check, find_root};
+use akros_check::{DeliveryCause, Finding, Severity, check, find_root};
 use akros_config::Rule;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -678,11 +678,32 @@ fn komizo(provider: &str, pin: &str) -> String {
     format!("nicodes/komizo/.github/workflows/{provider}@{pin}")
 }
 
-fn reference_findings(repo: &Repository) -> Vec<Finding> {
+/// Causes about the duplicated `komizo-ref`: the fix changes a stale one and refuses the rest.
+const REFERENCE_CAUSES: &[DeliveryCause] = &[
+    DeliveryCause::StaleRef,
+    DeliveryCause::MissingRef,
+    DeliveryCause::NonLiteralRef,
+    DeliveryCause::Pin,
+];
+
+/// Causes outside the fix's scope: an unknown or misplaced provider workflow, a provider path in
+/// another letter case, `runs-on` on a delegated job, and a trigger the route does not allow.
+const OUT_OF_SCOPE: &[DeliveryCause] = &[
+    DeliveryCause::Route,
+    DeliveryCause::Case,
+    DeliveryCause::RunsOn,
+    DeliveryCause::Trigger,
+];
+
+fn delivery_findings(repo: &Repository) -> Vec<Finding> {
     repo.findings()
         .into_iter()
-        .filter(|finding| finding.message.contains("komizo-ref"))
+        .filter(|finding| finding.delivery_cause().is_some())
         .collect()
+}
+
+fn names_fix(finding: &Finding) -> bool {
+    finding.fix().contains("akros fix") || finding.message.ends_with("Run akros fix delivery-refs")
 }
 
 /// Whenever `akros fix delivery-refs --check` would exit 0, `akros check` reports no
@@ -732,20 +753,52 @@ fn fix_and_check_agree_on_delivery_references() {
         ),
     ];
     let path = ".github/workflows/deploy.yml";
-    for jobs in fixtures {
+    let pinned = format!("    with: {{komizo-ref: {NEW}}}\n");
+    let mut sources: Vec<String> = fixtures.iter().map(|jobs| delivery(jobs)).collect();
+    sources.push(delivery(&format!(
+        "{}    runs-on: ubuntu-24.04\n",
+        call(NEW, &pinned)
+    )));
+    sources.push(
+        delivery(&call(NEW, &pinned))
+            .replace("  push:\n", "  push:\n  schedule: [{cron: '0 0 * * *'}]\n"),
+    );
+    let reference = |finding: &Finding| {
+        finding
+            .delivery_cause()
+            .is_some_and(|cause| REFERENCE_CAUSES.contains(&cause))
+    };
+    let mut seen = Vec::new();
+    for source in sources {
         let repo = Repository::new();
-        let source = delivery(&jobs);
         repo.write(path, &source);
         let plan = akros_check::delivery_refs::plan(&repo.0).unwrap();
         let aligned = plan.refusals.is_empty() && plan.changes.is_empty();
-        let before = reference_findings(&repo);
+        let findings = delivery_findings(&repo);
+        let before: Vec<_> = findings
+            .iter()
+            .filter(|finding| reference(finding))
+            .collect();
+        for finding in &findings {
+            let cause = finding.delivery_cause().unwrap();
+            seen.push(cause);
+            if OUT_OF_SCOPE.contains(&cause) {
+                assert!(!names_fix(finding), "{finding:#?}");
+            }
+            if names_fix(finding) {
+                assert_eq!(cause, DeliveryCause::StaleRef);
+            }
+        }
         if aligned {
             assert!(before.is_empty(), "{source}\n{before:#?}");
         }
         if plan.refusals.is_empty() {
             let outcome = plan.apply(&repo.0);
             assert!(outcome.failure.is_none(), "{outcome:?}");
-            let after = reference_findings(&repo);
+            let after: Vec<_> = delivery_findings(&repo)
+                .into_iter()
+                .filter(reference)
+                .collect();
             assert!(after.is_empty(), "{source}\n{after:#?}");
             // Only the reference values changed.
             let rewritten = fs::read_to_string(repo.0.join(path)).unwrap();
@@ -758,11 +811,11 @@ fn fix_and_check_agree_on_delivery_references() {
             }
         } else {
             for finding in &before {
-                assert!(!finding.message.contains("Run akros fix"), "{finding:#?}");
+                assert!(!names_fix(finding), "{finding:#?}");
             }
         }
         for finding in &before {
-            if finding.message.contains("Run akros fix") {
+            if names_fix(finding) {
                 assert!(
                     plan.refusals.is_empty() && !plan.changes.is_empty(),
                     "{source}"
@@ -770,6 +823,86 @@ fn fix_and_check_agree_on_delivery_references() {
             }
         }
     }
+    // The fixtures exercise every cause, so the property cannot hold vacuously.
+    for cause in REFERENCE_CAUSES.iter().chain(OUT_OF_SCOPE) {
+        assert!(seen.contains(cause), "no fixture produced {cause:?}");
+    }
+}
+
+fn stale_jobs(count: usize, padding: usize) -> String {
+    let jobs: String = (0..count)
+        .map(|job| {
+            delivery_job(
+                &format!("job{job}"),
+                &komizo("deploy-packet.yml", NEW),
+                &format!("    with:\n      komizo-ref: {OLD}\n"),
+            )
+        })
+        .collect();
+    format!("{}{}", delivery(&jobs), "# padding\n".repeat(padding))
+}
+
+/// A pull request must not be able to make the check slow: however many stale jobs a workflow
+/// has, the check plans the fix hint once per run with a fixed number of parses.
+#[test]
+fn r_check_bounds_the_cost_of_the_fix_hint() {
+    let repo = Repository::new();
+    let path = ".github/workflows/deploy.yml";
+    repo.write(path, stale_jobs(40, 0));
+    let before = akros_check::delivery_refs::parses_on_this_thread();
+    let findings = delivery_findings(&repo);
+    assert!(akros_check::delivery_refs::parses_on_this_thread() - before <= 2);
+    assert_eq!(findings.len(), 40);
+    assert!(
+        findings
+            .iter()
+            .all(|finding| finding.message.ends_with("Run akros fix delivery-refs"))
+    );
+
+    let before = akros_check::delivery_refs::parses_on_this_thread();
+    let plan = akros_check::delivery_refs::plan(&repo.0).unwrap();
+    assert!(akros_check::delivery_refs::parses_on_this_thread() - before <= 2);
+    assert_eq!(plan.changes.len(), 40);
+
+    // Above the hint budget the check gives the manual step without planning at all.
+    repo.write(path, stale_jobs(40, 30_000));
+    let before = akros_check::delivery_refs::parses_on_this_thread();
+    let findings = delivery_findings(&repo);
+    assert_eq!(akros_check::delivery_refs::parses_on_this_thread(), before);
+    assert_eq!(findings.len(), 40);
+    assert!(
+        findings[0]
+            .message
+            .ends_with(&format!(". Set it to {NEW} by hand")),
+        "{findings:#?}"
+    );
+    assert!(findings.iter().all(|finding| !names_fix(finding)));
+}
+
+/// The hint stays true when another workflow would make the fix refuse.
+#[test]
+fn r_check_names_the_workflow_that_blocks_the_fix() {
+    let repo = Repository::new();
+    repo.write(".github/workflows/deploy.yml", stale_jobs(1, 0));
+    repo.write(
+        ".github/workflows/ops.yml",
+        format!(
+            "on: {{schedule: [{{cron: '0 0 * * *'}}]}}\npermissions: {{}}\njobs:\n{}",
+            delivery_job("operate", &komizo("operations-packet.yml", NEW), "")
+        ),
+    );
+    let findings: Vec<_> = delivery_findings(&repo)
+        .into_iter()
+        .filter(|finding| finding.delivery_cause() == Some(DeliveryCause::StaleRef))
+        .collect();
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert!(
+        findings[0].message.ends_with(&format!(
+            ". Set it to {NEW} by hand, or resolve the refusal in .github/workflows/ops.yml and run akros fix delivery-refs"
+        )),
+        "{findings:#?}"
+    );
+    assert!(!names_fix(&findings[0]));
 }
 
 #[test]

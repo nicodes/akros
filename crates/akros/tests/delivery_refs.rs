@@ -200,40 +200,34 @@ fn fix_delivery_refs_refuses_ambiguous_workflows_without_writing() {
     assert_eq!(report["not_replaced"], serde_json::json!([DEPLOY]));
 }
 
-/// A workflow file name, how to prepare it, and the refusal it must produce.
+/// A workflow file, how to prepare it, and the refusal it must produce.
 #[cfg(unix)]
 type Case = (&'static str, fn(&Path), &'static str);
 
 #[cfg(unix)]
 #[test]
-fn fix_delivery_refs_names_unreadable_linked_and_oversized_files() {
+fn fix_delivery_refs_names_unreadable_linked_and_oversized_workflows() {
     use std::os::unix::fs::symlink;
-    let cases: [Case; 4] = [
+    let cases: [Case; 5] = [
         (
-            "linked.yml",
+            DEPLOY,
             |root| {
                 fs::write(root.join("target.yml"), deploy(STALE, PINNED)).unwrap();
                 fs::remove_file(root.join(DEPLOY)).unwrap();
                 symlink(root.join("target.yml"), root.join(DEPLOY)).unwrap();
             },
-            "symbolic link. Align komizo-ref in the linked file by hand",
+            "symbolic link and needs a change. Align komizo-ref in the linked file by hand",
         ),
         (
-            "dangling.yml",
-            |root| {
-                symlink(
-                    root.join("missing.yml"),
-                    root.join(".github/workflows/dangling.yml"),
-                )
-                .unwrap()
-            },
+            OPS,
+            |root| symlink(root.join("missing.yml"), root.join(OPS)).unwrap(),
             "symbolic link to a missing file",
         ),
         (
-            "large.yml",
+            ".github/workflows/ci.yml",
             |root| {
                 fs::write(
-                    root.join(".github/workflows/large.yml"),
+                    root.join(".github/workflows/ci.yml"),
                     "#".repeat(1024 * 1024 + 1),
                 )
                 .unwrap()
@@ -241,38 +235,82 @@ fn fix_delivery_refs_names_unreadable_linked_and_oversized_files() {
             "larger than 1 MiB",
         ),
         (
-            "binary.yml",
+            ".github/workflows/release.yml",
             |root| {
                 fs::write(
-                    root.join(".github/workflows/binary.yml"),
+                    root.join(".github/workflows/release.yml"),
                     [0xff, 0xfe, b'\n'],
                 )
                 .unwrap()
             },
             "not UTF-8 text",
         ),
+        (
+            ".github/workflows",
+            |root| {
+                fs::rename(root.join(".github/workflows"), root.join("elsewhere")).unwrap();
+                symlink(root.join("elsewhere"), root.join(".github/workflows")).unwrap();
+            },
+            "The workflows directory is a symbolic link",
+        ),
     ];
-    for (name, prepare, message) in cases {
+    for (path, prepare, message) in cases {
         let app = app();
         let root = app.path();
         fs::write(root.join(DEPLOY), deploy(STALE, PINNED)).unwrap();
         prepare(root);
         let output = fix(root, &["delivery-refs", "--format", "json"]);
-        assert_eq!(output.status.code(), Some(65), "{name}: {output:?}");
+        assert_eq!(output.status.code(), Some(65), "{path}: {output:?}");
         let report = report(&output);
         let refusal = &report["refusals"][0];
-        let expected = if name == "linked.yml" {
-            DEPLOY.to_owned()
-        } else {
-            format!(".github/workflows/{name}")
-        };
-        assert_eq!(refusal["path"], expected.as_str(), "{report}");
+        assert_eq!(refusal["path"], path, "{report}");
         assert!(
             refusal["message"].as_str().unwrap().contains(message),
             "{report}"
         );
         assert_eq!(report["replaced"], serde_json::json!([]));
     }
+}
+
+/// Only the workflows `akros check` compares can be edited, so only they can refuse. Other odd
+/// files and a symlinked workflow that needs no change do not block the command.
+#[cfg(unix)]
+#[test]
+fn fix_delivery_refs_ignores_files_it_cannot_edit() {
+    use std::os::unix::fs::symlink;
+    let app = app();
+    let root = app.path();
+    let workflows = root.join(".github/workflows");
+    fs::write(root.join(DEPLOY), deploy(STALE, PINNED)).unwrap();
+    symlink(root.join("missing.yml"), workflows.join("dangling.yml")).unwrap();
+    fs::write(workflows.join("large.yml"), "#".repeat(1024 * 1024 + 1)).unwrap();
+    fs::write(workflows.join("binary.yml"), [0xff, 0xfe, b'\n']).unwrap();
+    fs::write(root.join("aligned.yml"), ops(PINNED, 0)).unwrap();
+    symlink(root.join("aligned.yml"), root.join(OPS)).unwrap();
+    let leftover = ".deploy.yml.akros-fix-1-0-00000000.tmp";
+    fs::write(workflows.join(leftover), "partial").unwrap();
+
+    let output = fix(root, &["delivery-refs", "--format", "json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = report(&output);
+    assert_eq!(report["refusals"], serde_json::json!([]));
+    assert_eq!(report["replaced"], serde_json::json!([DEPLOY]));
+    assert_eq!(
+        report["notices"][0]["path"],
+        format!(".github/workflows/{leftover}")
+    );
+    assert_eq!(report["notices"][0]["job"], serde_json::Value::Null);
+    assert!(
+        report["notices"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted akros fix run")
+    );
+    assert_eq!(
+        fs::read_to_string(workflows.join(leftover)).unwrap(),
+        "partial"
+    );
+    assert_eq!(read(root, DEPLOY), deploy(PINNED, PINNED));
 }
 
 /// Run the fix under a small file-size limit, with the limit signal ignored so the write
