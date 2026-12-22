@@ -202,8 +202,8 @@ pub fn plan(root: &Path) -> Result<Plan, Failure> {
     plan_inner(root, u64::MAX).map(Option::unwrap_or_default)
 }
 
-/// Plan as [`plan`] does, but give up and return `None` once the workflows read exceed `budget`
-/// bytes or planning fails.
+/// Plan as [`plan`] does, but return `None` without planning anything when the compared
+/// workflows total more than `budget` bytes, or when planning fails.
 pub(crate) fn plan_within(root: &Path, budget: u64) -> Option<Plan> {
     plan_inner(root, budget).ok().flatten()
 }
@@ -247,6 +247,17 @@ fn plan_inner(root: &Path, budget: u64) -> Result<Option<Plan>, Failure> {
             value: None,
             message: "A temporary file from an interrupted akros fix run. It was left alone; review and delete it".to_owned(),
         });
+    }
+    // Decide the budget from sizes alone before planning anything, so a large later file never
+    // lets earlier files be planned first.
+    let total: u64 = OWNED_WORKFLOWS
+        .iter()
+        .filter_map(|name| fs::metadata(directory.join(name)).ok())
+        .filter(fs::Metadata::is_file)
+        .map(|metadata| metadata.len())
+        .sum();
+    if total > budget {
+        return Ok(None);
     }
     let mut read = 0;
     // Only the workflows akros check compares can be edited, so only they can refuse.

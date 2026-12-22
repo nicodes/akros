@@ -904,6 +904,41 @@ fn r_check_bounds_the_cost_of_the_fix_hint() {
     assert!(findings.iter().all(|finding| !names_fix(finding)));
 }
 
+/// The budget is decided from the sizes of all compared workflows before any is planned, so a
+/// large later file stops the planning of an earlier one.
+#[test]
+fn r_check_plans_nothing_when_a_later_workflow_exceeds_the_hint_budget() {
+    use akros_check::delivery_refs::{MAX_TARGETS, parses_on_this_thread};
+    let repo = Repository::new();
+    // deploy.yml is planned before ops.yml, and alone it is well under the budget.
+    repo.write(".github/workflows/deploy.yml", stale_jobs(MAX_TARGETS, 0));
+    repo.write(
+        ".github/workflows/ops.yml",
+        format!(
+            "on: {{schedule: [{{cron: '0 0 * * *'}}]}}\npermissions: {{}}\njobs:\n{}{}",
+            delivery_job(
+                "operate",
+                &komizo("operations-packet.yml", NEW),
+                &format!("    with:\n      komizo-ref: {NEW}\n")
+            ),
+            "# padding\n".repeat(27_000)
+        ),
+    );
+    let before = parses_on_this_thread();
+    let findings: Vec<_> = delivery_findings(&repo)
+        .into_iter()
+        .filter(|finding| finding.delivery_cause() == Some(DeliveryCause::StaleRef))
+        .collect();
+    assert_eq!(parses_on_this_thread(), before);
+    assert_eq!(findings.len(), MAX_TARGETS);
+    assert!(
+        findings.iter().all(|finding| finding
+            .message
+            .ends_with(&format!(". Set it to {NEW} by hand"))),
+        "{findings:#?}"
+    );
+}
+
 /// The hint stays true when another workflow would make the fix refuse.
 #[test]
 fn r_check_names_the_workflow_that_blocks_the_fix() {
