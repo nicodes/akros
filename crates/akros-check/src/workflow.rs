@@ -15,6 +15,10 @@ const PUBLIC_RUNNERS: &[&str] = &[
     "windows-2025",
     "windows-11-arm",
 ];
+/// The only CI job that may save caches: GitHub never starts it for pull requests,
+/// merge queues or dispatches.
+const PUSH_TO_MAIN: &str = "github.event_name == 'push' && github.ref == 'refs/heads/main'";
+const EXCLUDE_PUSH: &str = "github.event_name != 'push' && ";
 const BLACKSMITH_RUNNERS: &[&str] = &[
     "blacksmith-4vcpu-ubuntu-2204",
     "blacksmith-4vcpu-ubuntu-2404",
@@ -142,6 +146,49 @@ fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
     for (job_name, job) in jobs {
         check_job(check, path, name, job_name, job, owned, &triggers);
     }
+    if name == "ci.yml" {
+        check_cache_mode(check, path, &document, jobs);
+    }
+}
+
+/// Jobs on `main` restore what earlier runs saved, so only the push to `main` may save. Every
+/// other CI job, including the dependency validation dispatch, must be read-only.
+fn check_cache_mode(
+    check: &mut Check<'_>,
+    path: &str,
+    document: &Value,
+    jobs: &Map<String, Value>,
+) {
+    let workflow = document["cache-mode"].as_str();
+    for (name, job) in jobs {
+        if job_condition(job) == PUSH_TO_MAIN {
+            continue;
+        }
+        let message = match job["cache-mode"].as_str().or(workflow) {
+            Some("read" | "none") => continue,
+            Some(mode) if job.get("cache-mode").is_some() => format!(
+                "Remove cache-mode: {mode} from {name}, or limit {name} to if: {PUSH_TO_MAIN}"
+            ),
+            _ => format!(
+                "Set cache-mode: read at the top of ci.yml so {name} cannot save caches, and run the push to main in its own job with if: {PUSH_TO_MAIN} and cache-mode: write"
+            ),
+        };
+        check.report_scoped(Rule::CacheMode, path, 1, Some(Scope::Job(name)), message);
+    }
+}
+
+/// The job condition without an expression wrapper, with whitespace collapsed.
+fn job_condition(job: &Value) -> String {
+    let condition = job
+        .get("if")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let condition = condition
+        .strip_prefix("${{")
+        .and_then(|inner| inner.strip_suffix("}}"))
+        .unwrap_or(condition);
+    condition.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn check_merge_coverage(check: &mut Check<'_>, paths: &BTreeSet<String>) {
@@ -552,27 +599,22 @@ fn check_job(
         }
     }
     if workflow == "ci.yml" {
-        let condition = job.get("if").and_then(Value::as_str).unwrap_or_default();
         let draft_name = job.get("name").and_then(Value::as_str).unwrap_or_default();
-        let condition = condition
-            .trim()
-            .trim_start_matches("${{")
-            .trim_end_matches("}}")
-            .trim();
+        let full = job_condition(job);
+        // A job may also leave the push to main to the one job that saves caches.
+        let condition = full.strip_prefix(EXCLUDE_PUSH).unwrap_or(&full);
         let draft_guard = condition == "github.event.pull_request.draft != true"
             || check.config.version == 2
                 && matches!(
-                    condition
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .as_str(),
+                    condition,
                     "github.event_name == 'pull_request' && github.event.pull_request.draft != true"
                         | "github.event.pull_request.draft != true && (github.event_name != 'pull_request' || github.event.action == 'ready_for_review' || github.event.action == 'labeled' && github.event.label.name == 'full-validation')"
                 )
             || aggregates_ci(workflow, job, steps)
                 && condition == "always() && github.event.pull_request.draft != true";
-        if !draft_guard || !draft_name.contains("github.event.pull_request.draft") {
+        // The push job never runs for a pull request, so it allocates no runner for drafts.
+        let push_only = full == PUSH_TO_MAIN;
+        if !push_only && (!draft_guard || !draft_name.contains("github.event.pull_request.draft")) {
             check.report(Rule::Structure, path, format!("Skip {name} on drafts before runner allocation and give its draft skip a distinct name"));
         }
     }

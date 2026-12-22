@@ -122,6 +122,9 @@ Findings include a rule, file and line, and a fix. Run `akros check --explain <r
 | C-PARSE | Error | v0.0.26 |
 | C-DISPATCH, C-DEPS-PATHS, C-MISE-VERSION, C-TASK-SHAPE, C-MERGE-CHECKS | Warning | v0.0.26 |
 | C-MERGE-SKIPPED | Warning | Next release |
+| C-CACHE-MODE | Warning | Next release |
+
+C-CACHE-MODE protects the caches that later runs restore. `ci.yml` sets `cache-mode: read` at the top. Only one job may save caches: it uses `if: github.event_name == 'push' && github.ref == 'refs/heads/main'`, `cache-mode: write` and the same steps, through a YAML anchor. Every other CI job leaves the push to that job with `github.event_name != 'push' &&` at the start of its condition. Other jobs keep their check names and draft skips. The rule warns about any other CI job that could save caches, including the dependency validation dispatch.
 
 Use `[[check.allow]]` with the exemptible rule, repository-relative path, and reason. A `job` or `task` field narrows a workflow or Mise exemption. For an intentionally unmanaged vendor or fixture lockfile, give `C-DEPS-PATHS` an explicit file or directory exemption. Invalid workflow YAML, write access in pull request jobs, and Mise task auto-installation are enforced regardless of exemptions.
 

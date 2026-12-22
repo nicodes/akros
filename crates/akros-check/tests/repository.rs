@@ -771,6 +771,148 @@ fn r_check_accepts_runner_free_draft_skips_for_source_free_ci_aggregation() {
 }
 
 #[test]
+fn ci_cache_mode_lets_only_the_push_to_main_save() {
+    let repo = Repository::new();
+    let cache_findings = |repo: &Repository| {
+        repo.findings()
+            .into_iter()
+            .filter(|finding| finding.rule == Rule::CacheMode)
+            .collect::<Vec<_>>()
+    };
+    let shape = CI
+        .replace(
+            "    if: github.event.pull_request.draft != true\n",
+            "    if: github.event_name != 'push' && github.event.pull_request.draft != true\n",
+        )
+        .replace("    steps:\n", "    steps: &steps\n");
+    let main = r#"
+  main:
+    name: Main - Test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    cache-mode: write
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    steps: *steps
+"#;
+    repo.write(".github/workflows/ci.yml", format!("{shape}{main}"));
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:#?}");
+
+    // Repositories enrolled before cache-mode let every job on main write caches.
+    let open = shape.replace("cache-mode: read\n", "");
+    repo.write(".github/workflows/ci.yml", format!("{open}{main}"));
+    let [finding] = cache_findings(&repo).try_into().unwrap();
+    assert_eq!(finding.severity, Severity::Warning);
+    assert_eq!(finding.path, ".github/workflows/ci.yml");
+    assert_eq!(
+        finding.message,
+        "Set cache-mode: read at the top of ci.yml so test cannot save caches, and run the push to \
+         main in its own job with if: github.event_name == 'push' && github.ref == 'refs/heads/main' \
+         and cache-mode: write"
+    );
+
+    // A job-level override cannot reopen writes for jobs that run outside the push to main.
+    for guard in [
+        "github.event_name == 'push' || github.ref == 'refs/heads/main'",
+        "github.ref == 'refs/heads/main'",
+        "github.event_name == 'push' && github.ref == 'refs/heads/main' || true",
+    ] {
+        let widened = main.replace(
+            "github.event_name == 'push' && github.ref == 'refs/heads/main'",
+            guard,
+        );
+        repo.write(".github/workflows/ci.yml", format!("{shape}{widened}"));
+        let findings = cache_findings(&repo);
+        assert_eq!(findings.len(), 1, "{guard}: {findings:#?}");
+        assert!(
+            findings[0]
+                .message
+                .starts_with("Remove cache-mode: write from main")
+        );
+    }
+    for mode in ["write", "write-only"] {
+        let test = shape.replace(
+            "    permissions: {contents: read}\n    runs-on",
+            &format!("    cache-mode: {mode}\n    permissions: {{contents: read}}\n    runs-on"),
+        );
+        repo.write(".github/workflows/ci.yml", format!("{test}{main}"));
+        let [finding] = cache_findings(&repo).try_into().unwrap();
+        assert_eq!(
+            finding.message,
+            format!(
+                "Remove cache-mode: {mode} from test, or limit test to if: \
+                 github.event_name == 'push' && github.ref == 'refs/heads/main'"
+            )
+        );
+    }
+
+    // Each finding names its job, so a repository can exempt one job.
+    repo.write(".github/workflows/ci.yml", format!("{open}{main}"));
+    repo.write(
+        "akros.toml",
+        r#"version = 1
+stack = "rust-cli"
+
+[[check.allow]]
+rule = "C-CACHE-MODE"
+path = ".github/workflows/ci.yml"
+job = "test"
+reason = "Example exemption"
+"#,
+    );
+    assert!(cache_findings(&repo).is_empty());
+}
+
+#[test]
+fn ci_push_job_needs_no_draft_skip_but_others_keep_it() {
+    let repo = Repository::new();
+    let job = |condition: &str, name: &str| {
+        format!(
+            r#"
+  main:
+    name: {name}
+    if: {condition}
+    cache-mode: write
+    permissions: {{contents: read}}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+"#
+        )
+    };
+    let structure = |repo: &Repository| {
+        repo.findings()
+            .iter()
+            .any(|finding| finding.rule == Rule::Structure)
+    };
+    let push = "github.event_name == 'push' && github.ref == 'refs/heads/main'";
+    repo.write(
+        ".github/workflows/ci.yml",
+        format!("{CI}{}", job(push, "Main - Test")),
+    );
+    assert!(!structure(&repo), "{:#?}", repo.findings());
+    repo.write(
+        ".github/workflows/ci.yml",
+        format!(
+            "{CI}{}",
+            job("github.ref == 'refs/heads/main'", "Main - Test")
+        ),
+    );
+    assert!(structure(&repo));
+    repo.write(
+        ".github/workflows/ci.yml",
+        CI.replace(
+            "    if: github.event.pull_request.draft != true\n",
+            "    if: github.event_name != 'push' && github.event.pull_request.draft != true || true\n",
+        ),
+    );
+    assert!(structure(&repo));
+}
+
+#[test]
 fn r_check_requires_real_tasks_pin_inputs_tools_and_workflows() {
     let repo = Repository::new();
     repo.write(
@@ -866,6 +1008,7 @@ on:
   workflow_dispatch:
     inputs: {source: {type: string}}
 permissions: {}
+cache-mode: read
 jobs:
   test:
     name: ${{ github.event.pull_request.draft == true && 'Draft - Test' || 'Test' }}
