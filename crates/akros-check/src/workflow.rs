@@ -205,7 +205,7 @@ fn check_workflow(
         && let Some((job_name, _)) = jobs.iter().find(|(_, job)| accepts_preview(job))
     {
         check_preview_queue(check, path, job_name);
-        check_queued_jobs(check, path, job_name, jobs);
+        check_queued_jobs(check, path, job_name, &document, jobs);
     }
     if name == "ci.yml" {
         check_cache_mode(check, path, &document, jobs);
@@ -972,42 +972,63 @@ fn check_preview_queue(check: &mut Check<'_>, path: &str, job: &str) {
 
 /// The Komizo script that selects and admits a preview request in the caller's plan job.
 const PREVIEW_SELECTION: &str = "actions/scripts/packet_preview.py";
+/// The script's file name, which is how a `run` command is recognised as invoking it.
+const SELECTION_FILE: &str = "packet_preview.py";
 
-/// The steps of a job that run Komizo's preview selection script.
-fn selection_steps(job: &Value) -> Vec<&str> {
+/// The arguments of every invocation of the selection script in a `run` script, one list per
+/// invocation. A word invokes it when, without surrounding quotes, it is the file name or a path
+/// ending in `/` and the file name. Backslash line continuations are joined, and an invocation's
+/// arguments end at a newline, `;`, `|` or `&`.
+fn selection_invocations(script: &str) -> Vec<Vec<String>> {
+    let joined = script.replace("\\\n", " ");
+    let mut invocations = Vec::new();
+    for command in joined.split(['\n', ';', '|', '&']) {
+        let words: Vec<String> = command
+            .split_whitespace()
+            .map(|word| word.trim_matches(['"', '\'']).to_owned())
+            .collect();
+        for (index, word) in words.iter().enumerate() {
+            if word == SELECTION_FILE
+                || word
+                    .strip_suffix(SELECTION_FILE)
+                    .is_some_and(|directory| directory.ends_with('/'))
+            {
+                invocations.push(words[index + 1..].to_vec());
+            }
+        }
+    }
+    invocations
+}
+
+/// Every invocation of the selection script in a job's steps.
+fn job_selections(job: &Value) -> Vec<Vec<String>> {
     job["steps"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|step| step["run"].as_str())
-        .filter(|script| selection_command(script).is_some())
+        .flat_map(selection_invocations)
         .collect()
 }
 
-/// The arguments after the first invocation of the selection script, to the end of its shell
-/// command, with backslash line continuations joined. `None` when the script is not invoked.
-fn selection_command(script: &str) -> Option<String> {
-    let joined = script.replace("\\\n", " ");
-    let rest = joined
-        .match_indices(PREVIEW_SELECTION)
-        .find_map(|(at, _)| {
-            let rest = &joined[at + PREVIEW_SELECTION.len()..];
-            rest.chars()
-                .next()
-                .is_none_or(char::is_whitespace)
-                .then_some(rest)
-        })?;
-    let end = rest.find(['\n', ';', '|', '&']).unwrap_or(rest.len());
-    Some(rest[..end].to_owned())
+/// The terms of a condition read as a conjunction, with each term that is itself a parenthesised
+/// `&&` chain replaced by its own terms. A term with a top-level `||`, or a negation, stays whole.
+/// The shared splitter is left alone, so other rules read conditions as before.
+fn flat_conjuncts(tokens: &[Token]) -> Vec<&[Token]> {
+    let terms = expression::conjuncts(tokens);
+    if terms.len() == 1 {
+        return terms;
+    }
+    terms.into_iter().flat_map(flat_conjuncts).collect()
 }
 
 /// Whether a job condition has `github.event_name == 'workflow_dispatch'` as a top-level `&&`
-/// term. The condition is tokenized, so text inside a string literal is never a term, and a
-/// condition with a top-level `||` is a single term that does not match.
+/// term, looking through parenthesised `&&` chains. The condition is tokenized, so text inside a
+/// string literal is never a term, and a term under `||` or `!` does not match.
 fn runs_only_for_dispatch(job: &Value) -> bool {
     match condition_of(job) {
         Condition::Never => true,
-        Condition::Expression(tokens) => expression::conjuncts(&tokens)
+        Condition::Expression(tokens) => flat_conjuncts(&tokens)
             .into_iter()
             .any(|term| expression::compares(term, "github.event_name", "==", "workflow_dispatch")),
         Condition::Unreadable => false,
@@ -1089,15 +1110,22 @@ fn action_input_key(job: &Value) -> Option<&str> {
 /// The rest of Komizo's queued caller contract. The accept job queues every request as a manual
 /// dispatch, so the selection job must run only for those, with `--queued`; and an automatic
 /// activation whose preview is no longer wanted becomes a removal in the plan's output while the
-/// dispatch input still says `up`, so no job may act on the input.
-fn check_queued_jobs(check: &mut Check<'_>, path: &str, accept: &str, jobs: &Map<String, Value>) {
-    let mut selection = None;
+/// dispatch input still says `up`, so no later job and no workflow-level `env` may act on the
+/// input.
+fn check_queued_jobs(
+    check: &mut Check<'_>,
+    path: &str,
+    accept: &str,
+    document: &Value,
+    jobs: &Map<String, Value>,
+) {
+    let mut selections = BTreeSet::new();
     for (name, job) in jobs {
-        let steps = selection_steps(job);
-        if steps.is_empty() {
+        let invocations = job_selections(job);
+        if invocations.is_empty() {
             continue;
         }
-        selection.get_or_insert(name.as_str());
+        selections.insert(name.as_str());
         if !runs_only_for_dispatch(job) {
             let line = check.job_line(path, name, "if");
             check.report_at(
@@ -1109,24 +1137,52 @@ fn check_queued_jobs(check: &mut Check<'_>, path: &str, accept: &str, jobs: &Map
                 ),
             );
         }
-        if steps.iter().any(|script| {
-            !selection_command(script).is_some_and(|arguments| {
-                arguments.split_whitespace().any(|word| word == "--queued")
-            })
-        }) {
+        if invocations
+            .iter()
+            .any(|arguments| !arguments.iter().any(|word| word == "--queued"))
+        {
             let line = check.job_line(path, name, "run");
             check.report_at(
                 Rule::PreviewPlan,
                 path,
                 line,
                 format!(
-                    "Pass --queued to {PREVIEW_SELECTION} in job {name}, as in run: python3 -I -B _packet_actions/{PREVIEW_SELECTION} <application> --queued. Job {accept} queues requests, and without --queued Komizo refuses a queued run once the pull request's head moves"
+                    "Pass --queued to {PREVIEW_SELECTION} in job {name}, as in run: python3 -I -B _packet_actions/{PREVIEW_SELECTION} <application> --queued, in every invocation. Job {accept} queues requests, and without --queued Komizo refuses a queued run once the pull request's head moves"
                 ),
             );
         }
     }
-    let plan = selection.unwrap_or("plan");
+    let plan = selections.first().copied().unwrap_or("plan");
+    if selections.is_empty() {
+        let line = check.job_line(path, accept, "uses");
+        check.report_at(
+            Rule::PreviewPlan,
+            path,
+            line,
+            format!(
+                "No job in preview.yml runs Komizo's preview selection with --queued. Job {accept} queues each /preview comment as a dispatch, so add a plan job with if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.pr != '' and a step run: python3 -I -B _packet_actions/{PREVIEW_SELECTION} <application> --queued, as in the Komizo README"
+            ),
+        );
+    }
+    if let Some(environment) = document.get("env")
+        && embeds_action_input(environment, false)
+    {
+        let line = delivery_refs::read_capped(&check.root.join(path))
+            .ok()
+            .map_or(1, |source| top_level_env_line(&source));
+        check.report_at(
+            Rule::PreviewAction,
+            path,
+            line,
+            format!(
+                "Remove the read of inputs.action from the top-level env of preview.yml, which every job sees, and read needs.{plan}.outputs.action in the jobs that need it. Job {accept} queues requests, and a queued activation whose preview is no longer wanted becomes a removal in the plan's output while inputs.action still says up"
+            ),
+        );
+    }
     for (name, job) in jobs {
+        if selections.contains(name.as_str()) {
+            continue;
+        }
         if let Some(key) = action_input_key(job) {
             let line = check.job_line(path, name, key);
             check.report_at(
@@ -1139,6 +1195,20 @@ fn check_queued_jobs(check: &mut Check<'_>, path: &str, accept: &str, jobs: &Map
             );
         }
     }
+}
+
+/// The one-based line of the first entry of the top-level `env` that names the action input,
+/// else the line of `env:` itself, else 1.
+fn top_level_env_line(source: &str) -> usize {
+    let lines: Vec<&str> = source.lines().collect();
+    let Some(start) = lines.iter().position(|line| line.starts_with("env:")) else {
+        return 1;
+    };
+    lines[start + 1..]
+        .iter()
+        .take_while(|line| line.is_empty() || line.starts_with([' ', '#']))
+        .position(|line| !line.trim_start().starts_with('#') && mentions_action_input(line))
+        .map_or(start + 1, |offset| start + offset + 2)
 }
 
 const FIX_DELIVERY_REFS: &str = "Run akros fix delivery-refs to set komizo-ref to the commit pinned in uses, then review the diff.";
@@ -2033,24 +2103,72 @@ mod tests {
         assert!(!runs_only_for_dispatch(&json!({})));
         assert!(runs_only_for_dispatch(&json!({"if": false})));
 
-        for (script, arguments) in [
+        for (script, invocations) in [
             (
                 "python3 -I -B _packet_actions/actions/scripts/packet_preview.py app --queued",
-                Some(" app --queued"),
+                vec![vec!["app", "--queued"]],
+            ),
+            (
+                "python3 -I -B \"_packet_actions/actions/scripts/packet_preview.py\" app",
+                vec![vec!["app"]],
+            ),
+            (
+                "python3 '_packet_actions/actions/scripts/packet_preview.py' app '--queued'",
+                vec![vec!["app", "--queued"]],
+            ),
+            (
+                "cd _packet_actions/actions/scripts && python3 packet_preview.py app --queued",
+                vec![vec!["app", "--queued"]],
             ),
             (
                 "python3 x/actions/scripts/packet_preview.py \\\n  app \\\n  --queued\necho done",
-                Some("    app    --queued"),
+                vec![vec!["app", "--queued"]],
             ),
             (
                 "python3 actions/scripts/packet_preview.py app; echo --queued",
-                Some(" app"),
+                vec![vec!["app"]],
             ),
-            ("python3 actions/scripts/packet_preview_accept.py app", None),
-            ("echo actions/scripts/packet_preview.pyc", None),
+            (
+                "python3 a/packet_preview.py app --queued\npython3 a/packet_preview.py app",
+                vec![vec!["app", "--queued"], vec!["app"]],
+            ),
+            (
+                "python3 actions/scripts/packet_preview_accept.py app",
+                vec![],
+            ),
+            (
+                "python3 actions/scripts/packet_preview_signal.py app",
+                vec![],
+            ),
+            ("echo actions/scripts/packet_preview.pyc", vec![]),
+            ("python3 actions/scripts/my_packet_preview.py app", vec![]),
+            ("python3 my_packet_preview.py app", vec![]),
         ] {
-            assert_eq!(selection_command(script).as_deref(), arguments, "{script}");
+            assert_eq!(selection_invocations(script), invocations, "{script}");
         }
+        for condition in [
+            "github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && inputs.pr != '')",
+            "(github.ref == 'refs/heads/main' && (inputs.pr != '' && (github.event_name == 'workflow_dispatch')))",
+        ] {
+            assert!(runs_only_for_dispatch(&job(condition)), "{condition}");
+        }
+        for condition in [
+            "a && (b || github.event_name == 'workflow_dispatch')",
+            "a && !(github.event_name == 'workflow_dispatch' && b)",
+            "!(github.event_name != 'workflow_dispatch')",
+        ] {
+            assert!(!runs_only_for_dispatch(&job(condition)), "{condition}");
+        }
+        assert_eq!(
+            top_level_env_line(
+                "name: x\nenv:\n  # inputs.action\n  A: b\n  ACTION: ${{ inputs.action }}\njobs: {}\n"
+            ),
+            5
+        );
+        assert_eq!(
+            top_level_env_line("env: {ACTION: '${{ inputs.action }}'}\n"),
+            1
+        );
 
         let reads = |text: &str| reads_action_input(&expression::tokenize(text).unwrap());
         for text in [

@@ -1042,8 +1042,9 @@ fn r_check_points_each_delegation_cause_at_its_line() {
 }
 
 /// The queued preview caller from the Komizo README section "Queued pull request previews",
-/// copied verbatim from nicodes/komizo commit 773739b3acbb7578fd2ccefe93a67c9050565ebf. It is
-/// unchanged at 770885399172a603b27f25391fe45e24c3bc6149.
+/// copied verbatim from the `preview-queue-workflows` branch of nicodes/komizo at
+/// 9065aac338a801199c1594520dcf40dc014b4fd4. The queue check it must satisfy is Komizo's
+/// `actions/scripts/packet_preview.py` on main at c5d01ecdb4c7588f4f6ccdcdca02e986f1a836b2.
 const QUEUED_PREVIEW: &str = r#"concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && format('komizo-preview-pr-{0}', inputs.pr) || format('komizo-preview-run-{0}', github.run_id) }}
   cancel-in-progress: false
@@ -1379,65 +1380,172 @@ fn r_check_limits_the_preview_acceptor_to_its_own_permissions() {
     );
 }
 
-/// The one-based line of the first line of `source` that contains `text`.
+/// The one-based line of the first line of `source` at or after `anchor` that contains `text`.
+fn line_after(source: &str, anchor: &str, text: &str) -> usize {
+    let at = source.find(anchor).unwrap();
+    source[..at].lines().count()
+        + source[at..]
+            .lines()
+            .position(|line| line.contains(text))
+            .unwrap()
+        + 1
+}
+
 fn line_of(source: &str, text: &str) -> usize {
-    source.lines().position(|line| line.contains(text)).unwrap() + 1
+    line_after(source, "", text)
 }
 
 const PLAN_IF: &str = "github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.pr != ''";
 const TOKEN_ENV: &str = "          GH_TOKEN: ${{ github.token }}\n";
+const SCRIPT: &str = "_packet_actions/actions/scripts/packet_preview.py mailroom --queued";
+const REPORT_ENV: &str = "          ACTION: ${{ needs.plan.outputs.action }}\n";
+
+/// The README caller with a later job that reads the plan's action, as Komizo requires.
+fn queued_with_apply() -> String {
+    format!(
+        "{QUEUED_PREVIEW}
+  apply:
+    needs: plan
+    if: needs.plan.outputs.enabled == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+        with:
+          task: setup
+      - name: Report
+        env:
+{REPORT_ENV}        run: echo \"$ACTION\"
+"
+    )
+}
 
 #[test]
 fn r_check_requires_the_rest_of_the_queued_caller_contract() {
     let repo = Repository::new();
-    assert!(QUEUED_PREVIEW.contains(PLAN_IF) && QUEUED_PREVIEW.contains(TOKEN_ENV));
-    let with_env = |line: &str| {
-        QUEUED_PREVIEW.replacen(TOKEN_ENV, &format!("{TOKEN_ENV}          {line}\n"), 1)
-    };
-    let plan_if = |condition: &str| QUEUED_PREVIEW.replacen(PLAN_IF, condition, 1);
-    let condition_line = line_of(QUEUED_PREVIEW, PLAN_IF);
+    let base = queued_with_apply();
+    assert!(base.contains(PLAN_IF) && base.contains(TOKEN_ENV) && base.contains(SCRIPT));
+    repo.write(PREVIEW_PATH, &base);
+    assert_eq!(summary(&repo), [plan_without_akros()]);
+    let plan_if = |condition: &str| base.replacen(PLAN_IF, condition, 1);
+    let script = |text: &str| base.replacen(SCRIPT, text, 1);
+    let report_env = |line: &str| base.replacen(REPORT_ENV, &format!("          {line}\n"), 1);
+    let condition_line = line_of(&base, PLAN_IF);
+    let run_line = line_of(&base, SCRIPT);
+    let apply_steps = line_after(&base, "  apply:", "    steps:");
+    let not_dispatch_only = "Run job plan only for manual dispatches: make github.event_name == 'workflow_dispatch' a top-level && term of its if";
+    let queued = "Pass --queued to actions/scripts/packet_preview.py in job plan, as in run: python3 -I -B _packet_actions/actions/scripts/packet_preview.py <application> --queued";
+    let read = "Read needs.plan.outputs.action instead of inputs.action in job apply";
     for (source, rule, line, message) in [
         (
             plan_if("github.ref == 'refs/heads/main' && inputs.pr != ''"),
             Rule::PreviewPlan,
             condition_line,
-            "Run job plan only for manual dispatches: make github.event_name == 'workflow_dispatch' a top-level && term of its if",
+            not_dispatch_only,
         ),
         (
             plan_if("github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'"),
             Rule::PreviewPlan,
             condition_line,
-            "Run job plan only for manual dispatches",
+            not_dispatch_only,
+        ),
+        (
+            plan_if("github.ref == 'refs/heads/main' && (inputs.pr != '' || github.event_name == 'workflow_dispatch')"),
+            Rule::PreviewPlan,
+            condition_line,
+            not_dispatch_only,
+        ),
+        (
+            plan_if("github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.pr == '')"),
+            Rule::PreviewPlan,
+            condition_line,
+            not_dispatch_only,
         ),
         (
             plan_if("contains('github.event_name == ''workflow_dispatch''', github.event_name)"),
             Rule::PreviewPlan,
             condition_line,
-            "Run job plan only for manual dispatches",
+            not_dispatch_only,
         ),
         (
-            QUEUED_PREVIEW.replacen(" mailroom --queued", " mailroom", 1),
+            script("_packet_actions/actions/scripts/packet_preview.py mailroom"),
             Rule::PreviewPlan,
-            line_of(QUEUED_PREVIEW, "packet_preview.py mailroom"),
-            "Pass --queued to actions/scripts/packet_preview.py in job plan, as in run: python3 -I -B _packet_actions/actions/scripts/packet_preview.py <application> --queued",
+            run_line,
+            queued,
         ),
         (
-            with_env("ACTION: ${{ inputs.action }}"),
-            Rule::PreviewAction,
-            line_of(QUEUED_PREVIEW, "    steps:"),
-            "Read needs.plan.outputs.action instead of inputs.action in job plan",
+            script("\"_packet_actions/actions/scripts/packet_preview.py\" mailroom"),
+            Rule::PreviewPlan,
+            run_line,
+            queued,
         ),
         (
-            with_env("ACTION: ${{ github.event.inputs['ACTION'] }}"),
-            Rule::PreviewAction,
-            line_of(QUEUED_PREVIEW, "    steps:"),
-            "Read needs.plan.outputs.action instead of inputs.action in job plan",
+            script("'_packet_actions/actions/scripts/packet_preview.py' mailroom"),
+            Rule::PreviewPlan,
+            run_line,
+            queued,
         ),
         (
-            plan_if(&format!("{PLAN_IF} && inputs.action == 'up'")),
+            base.replacen(
+                SCRIPT,
+                &format!("{SCRIPT}\n      - run: python3 _packet_actions/actions/scripts/packet_preview.py mailroom"),
+                1,
+            ),
+            Rule::PreviewPlan,
+            run_line,
+            queued,
+        ),
+        (
+            script("_packet_actions/actions/scripts/select_preview.py mailroom --queued"),
+            Rule::PreviewPlan,
+            line_of(&base, "accept-packet-preview.yml@"),
+            "No job in preview.yml runs Komizo's preview selection with --queued. Job accept queues each /preview comment as a dispatch, so add a plan job",
+        ),
+        (
+            report_env("ACTION: ${{ inputs.action }}"),
             Rule::PreviewAction,
-            condition_line,
-            "Read needs.plan.outputs.action instead of inputs.action in job plan",
+            apply_steps,
+            read,
+        ),
+        (
+            report_env("ACTION: ${{ github.event.inputs['ACTION'] }}"),
+            Rule::PreviewAction,
+            apply_steps,
+            read,
+        ),
+        (
+            base.replacen(
+                "      - name: Report\n",
+                "      - name: Report\n        if: inputs.action == 'down'\n",
+                1,
+            ),
+            Rule::PreviewAction,
+            apply_steps,
+            read,
+        ),
+        (
+            base.replacen(
+                "    if: needs.plan.outputs.enabled == 'true'\n",
+                "    if: needs.plan.outputs.enabled == 'true' && inputs.action == 'up'\n",
+                1,
+            ),
+            Rule::PreviewAction,
+            line_after(&base, "  apply:", "    if:"),
+            read,
+        ),
+        (
+            base.replacen(
+                "permissions: {}\n",
+                "permissions: {}\n\nenv:\n  PR: ${{ inputs.pr }}\n  ACTION: ${{ inputs.action }}\n",
+                1,
+            ),
+            Rule::PreviewAction,
+            line_of(&base, "permissions: {}") + 4,
+            "Remove the read of inputs.action from the top-level env of preview.yml, which every job sees, and read needs.plan.outputs.action in the jobs that need it",
         ),
     ] {
         repo.write(PREVIEW_PATH, &source);
@@ -1451,27 +1559,49 @@ fn r_check_requires_the_rest_of_the_queued_caller_contract() {
         assert_eq!((finding.rule, finding.line), (rule, line), "{finding:#?}");
         assert_eq!(finding.severity, Severity::Warning);
         assert!(finding.message.starts_with(message), "{finding:#?}");
-        assert!(
-            finding.message.contains("Job accept queues"),
-            "{finding:#?}"
-        );
+        assert!(finding.message.contains("Job accept queues"), "{finding:#?}");
         assert!(finding.fix().contains("Queued pull request previews"));
         assert_eq!(findings.len(), 2, "{findings:#?}");
     }
-    // Neither a comment, the top-level run-name nor the plan's own output reads the input.
+    // Correct callers: nested conjunctions, other script spellings, and reads the contract allows.
     for source in [
-        QUEUED_PREVIEW.replacen(
+        plan_if(
+            "github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && inputs.pr != '')",
+        ),
+        plan_if(
+            "(github.ref == 'refs/heads/main' && (inputs.pr != '' && github.event_name == 'workflow_dispatch'))",
+        ),
+        script("\"_packet_actions/actions/scripts/packet_preview.py\" mailroom '--queued'"),
+        script(
+            "_packet_actions/actions/scripts/packet_preview.py \\\n            mailroom --queued",
+        ),
+        base.replacen(
+            "python3 -I -B _packet_actions/actions/scripts/packet_preview.py",
+            "cd _packet_actions/actions/scripts && python3 -I -B packet_preview.py",
+            1,
+        ),
+        // The selection job itself may read the input it selects from.
+        base.replacen(
+            TOKEN_ENV,
+            &format!("{TOKEN_ENV}          ACTION: ${{{{ inputs.action }}}}\n"),
+            1,
+        ),
+        base.replacen(
             "  plan:\n",
             "  # Later jobs read needs.plan.outputs.action, never inputs.action.\n  plan:\n",
             1,
         ),
-        QUEUED_PREVIEW.replacen(
+        base.replacen(
             "name: Preview\n",
             "name: Preview\nrun-name: Preview ${{ inputs.action }} ${{ inputs.pr }}\n",
             1,
         ),
-        with_env("ACTION: ${{ needs.plan.outputs.action }}"),
-        with_env("NOTE: inputs.action is not read here"),
+        base.replacen(
+            "permissions: {}\n",
+            "permissions: {}\n\nenv:\n  PR: ${{ inputs.pr }}\n",
+            1,
+        ),
+        report_env("NOTE: inputs.action is not read here"),
     ] {
         repo.write(PREVIEW_PATH, &source);
         assert_eq!(summary(&repo), [plan_without_akros()], "{source}");

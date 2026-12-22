@@ -240,11 +240,11 @@ pub fn explain(id: &str) -> Option<&'static str> {
         ),
         (
             Rule::PreviewPlan,
-            "In a preview.yml with a job that calls Komizo's accept-packet-preview.yml, run each job whose step invokes Komizo's packet_preview.py only for manual dispatches, with github.event_name == 'workflow_dispatch' as a top-level && term of its if, and pass --queued to the script, as the Komizo README section \"Queued pull request previews\" shows.",
+            "In a preview.yml with a job that calls Komizo's accept-packet-preview.yml, at least one job must run Komizo's preview selection. Run each job that does only for manual dispatches, with github.event_name == 'workflow_dispatch' as a top-level && term of its if (a parenthesised && chain counts; a term under || or ! does not), and pass --queued in every invocation, as the Komizo README section \"Queued pull request previews\" shows. Akros recognises the selection by the script's file name, packet_preview.py, as a word of a run command, quoted or not; a module invocation, a path held in a variable or a step with shell: python is not recognised.",
         ),
         (
             Rule::PreviewAction,
-            "In a preview.yml with a job that calls Komizo's accept-packet-preview.yml, read the action from the plan job's outputs, needs.<plan job>.outputs.action, never from inputs.action, as the Komizo README section \"Queued pull request previews\" requires.",
+            "In a preview.yml with a job that calls Komizo's accept-packet-preview.yml, read the action from the selection job's outputs, needs.<plan job>.outputs.action, never from inputs.action, in every later job and in the workflow-level env, as the Komizo README section \"Queued pull request previews\" requires. The selection job itself and top-level keys such as run-name may read the input. The rule guards against honest mistakes; it does not chase deliberate escapes such as fromJSON(toJSON(inputs)).action.",
         ),
         (
             Rule::Documentation,
