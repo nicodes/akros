@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod delivery_refs;
 mod dependency_paths;
 mod documentation;
 mod expression;
@@ -24,6 +25,8 @@ pub struct Finding {
     pub path: String,
     pub line: usize,
     pub message: String,
+    /// A concrete next step for this finding, in place of the rule's general fix.
+    hint: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +68,8 @@ impl Finding {
     }
 
     pub fn fix(&self) -> &'static str {
-        explain(self.rule.id()).expect("every check rule has a fix")
+        self.hint
+            .unwrap_or_else(|| explain(self.rule.id()).expect("every check rule has a fix"))
     }
 
     pub fn annotation(&self) -> String {
@@ -271,19 +275,45 @@ impl Check<'_> {
         scope: Option<Scope<'_>>,
         message: impl Into<String>,
     ) {
-        if self.config.check.allow.iter().any(|entry| {
+        if !self.allows(rule, path, scope.as_ref()) {
+            self.report_required(rule, path, line, message);
+        }
+    }
+
+    /// Whether the repository exempts this rule at this path and scope.
+    fn allows(&self, rule: Rule, path: &str, scope: Option<&Scope<'_>>) -> bool {
+        self.config.check.allow.iter().any(|entry| {
             entry.rule == rule
                 && entry.path == path
-                && match (&scope, &entry.job, &entry.task) {
+                && match (scope, &entry.job, &entry.task) {
                     (_, None, None) => true,
                     (Some(Scope::Job(name)), Some(job), None) => name == job,
                     (Some(Scope::Task(name)), None, Some(task)) => name == task,
                     _ => false,
                 }
-        }) {
-            return;
+        })
+    }
+
+    /// Report an unscoped finding at a line, with a concrete next step when one is known.
+    fn report_with_fix(
+        &mut self,
+        rule: Rule,
+        path: &str,
+        line: usize,
+        message: impl Into<String>,
+        fix: Option<&'static str>,
+    ) {
+        if !self.allows(rule, path, None) {
+            self.report_required(rule, path, line, message);
+            if let Some(finding) = self.findings.last_mut() {
+                finding.hint = fix;
+            }
         }
-        self.report_required(rule, path, line, message);
+    }
+
+    /// The text of a repository file, when it can be read.
+    fn source(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(self.root.join(path)).ok()
     }
 
     fn report_required(&mut self, rule: Rule, path: &str, line: usize, message: impl Into<String>) {
@@ -302,6 +332,7 @@ impl Check<'_> {
             path: path.to_owned(),
             line,
             message: message.into(),
+            hint: None,
         });
     }
 

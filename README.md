@@ -396,6 +396,8 @@ For an existing app, add `delivery = "komizo"` at the top level in `akros.toml`.
 
 Run `mise lock github:nicodes/komizo`, commit the lock and run `mise run setup`. Review `akros template .github/workflows/deploy.yml` and `akros template .github/workflows/ops.yml` against your delivery policy. The deploy template builds and uploads a packet. Configure publication and host access separately. Pin reusable workflows from `nicodes/komizo/.github/workflows/` to a full commit SHA and pass the same SHA as `komizo-ref`.
 
+Dependabot updates only the `uses` pin. When `akros check` reports that `komizo-ref` must equal the pinned workflow commit, run `akros fix delivery-refs` to set each `komizo-ref` input and each literal checkout `ref` of the Komizo repository to the commit its workflow pins. It changes only those values and leaves comments, quoting and order intact. It refuses, without writing, when a workflow pins more than one Komizo commit or a value is ambiguous. Use `--check` to list drift without writing, which exits 1 when anything would change. Add `--format json` for a versioned report. A refusal exits 65. The command runs in the installed Akros, so it works before the repository's Akros pin is updated.
+
 Supply `deploy/packet.toml` and build the application outputs before invoking Komizo directly.
 
 ```sh

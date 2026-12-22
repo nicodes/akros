@@ -2,6 +2,7 @@
 
 mod clean;
 mod enrollment;
+mod fix;
 mod fleet;
 mod github_artifacts;
 mod godot;
@@ -34,6 +35,7 @@ Commands:
   operations  List, inspect or resume approved upgrades
   recipe    Plan and run managed tests or shared security checks
   check     Check the current repository [--format json|github]
+  fix       Align duplicate references: delivery-refs [--check] [--format json]
   clean     Remove declared generated outputs
   init      Scaffold an app with repeated --recipe NAME[:PATH] [--with-komizo]
   template  Display a current recipe template
@@ -57,6 +59,9 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         [command, rest @ ..] if command == "inspect" => return inspect::run(rest),
+        // Runs in the installed binary, so a repository pinned to an older Akros can repair the
+        // references that its pinned check rejects.
+        [command, rest @ ..] if command == "fix" => return fix::run(rest),
         [command, rest @ ..]
             if matches!(command.to_str(), Some("plan" | "doctor" | "setup"))
                 || (matches!(command.to_str(), Some("setup" | "dev" | "build" | "test"))

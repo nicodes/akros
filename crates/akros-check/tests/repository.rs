@@ -527,17 +527,40 @@ fn r_check_recognizes_exact_delivery_delegation() {
         );
     }
 
-    for changed in [
-        deploy.replace("publish-packet.yml", "operations-packet.yml"),
-        deploy.replace(&format!("@{pin}"), "@main"),
-        deploy.replace(&format!("komizo-ref: {pin}"), "komizo-ref: main"),
-        deploy.replace("  push:\n", "  push:\n  pull_request:\n"),
+    for (changed, cause) in [
+        (
+            deploy.replace("publish-packet.yml", "operations-packet.yml"),
+            "operations-packet.yml, which belongs in ops.yml",
+        ),
+        (
+            deploy.replace(&format!("@{pin}"), "@main"),
+            "to a full commit SHA, not main",
+        ),
+        (
+            deploy.replace(&format!("komizo-ref: {pin}"), "komizo-ref: main"),
+            "komizo-ref main in job publish must equal the pinned workflow commit",
+        ),
+        (
+            deploy.replace("  push:\n", "  push:\n  pull_request:\n"),
+            "Remove the pull_request trigger",
+        ),
     ] {
         repo.write(path, changed);
+        let findings = repo.findings();
+        let delivery: Vec<_> = findings
+            .iter()
+            .filter(|finding| {
+                finding.path == path && matches!(finding.rule, Rule::Structure | Rule::Checkout)
+            })
+            .collect();
+        assert_eq!(delivery.len(), 1, "{findings:#?}");
+        assert_eq!(delivery[0].rule, Rule::Structure);
+        assert!(delivery[0].message.contains(cause), "{findings:#?}");
         assert!(
-            repo.findings()
+            !findings
                 .iter()
-                .any(|finding| finding.rule == Rule::Checkout)
+                .any(|finding| finding.rule == Rule::Checkout),
+            "{findings:#?}"
         );
     }
 
@@ -581,10 +604,61 @@ fn r_check_requires_current_komizo_delivery_workflows() {
         assert!(
             repo.findings()
                 .iter()
-                .any(|finding| finding.rule == Rule::Checkout),
+                .any(|finding| finding.rule == Rule::Structure
+                    && finding.message.contains("full commit SHA")),
             "{provider}"
         );
     }
+}
+
+const STALE_DEPLOY: &str = "on:
+  push:
+  workflow_dispatch:
+    inputs: {source: {type: string}}
+permissions: {}
+jobs:
+  publish:
+    permissions: {packages: write}
+    uses: nicodes/komizo/.github/workflows/deploy-packet.yml@f9aaa401b16055648cd2c92c620af7376b91e190
+    with:
+      komizo-ref: 13d3902afee594cac69f8a7a5a61980a6e2894a3
+";
+
+#[test]
+fn r_check_explains_a_stale_komizo_ref_at_its_line() {
+    let repo = Repository::new();
+    let path = ".github/workflows/deploy.yml";
+    repo.write(path, STALE_DEPLOY);
+    let findings = repo.findings();
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    let finding = &findings[0];
+    assert_eq!(finding.rule, Rule::Structure);
+    assert_eq!(finding.line, 11);
+    assert_eq!(
+        finding.message,
+        "komizo-ref 13d3902afee594cac69f8a7a5a61980a6e2894a3 in job publish must equal the pinned workflow commit f9aaa401b16055648cd2c92c620af7376b91e190. Run akros fix delivery-refs"
+    );
+    assert!(finding.fix().starts_with("Run akros fix delivery-refs"));
+    assert_eq!(finding.json()["fix"], finding.fix());
+    assert!(finding.to_string().contains(&format!("{path}:11:")));
+}
+
+#[test]
+fn r_check_keeps_a_stale_komizo_ref_failing_through_a_structure_exemption() {
+    let repo = Repository::new();
+    let path = ".github/workflows/deploy.yml";
+    repo.write(
+        "akros.toml",
+        format!(
+            "version = 1\nstack = \"rust-cli\"\n[[check.allow]]\nrule = \"C-STRUCT\"\npath = \"{path}\"\nreason = \"Exemption fixture.\"\n"
+        ),
+    );
+    repo.write(path, STALE_DEPLOY);
+    let findings = repo.findings();
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0].rule, Rule::Checkout);
+    assert_eq!(findings[0].severity, Severity::Error);
+    assert!(findings[0].message.starts_with("komizo-ref "));
 }
 
 const REUSABLE: &str = r#"name: Deliver
