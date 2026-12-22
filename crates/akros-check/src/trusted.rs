@@ -68,8 +68,29 @@ pub(crate) fn excluded_rest(job: &Value) -> Option<String> {
     None
 }
 
-fn needs(job: &Value) -> Vec<&str> {
+/// The job ids a job needs. GitHub matches `needs` entries with job ids without regard to ASCII
+/// case, so each entry resolves to the id it matches.
+fn needs<'a>(jobs: &'a Map<String, Value>, job: &'a Value) -> Vec<&'a str> {
     names(&job["needs"])
+        .into_iter()
+        .map(|name| canonical(jobs, name))
+        .collect()
+}
+
+fn canonical<'a>(jobs: &'a Map<String, Value>, name: &'a str) -> &'a str {
+    if jobs.contains_key(name) {
+        return name;
+    }
+    jobs.keys()
+        .find(|id| id.eq_ignore_ascii_case(name))
+        .map_or(name, String::as_str)
+}
+
+/// The job a trusted copy mirrors: its id without the `-main` suffix, in any case.
+fn original_of<'a>(jobs: &'a Map<String, Value>, name: &'a str) -> Option<&'a str> {
+    let split = name.len().checked_sub(TWIN.len())?;
+    let (original, suffix) = (name.get(..split)?, name.get(split..)?);
+    (!original.is_empty() && suffix.eq_ignore_ascii_case(TWIN)).then(|| canonical(jobs, original))
 }
 
 fn names(value: &Value) -> Vec<&str> {
@@ -94,16 +115,47 @@ pub(crate) fn check(
         .map(|(name, _)| name.as_str())
         .collect();
     let twin_of = |name: &str| format!("{name}{TWIN}");
+    let find = |name: &str| {
+        jobs.iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(name))
+            .map(|(_, job)| job)
+    };
     let mut findings = Vec::new();
     let mut report = |name: &str, message: String| findings.push((name.to_owned(), message));
+    if excluded.is_empty() && !jobs.values().any(is_trusted) {
+        return;
+    }
+    // Later rules rely on exact names, so ask for them first.
+    let ids: Vec<&String> = jobs.keys().collect();
+    for (index, first) in ids.iter().enumerate() {
+        for second in &ids[index + 1..] {
+            if first.eq_ignore_ascii_case(second) {
+                report(
+                    second,
+                    format!(
+                        "Rename {first} or {second}: GitHub matches job ids without regard to case, so these two are ambiguous"
+                    ),
+                );
+            }
+        }
+    }
+    for (name, job) in jobs {
+        for need in names(&job["needs"]) {
+            let id = canonical(jobs, need);
+            if id != need {
+                report(
+                    name,
+                    format!("Write needs: {id} in {name} exactly as the job id, not {need}"),
+                );
+            }
+        }
+    }
     let required = &check.config.merge.required_checks;
     for (name, job) in jobs {
         if !is_trusted(job) {
             continue;
         }
-        let Some(original) = name
-            .strip_suffix(TWIN)
-            .filter(|original| excluded.contains(original))
+        let Some(original) = original_of(jobs, name).filter(|original| excluded.contains(original))
         else {
             report(
                 name,
@@ -113,7 +165,7 @@ pub(crate) fn check(
             );
             continue;
         };
-        if let Some((key, need)) = reads_excluded_needs(&jobs[original], &excluded) {
+        if let Some((key, need)) = reads_excluded_needs(jobs, &jobs[original], &excluded) {
             report(
                 name,
                 format!(
@@ -121,7 +173,7 @@ pub(crate) fn check(
                 ),
             );
         }
-        if let Some(key) = first_difference(&jobs[original], job, &excluded) {
+        if let Some(key) = first_difference(jobs, &jobs[original], job, &excluded) {
             report(
                 name,
                 format!(
@@ -144,7 +196,7 @@ pub(crate) fn check(
     }
     for original in &excluded {
         let twin = twin_of(original);
-        if !jobs.get(&twin).is_some_and(is_trusted) {
+        if !find(&twin).is_some_and(is_trusted) {
             report(
                 original,
                 format!(
@@ -157,7 +209,7 @@ pub(crate) fn check(
         if excluded.contains(name.as_str()) || is_trusted(job) {
             continue;
         }
-        let needed = needs(job);
+        let needed = needs(jobs, job);
         for original in needed.iter().filter(|need| excluded.contains(*need)) {
             let twin = twin_of(original);
             if !aggregate(job) {
@@ -171,7 +223,7 @@ pub(crate) fn check(
             }
             let runs_after_skips = condition(job)
                 .is_some_and(|tokens| expression::calls(&tokens, &["always", "cancelled"]));
-            if !needed.contains(&twin.as_str())
+            if !needed.iter().any(|need| need.eq_ignore_ascii_case(&twin))
                 || !runs_after_skips
                 || !reads_either(job, original, &twin)
             {
@@ -203,7 +255,12 @@ fn check_names<'a>(jobs: &'a Map<String, Value>, except: &str) -> BTreeSet<&'a s
         .collect()
 }
 
-fn first_difference(original: &Value, twin: &Value, excluded: &BTreeSet<&str>) -> Option<String> {
+fn first_difference(
+    jobs: &Map<String, Value>,
+    original: &Value,
+    twin: &Value,
+    excluded: &BTreeSet<&str>,
+) -> Option<String> {
     let empty = Map::new();
     let original = original.as_object().unwrap_or(&empty);
     let twin = twin.as_object().unwrap_or(&empty);
@@ -226,17 +283,18 @@ fn first_difference(original: &Value, twin: &Value, excluded: &BTreeSet<&str>) -
             if *key == "needs" {
                 let expected: Vec<String> = names(original.get("needs").unwrap_or(&Value::Null))
                     .into_iter()
+                    .map(|need| canonical(jobs, need))
                     .map(|need| {
                         if excluded.contains(need) {
-                            format!("{need}{TWIN}")
+                            format!("{need}{TWIN}").to_ascii_lowercase()
                         } else {
-                            need.to_owned()
+                            need.to_ascii_lowercase()
                         }
                     })
                     .collect();
                 let actual: Vec<String> = names(twin.get("needs").unwrap_or(&Value::Null))
                     .into_iter()
-                    .map(str::to_owned)
+                    .map(str::to_ascii_lowercase)
                     .collect();
                 expected != actual
             } else {
@@ -334,8 +392,12 @@ fn references(tokens: &[Token]) -> Vec<Need> {
 
 /// The first shared key of a mirrored job that reads an excluded job through `needs`. An unknown
 /// reference counts when the job needs any excluded job.
-fn reads_excluded_needs(job: &Value, excluded: &BTreeSet<&str>) -> Option<(String, String)> {
-    let needs_excluded = needs(job).iter().any(|need| excluded.contains(need));
+fn reads_excluded_needs(
+    jobs: &Map<String, Value>,
+    job: &Value,
+    excluded: &BTreeSet<&str>,
+) -> Option<(String, String)> {
+    let needs_excluded = needs(jobs, job).iter().any(|need| excluded.contains(need));
     let object = job.as_object()?;
     let mut keys: Vec<&String> = object
         .keys()
@@ -385,7 +447,9 @@ fn reads_either(job: &Value, original: &str, twin: &str) -> bool {
         });
         !reads
             || tokens.is_some_and(|tokens| {
-                Some(expression::render(expression::strip(&tokens))) == supported
+                supported.as_ref().is_some_and(|supported| {
+                    expression::render(expression::strip(&tokens)).eq_ignore_ascii_case(supported)
+                })
             })
     })
 }

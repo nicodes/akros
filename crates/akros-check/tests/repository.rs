@@ -1176,6 +1176,190 @@ fn ci_copies_cannot_read_excluded_jobs_through_needs() {
 }
 
 #[test]
+fn ci_needs_must_name_job_ids_exactly() {
+    let repo = Repository::new();
+    let shape = trusted_shape();
+    let structure = |repo: &Repository| {
+        let mut messages: Vec<_> = rule_findings(repo, Rule::Structure)
+            .into_iter()
+            .map(|finding| {
+                assert_eq!(finding.severity, Severity::Error);
+                finding.message
+            })
+            .collect();
+        messages.sort();
+        messages
+    };
+    let exactly = |id: &str, job: &str, written: &str| {
+        format!("Write needs: {id} in {job} exactly as the job id, not {written}")
+    };
+
+    // GitHub resolves needs without regard to case, so needs: Changes still waits on the
+    // excluded changes job. Without the finding, test-main would never run on main.
+    let changes = format!(
+        r#"
+  changes:
+    name: ${{{{ github.event.pull_request.draft == true && 'Draft - Changes' || 'Changes' }}}}
+    if: ${{{{ !({TRUSTED}) && github.event.pull_request.draft != true }}}}
+    permissions: {{contents: read}}
+    runs-on: ubuntu-24.04
+    steps: &changes
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+
+  changes-main:
+    name: Main - Changes
+    if: {TRUSTED}
+    permissions: {{contents: read}}
+    runs-on: ubuntu-24.04
+    steps: *changes
+"#
+    );
+    let needing = |test: &str, twin: &str| {
+        let workflow = shape
+            .replace(
+                "    permissions: {contents: read}\n    runs-on: &runs-on",
+                &format!(
+                    "    needs: {test}\n    permissions: {{contents: read}}\n    runs-on: &runs-on"
+                ),
+            )
+            .replace(
+                "    runs-on: *runs-on\n",
+                &format!("    needs: {twin}\n    runs-on: *runs-on\n"),
+            );
+        format!("{workflow}{changes}")
+    };
+    repo.write(
+        ".github/workflows/ci.yml",
+        needing("changes", "changes-main"),
+    );
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:#?}");
+    let unmapped = "Make test-main an exact copy of test: needs differs. Only if, name, cache-mode \
+                    and permissions may differ, and needs names the -main copy of each excluded job";
+    for (test, twin) in [("Changes", "Changes"), ("[Changes]", "[Changes]")] {
+        repo.write(".github/workflows/ci.yml", needing(test, twin));
+        assert_eq!(
+            structure(&repo),
+            [
+                unmapped.to_owned(),
+                exactly("changes", "test", "Changes"),
+                exactly("changes", "test-main", "Changes"),
+            ],
+            "{test}"
+        );
+    }
+    // A case variant of the right job is still asked to be written exactly.
+    for (test, twin) in [("CHANGES", "Changes-Main"), ("[changes]", "[Changes-main]")] {
+        repo.write(".github/workflows/ci.yml", needing(test, twin));
+        let mut expected = vec![exactly("changes-main", "test-main", "Changes-main")];
+        if test == "CHANGES" {
+            expected = vec![
+                exactly("changes", "test", "CHANGES"),
+                exactly("changes-main", "test-main", "Changes-Main"),
+            ];
+        }
+        expected.sort();
+        assert_eq!(structure(&repo), expected, "{test}");
+    }
+
+    // A follower that needs Test still waits on the excluded test job.
+    let follower = r#"
+  lint:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Lint' || 'Lint' }}
+    if: github.event.pull_request.draft != true
+    needs: test
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+"#;
+    for needs in ["needs: Test", "needs: [Test]"] {
+        repo.write(
+            ".github/workflows/ci.yml",
+            format!("{shape}{}", follower.replace("needs: test", needs)),
+        );
+        assert_eq!(
+            structure(&repo),
+            [
+                "Exclude lint from the trusted run like test and add lint-main that needs \
+                 test-main. Trusted runs skip test, so lint would not run on main"
+                    .to_owned(),
+                exactly("test", "lint", "Test"),
+            ],
+            "{needs}"
+        );
+    }
+
+    // An aggregate that writes either job in another case still pairs them.
+    let aggregate = r#"
+  result:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Required' || 'Required' }}
+    if: always() && github.event.pull_request.draft != true
+    needs: [test, test-main]
+    permissions: {}
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULT: ${{ needs.test.result == 'skipped' && needs.test-main.result || needs.test.result }}
+        run: test "$RESULT" = success
+"#;
+    for (needs, written, id) in [
+        ("needs: [Test, test-main]", "Test", "test"),
+        ("needs: [test, Test-Main]", "Test-Main", "test-main"),
+    ] {
+        repo.write(
+            ".github/workflows/ci.yml",
+            format!(
+                "{shape}{}",
+                aggregate.replace("needs: [test, test-main]", needs)
+            ),
+        );
+        assert_eq!(
+            structure(&repo),
+            [exactly(id, "result", written)],
+            "{needs}"
+        );
+    }
+    // Without the copy, the aggregate is still told to need it.
+    repo.write(
+        ".github/workflows/ci.yml",
+        format!(
+            "{shape}{}",
+            aggregate.replace("needs: [test, test-main]", "needs: [Test]")
+        ),
+    );
+    assert_eq!(
+        structure(&repo),
+        [
+            "Make result need both test and test-main, run with always(), and read their \
+             results only as ${{ needs.test.result == 'skipped' && needs.test-main.result || \
+             needs.test.result }}"
+                .to_owned(),
+            exactly("test", "result", "Test"),
+        ]
+    );
+
+    // Two job ids that differ only in case are ambiguous.
+    let twin = TWIN.replace("  test-main:", "  Test-Main:");
+    repo.write(".github/workflows/ci.yml", format!("{shape}{twin}"));
+    assert!(
+        structure(&repo).contains(
+            &"Rename Test-Main or test-main: GitHub matches job ids without regard to case, \
+              so these two are ambiguous"
+                .to_owned()
+        ),
+        "{:#?}",
+        structure(&repo)
+    );
+}
+
+#[test]
 fn r_check_requires_real_tasks_pin_inputs_tools_and_workflows() {
     let repo = Repository::new();
     repo.write(
