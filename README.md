@@ -130,9 +130,15 @@ C-CACHE-MODE protects the caches that later runs restore. Only the trusted CI ru
 
 The copy may change only `if`, `name`, `cache-mode` and `permissions`. Every other key, including `steps`, `strategy`, `env` and `defaults`, must match. The templates share those keys through YAML anchors, one anchor per key, because GitHub does not support merge keys. In `needs`, the copy names the `-main` copy of each excluded job. The copy's name is a literal that no other check uses, so a skipped copy never satisfies a required check.
 
-A job that needs an excluded job must either be excluded and copied itself, or be an aggregate. An aggregate needs both jobs, runs with `always()`, and accepts whichever ran.
+Shared keys must not read an excluded job through `needs`, in any form: `needs.<job>`, `needs['<job>']`, `needs.*`, `toJSON(needs)`, or an expression Akros cannot read. In the copy that job is absent, so anything guarded by it would be skipped. A job that has to read one stays unexcluded with `cache-mode: read`.
+
+A job that needs an excluded job must either be excluded and copied itself, or be an aggregate. An aggregate needs both jobs, runs with `always()`, and reads their results only in the supported form, `${{ needs.<job>.result == 'skipped' && needs.<job>-main.result || needs.<job>.result }}`.
 
 The rule warns about any other `ci.yml` job that could save caches, including the dependency-validation dispatch. It covers only `ci.yml`: other workflows on `main` keep GitHub's trigger defaults. A missing copy, an extra copy, a copy that differs, and a follower that would not run on `main` are C-STRUCT errors rather than warnings. A half-applied migration tests nothing on `main`, and only a repository that adopts the exclusion can reach that state.
+
+Releases before this check treat the excluded job and its copy as C-STRUCT errors. Bump the Akros pin to a release that contains the check before changing `ci.yml`, or in the same commit.
+
+GitHub compares strings without regard to case. A dispatch on a branch named `MAIN` therefore satisfies the trusted condition and runs the copy with `cache-mode: write`. Its saves stay in that branch's own cache scope, which only that branch and its pull requests restore. The Akros action's own ref check is case-sensitive, so its cache steps only restore there.
 
 Use `[[check.allow]]` with the exemptible rule, repository-relative path, and reason. A `job` or `task` field narrows a workflow or Mise exemption. For an intentionally unmanaged vendor or fixture lockfile, give `C-DEPS-PATHS` an explicit file or directory exemption. Invalid workflow YAML, write access in pull request jobs, and Mise task auto-installation are enforced regardless of exemptions.
 

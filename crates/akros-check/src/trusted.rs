@@ -113,6 +113,14 @@ pub(crate) fn check(
             );
             continue;
         };
+        if let Some((key, need)) = reads_excluded_needs(&jobs[original], &excluded) {
+            report(
+                name,
+                format!(
+                    "{name} cannot copy {original}: {original}.{key} reads {need}, which the copy does not have, so anything guarded by it is skipped or empty on trusted runs. Stop reading excluded jobs through needs in shared keys, or keep {original} unexcluded with cache-mode: read and remove {name}"
+                ),
+            );
+        }
         if let Some(key) = first_difference(&jobs[original], job, &excluded) {
             report(
                 name,
@@ -163,14 +171,14 @@ pub(crate) fn check(
             }
             let runs_after_skips = condition(job)
                 .is_some_and(|tokens| expression::calls(&tokens, &["always", "cancelled"]));
-            let steps = serde_json::to_string(&job["steps"]).unwrap_or_default();
-            let reads_both = !steps.contains(&format!("needs.{original}."))
-                || steps.contains(&format!("needs.{twin}."));
-            if !needed.contains(&twin.as_str()) || !runs_after_skips || !reads_both {
+            if !needed.contains(&twin.as_str())
+                || !runs_after_skips
+                || !reads_either(job, original, &twin)
+            {
                 report(
                     name,
                     format!(
-                        "Make {name} need both {original} and {twin}, run with always(), and accept whichever ran, such as ${{{{ needs.{original}.result == 'skipped' && needs.{twin}.result || needs.{original}.result }}}}"
+                        "Make {name} need both {original} and {twin}, run with always(), and read their results only as ${{{{ needs.{original}.result == 'skipped' && needs.{twin}.result || needs.{original}.result }}}}"
                     ),
                 );
             }
@@ -236,4 +244,148 @@ fn first_difference(original: &Value, twin: &Value, excluded: &BTreeSet<&str>) -
             }
         })
         .map(str::to_owned)
+}
+
+/// A reference to the `needs` context: a named job, or one Akros cannot name.
+#[derive(Debug, PartialEq, Eq)]
+enum Need {
+    Job(String),
+    Unknown,
+}
+
+impl Need {
+    fn describe(&self) -> String {
+        match self {
+            Self::Job(name) => format!("needs.{name}"),
+            Self::Unknown => "the needs context in a form Akros cannot resolve".to_owned(),
+        }
+    }
+}
+
+/// The expressions in a value, with the references each makes to `needs`: an `if` string is one
+/// expression, and any other string contributes its `${{ }}` segments. Text the tokenizer cannot
+/// read counts as an unknown reference.
+fn expressions(value: &Value, key: Option<&str>, out: &mut Vec<(Option<Vec<Token>>, Vec<Need>)>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                expressions(value, Some(key), out);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                expressions(value, None, out);
+            }
+        }
+        Value::String(text) if key == Some("if") => out.push(parsed(text)),
+        Value::String(text) => {
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("${{") {
+                let after = &rest[start + 3..];
+                let Some(end) = after.find("}}") else {
+                    out.push((None, vec![Need::Unknown]));
+                    break;
+                };
+                out.push(parsed(&after[..end]));
+                rest = &after[end + 2..];
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parsed(text: &str) -> (Option<Vec<Token>>, Vec<Need>) {
+    match expression::tokenize(text) {
+        Some(tokens) => {
+            let needs = references(&tokens);
+            (Some(tokens), needs)
+        }
+        None => (None, vec![Need::Unknown]),
+    }
+}
+
+/// The `needs` references in an expression: `needs.<job>`, `needs['<job>']`, and anything else
+/// that reads the context, such as `needs.*` or `toJSON(needs)`, as unknown.
+fn references(tokens: &[Token]) -> Vec<Need> {
+    let mut found = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let Token::Word(word) = token else {
+            continue;
+        };
+        let word = word.to_ascii_lowercase();
+        if word == "needs" {
+            found.push(match &tokens[index + 1..] {
+                [Token::OpenIndex, Token::Text(name), Token::CloseIndex, ..] => {
+                    Need::Job(name.to_ascii_lowercase())
+                }
+                _ => Need::Unknown,
+            });
+        } else if let Some(rest) = word.strip_prefix("needs.") {
+            let name = rest.split('.').next().unwrap_or_default();
+            found.push(if name.is_empty() || name.contains('*') {
+                Need::Unknown
+            } else {
+                Need::Job(name.to_owned())
+            });
+        }
+    }
+    found
+}
+
+/// The first shared key of a mirrored job that reads an excluded job through `needs`. An unknown
+/// reference counts when the job needs any excluded job.
+fn reads_excluded_needs(job: &Value, excluded: &BTreeSet<&str>) -> Option<(String, String)> {
+    let needs_excluded = needs(job).iter().any(|need| excluded.contains(need));
+    let object = job.as_object()?;
+    let mut keys: Vec<&String> = object
+        .keys()
+        .filter(|key| !OWN.contains(&key.as_str()) && key.as_str() != "needs")
+        .collect();
+    keys.sort_by_key(|key| {
+        MIRRORED
+            .iter()
+            .position(|known| known == key)
+            .unwrap_or(MIRRORED.len())
+    });
+    for key in keys {
+        let mut found = Vec::new();
+        expressions(&object[key], Some(key), &mut found);
+        for need in found.into_iter().flat_map(|(_, needs)| needs) {
+            let reads = match &need {
+                Need::Job(name) => excluded.iter().any(|job| job.eq_ignore_ascii_case(name)),
+                Need::Unknown => needs_excluded,
+            };
+            if reads {
+                return Some((key.clone(), need.describe()));
+            }
+        }
+    }
+    None
+}
+
+/// Whether an aggregate reads the excluded job and its copy only through the supported form,
+/// `needs.<job>.result == 'skipped' && needs.<job>-main.result || needs.<job>.result`.
+fn reads_either(job: &Value, original: &str, twin: &str) -> bool {
+    let supported = expression::tokenize(&format!(
+        "needs.{original}.result == 'skipped' && needs.{twin}.result || needs.{original}.result"
+    ))
+    .map(|tokens| expression::render(&tokens));
+    let mut found = Vec::new();
+    for (key, value) in job.as_object().into_iter().flatten() {
+        if !matches!(key.as_str(), "needs" | "if" | "name") {
+            expressions(value, Some(key), &mut found);
+        }
+    }
+    found.into_iter().all(|(tokens, needs)| {
+        let reads = needs.iter().any(|need| match need {
+            Need::Job(name) => {
+                name.eq_ignore_ascii_case(original) || name.eq_ignore_ascii_case(twin)
+            }
+            Need::Unknown => true,
+        });
+        !reads
+            || tokens.is_some_and(|tokens| {
+                Some(expression::render(expression::strip(&tokens))) == supported
+            })
+    })
 }

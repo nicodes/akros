@@ -1058,8 +1058,8 @@ fn ci_jobs_after_an_excluded_job_still_run_on_main() {
     repo.write(".github/workflows/ci.yml", format!("{shape}{aggregate}"));
     let findings = repo.findings();
     assert!(findings.is_empty(), "{findings:#?}");
-    let expected = "Make result need both test and test-main, run with always(), and accept \
-                    whichever ran, such as ${{ needs.test.result == 'skipped' && \
+    let expected = "Make result need both test and test-main, run with always(), and read \
+                    their results only as ${{ needs.test.result == 'skipped' && \
                     needs.test-main.result || needs.test.result }}";
     for broken in [
         aggregate.replace("needs: [test, test-main]", "needs: [test]"),
@@ -1067,9 +1067,111 @@ fn ci_jobs_after_an_excluded_job_still_run_on_main() {
             "${{ needs.test.result == 'skipped' && needs.test-main.result || needs.test.result }}",
             "${{ needs.test.result }}",
         ),
+        // Requiring both results fails every run, because one of the two is always skipped.
+        aggregate.replace(
+            "        run: test \"$RESULT\" = success\n",
+            "        run: test \"$RESULT\" = success\n      - run: test '${{ needs.test.result }}' = success && test '${{ needs.test-main.result }}' = success\n",
+        ),
+        aggregate.replace(
+            "        run: test \"$RESULT\" = success\n",
+            "        run: test \"$RESULT\" = success\n      - run: echo '${{ toJSON(needs) }}'\n",
+        ),
     ] {
         repo.write(".github/workflows/ci.yml", format!("{shape}{broken}"));
         assert_eq!(structure(&repo), [expected]);
+    }
+}
+
+#[test]
+fn ci_copies_cannot_read_excluded_jobs_through_needs() {
+    let repo = Repository::new();
+    let changes = format!(
+        r#"
+  changes:
+    name: ${{{{ github.event.pull_request.draft == true && 'Draft - Changes' || 'Changes' }}}}
+    if: ${{{{ !({TRUSTED}) && github.event.pull_request.draft != true }}}}
+    permissions: {{contents: read}}
+    runs-on: ubuntu-24.04
+    outputs: {{rust: 'true'}}
+    steps: &changes
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+
+  changes-main:
+    name: Main - Changes
+    if: {TRUSTED}
+    permissions: {{contents: read}}
+    runs-on: ubuntu-24.04
+    outputs: {{rust: 'true'}}
+    steps: *changes
+"#
+    );
+    let shape = trusted_shape()
+        .replace(
+            "    permissions: {contents: read}\n    runs-on: &runs-on",
+            "    needs: changes\n    permissions: {contents: read}\n    runs-on: &runs-on",
+        )
+        .replace(
+            "    runs-on: *runs-on\n",
+            "    needs: changes-main\n    runs-on: *runs-on\n",
+        );
+    let workflow = |step: &str| {
+        format!(
+            "{}{changes}",
+            shape.replace("      - run: mise run test\n", step)
+        )
+    };
+    repo.write(
+        ".github/workflows/ci.yml",
+        workflow("      - run: mise run test\n"),
+    );
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:#?}");
+
+    // The copy would read needs.changes, which it does not need, and skip the tests.
+    for (step, need) in [
+        (
+            "      - if: needs.changes.outputs.rust == 'true'\n        run: mise run test\n",
+            "needs.changes",
+        ),
+        (
+            "      - if: ${{ needs['changes'].outputs.rust == 'true' }}\n        run: mise run test\n",
+            "needs.changes",
+        ),
+        (
+            "      - env:\n          RUST: ${{ needs.changes.outputs.rust }}\n        run: mise run test\n",
+            "needs.changes",
+        ),
+        (
+            "      - if: contains(needs.*.result, 'success')\n        run: mise run test\n",
+            "the needs context in a form Akros cannot resolve",
+        ),
+        (
+            "      - run: echo '${{ toJSON(needs) }}' && mise run test\n",
+            "the needs context in a form Akros cannot resolve",
+        ),
+        (
+            "      - run: echo '${{ needs.changes.outputs.rust ~ 1 }}' && mise run test\n",
+            "the needs context in a form Akros cannot resolve",
+        ),
+    ] {
+        repo.write(".github/workflows/ci.yml", workflow(step));
+        let messages: Vec<_> = rule_findings(&repo, Rule::Structure)
+            .into_iter()
+            .map(|finding| finding.message)
+            .collect();
+        assert_eq!(
+            messages,
+            [format!(
+                "test-main cannot copy test: test.steps reads {need}, which the copy does not \
+                 have, so anything guarded by it is skipped or empty on trusted runs. Stop \
+                 reading excluded jobs through needs in shared keys, or keep test unexcluded \
+                 with cache-mode: read and remove test-main"
+            )],
+            "{step}"
+        );
     }
 }
 
