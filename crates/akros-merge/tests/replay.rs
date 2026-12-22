@@ -38,6 +38,8 @@ struct Replay {
     pull_reads: usize,
     deny_workflow_permission: bool,
     age_days: Option<i64>,
+    release: Option<&'static str>,
+    last_read: String,
     writes: Vec<(String, Value)>,
 }
 
@@ -76,6 +78,7 @@ impl GitHub for Replay {
             return match (method, route) {
                 ("PUT", "/pulls/7/merge") => {
                     assert_eq!(body, json!({"sha": HEAD, "merge_method": "merge"}));
+                    assert_eq!(self.last_read, "/actions/workflows/release.yml/runs");
                     if self.deny_workflow_permission {
                         return Err("GitHub denied workflow permission (HTTP 403)".into());
                     }
@@ -115,6 +118,7 @@ impl GitHub for Replay {
                 _ => Err(format!("unexpected write {method} {route}").into()),
             };
         }
+        self.last_read = route.to_owned();
         let repository = json!({"full_name": REPO});
         let value = match route {
             "" => json!({"allow_merge_commit": true}),
@@ -252,6 +256,32 @@ impl GitHub for Replay {
                 }
                 runs.push(run);
                 json!({"workflow_runs": runs})
+            }
+            "/actions/workflows/release.yml/runs" => {
+                let since = (OffsetDateTime::now_utc() - time::Duration::days(35)).date();
+                assert!(endpoint.ends_with(&format!(
+                    "?branch=main&created=%3E%3D{since}&per_page=100&page=1"
+                )));
+                let mut run = json!({"id": 40, "workflow_id": 20, "run_attempt": 1,
+                    "event": "workflow_dispatch", "path": ".github/workflows/release.yml",
+                    "head_sha": BASE, "head_branch": "main", "head_repository": repository,
+                    "repository": repository, "status": "in_progress", "conclusion": null});
+                match self.release {
+                    None => return Err("Not Found (HTTP 404)".into()),
+                    Some("unavailable") => return Err("Server Error (HTTP 502)".into()),
+                    Some("finished") => {
+                        run["status"] = json!("completed");
+                        run["conclusion"] = json!("failure");
+                    }
+                    Some("other-branch") => run["head_branch"] = json!("other"),
+                    Some("other-repository") => run["repository"]["full_name"] = json!("owner/other"),
+                    Some("other-workflow") => run["path"] = json!(".github/workflows/other.yml"),
+                    Some("queued" | "waiting" | "requested" | "pending") => {
+                        run["status"] = json!(self.release);
+                    }
+                    _ => {}
+                }
+                json!({"workflow_runs": [run]})
             }
             "/actions/runs/35/attempts/1/jobs" => json!({"jobs": [{
                 "name": "packet", "head_sha": BASE, "run_attempt": 1, "status": "completed",
@@ -772,4 +802,81 @@ fn r_merge_checks_dry_run_draft_and_skipped_validation_never_write() {
         assert_eq!(report.state, state);
         assert!(replay.writes.is_empty());
     }
+}
+
+#[test]
+fn r_merge_leaves_main_alone_while_a_release_runs() {
+    let policy = MergePolicy::default();
+    let merged = "Exact tested tree merged and final-source workflows dispatched";
+    let deferred = "A release is running on main, so Akros will merge on a later run";
+    for (release, state, reason) in [
+        (None, State::Merged, merged),
+        (Some("finished"), State::Merged, merged),
+        (Some("other-branch"), State::Merged, merged),
+        (Some("other-repository"), State::Merged, merged),
+        (Some("other-workflow"), State::Merged, merged),
+        (Some("in_progress"), State::Deferred, deferred),
+        (Some("queued"), State::Deferred, deferred),
+        (Some("waiting"), State::Deferred, deferred),
+        (Some("requested"), State::Deferred, deferred),
+        (Some("pending"), State::Deferred, deferred),
+    ] {
+        let mut replay = Replay {
+            release,
+            ..Replay::default()
+        };
+        let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+        assert!(engine.reconcile_main(BASE).unwrap());
+        let report = engine.apply(7, BASE).unwrap();
+        assert_eq!(report.state, state, "{release:?}");
+        assert_eq!(report.reason, reason, "{release:?}");
+        assert!(report.state.ends_run());
+        let evidence = serde_json::to_value(&report).unwrap();
+        assert_eq!(evidence["state"], json!(state));
+        if state == State::Deferred {
+            assert_eq!(evidence["state"], json!("deferred"));
+            assert!(!replay.merged, "{release:?}");
+            assert!(replay.writes.is_empty(), "{release:?}: {:?}", replay.writes);
+        } else {
+            assert!(replay.merged, "{release:?}");
+        }
+    }
+}
+
+#[test]
+fn r_merge_release_check_errors_fail_the_run_without_merging() {
+    let policy = MergePolicy::default();
+    let mut replay = Replay {
+        release: Some("unavailable"),
+        ..Replay::default()
+    };
+    let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+    assert!(engine.reconcile_main(BASE).unwrap());
+    let error = engine.apply(7, BASE).unwrap_err().to_string();
+    assert!(
+        error.starts_with("Could not check for a running release: "),
+        "{error}"
+    );
+    assert!(error.contains("HTTP 502"), "{error}");
+    assert!(!replay.merged);
+    assert!(replay.writes.is_empty(), "{:?}", replay.writes);
+}
+
+#[test]
+fn r_merge_missing_main_proof_still_pauses_while_a_release_runs() {
+    let policy = MergePolicy::default();
+    let mut replay = Replay {
+        main_failure: true,
+        release: Some("in_progress"),
+        ..Replay::default()
+    };
+    let report = Engine::new(&mut replay, REPO, &policy)
+        .unwrap()
+        .apply(7, BASE)
+        .unwrap();
+    assert_eq!(report.state, State::Paused);
+    assert!(report.reason.contains("final-source validation"));
+    assert!(!replay.merged);
+    assert!(State::Paused.ends_run());
+    assert!(!State::Waiting.ends_run());
 }

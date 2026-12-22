@@ -90,14 +90,7 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
         } else {
             engine.inspect(candidate)?
         };
-        let terminal = matches!(
-            evaluation.state,
-            State::Merged
-                | State::DeliveryError
-                | State::Paused
-                | State::RebaseRequested
-                | State::ValidationRequested
-        );
+        let terminal = evaluation.state.ends_run();
         results.push(evaluation);
         if terminal {
             break;
