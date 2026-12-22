@@ -15,7 +15,7 @@ cache-mode: none
 
 jobs:
   packet:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && (inputs.source == '' || inputs.source == github.sha)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -24,11 +24,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Confirm dispatched source
-        if: inputs.source != ''
-        env:
-          EXPECTED_SOURCE: ${{ inputs.source }}
-        run: test "$GITHUB_SHA" = "$EXPECTED_SOURCE"
       - uses: ./.akros
       - run: mise run setup
       - run: mise run build

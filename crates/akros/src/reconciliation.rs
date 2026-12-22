@@ -23,7 +23,6 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
         None
     };
     let config = Config::load(root)?;
-    let deploy = root.join(".github/workflows/deploy.yml").is_file();
     let report_path = options.output.or_else(|| {
         options
             .apply
@@ -48,7 +47,7 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
         && !matches!(&event, WorkflowTrigger::Ignore)
         && !engine.reconcile_main(authority)?
     {
-        println!("Akros paused because current main needs successful final-source CI");
+        println!("Akros paused because current main needs successful final-source validation");
         return write_results(&[], report);
     }
     let (priority, sweep) = match (options.number, event) {
@@ -87,7 +86,7 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
             continue;
         }
         let evaluation = if let Some(authority) = &authority {
-            engine.apply(candidate, authority, deploy)?
+            engine.apply(candidate, authority)?
         } else {
             engine.inspect(candidate)?
         };
@@ -175,6 +174,7 @@ impl Options {
     fn parse(arguments: &[OsString]) -> Result<Self> {
         let matches = CliCommand::new("akros merge")
             .about("Inspect or reconcile dependency updates")
+            .long_about("Inspect or reconcile dependency updates. Apply requires successful proof on the exact main revision: ci.yml when it has a push trigger, or a configured Deploy workflow that builds and tests before delivery. Pull requests and proposed merge validation still use ci.yml.")
             .arg(Arg::new("apply").long("apply").action(ArgAction::SetTrue))
             .arg(
                 Arg::new("pr")

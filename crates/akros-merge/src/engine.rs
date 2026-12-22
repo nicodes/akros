@@ -2,7 +2,7 @@ mod stale;
 
 use crate::api::{get, http_status, pages};
 use crate::{BotCommit, Change, GitHub, Result, Tier, classify, verified_updates};
-use akros_config::{MergePolicy, accepts_dispatch_inputs, parse_yaml};
+use akros_config::{CONFIG_PATH, Config, MergePolicy, accepts_dispatch_inputs, parse_yaml, proof};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -131,6 +131,16 @@ impl<'a, G: GitHub> Engine<'a, G> {
         if self.main()? != authority {
             return Ok(false);
         }
+        if let Some(job) = self.deploy_proof(authority)? {
+            let run = self.final_source_run(authority, "deploy.yml")?;
+            let passed = self.proof_passed(run.as_ref(), Some(&job))?;
+            if let Some(run) = run.filter(|run| run.status == "completed")
+                && (passed || run.conclusion.as_deref() == Some("failure"))
+            {
+                self.pause_issue(&run, !passed, "Deploy")?;
+            }
+            return Ok(passed);
+        }
         let workflow: Workflow = get(
             self.github,
             &format!("repos/{}/actions/workflows/ci.yml", self.repository),
@@ -164,12 +174,12 @@ impl<'a, G: GitHub> Engine<'a, G> {
         };
         let failure = run.conclusion.as_deref() == Some("failure");
         if failure || run.head_sha == authority {
-            self.pause_issue(run, failure)?;
+            self.pause_issue(run, failure, "CI")?;
         }
         Ok(!failure && run.head_sha == authority)
     }
 
-    fn pause_issue(&mut self, run: &Run, failure: bool) -> Result<()> {
+    fn pause_issue(&mut self, run: &Run, failure: bool, proof: &str) -> Result<()> {
         let issues_path = format!("repos/{}/issues", self.repository);
         let issues: Vec<Value> = pages(
             self.github,
@@ -193,7 +203,7 @@ impl<'a, G: GitHub> Engine<'a, G> {
             (true, None) => {
                 self.github.request("POST", &issues_path, Some(&json!({
                     "title": PAUSE_TITLE,
-                    "body": format!("Final-source CI failed for `{}`. [See the run]({run_url}).\n\n{PAUSE_MARKER}\n{run_marker}", run.head_sha)
+                    "body": format!("Final-source {proof} failed for `{}`. [See the run]({run_url}).\n\n{PAUSE_MARKER}\n{run_marker}", run.head_sha)
                 })))?;
             }
             (_, Some(issue)) => {
@@ -215,7 +225,7 @@ impl<'a, G: GitHub> Engine<'a, G> {
                     } else {
                         "passed; merges resumed"
                     };
-                    self.write_comment(&comments_path, &format!("Final-source CI {result} for `{}`. [See the run]({run_url}).\n\n{run_marker}", run.head_sha))?;
+                    self.write_comment(&comments_path, &format!("Final-source {proof} {result} for `{}`. [See the run]({run_url}).\n\n{run_marker}", run.head_sha))?;
                 }
                 if !failure {
                     self.github.request(
@@ -332,14 +342,21 @@ impl<'a, G: GitHub> Engine<'a, G> {
         ))
     }
 
-    pub fn apply(&mut self, number: u64, authority: &str, deploy: bool) -> Result<Evaluation> {
+    pub fn apply(&mut self, number: u64, authority: &str) -> Result<Evaluation> {
         let mut evaluation = self.inspect(number)?;
         if evaluation.base != authority {
             evaluation.state = State::Waiting;
             evaluation.reason = "Merge workflow revision differs from current main";
             return Ok(evaluation);
         }
-        if !self.main_passed(&evaluation.base)? {
+        let job = self.deploy_proof(&evaluation.base)?;
+        let workflow = if job.is_some() {
+            "deploy.yml"
+        } else {
+            "ci.yml"
+        };
+        let run = self.final_source_run(&evaluation.base, workflow)?;
+        if !self.proof_passed(run.as_ref(), job.as_deref())? {
             evaluation.state = State::Paused;
             evaluation.reason = "Current main has no successful final-source validation";
             return Ok(evaluation);
@@ -350,7 +367,7 @@ impl<'a, G: GitHub> Engine<'a, G> {
                 self.request_rebase(&mut evaluation)?;
             }
             State::NeedsValidation => self.dispatch_validation(&mut evaluation)?,
-            State::Ready => self.merge_ready(&mut evaluation, deploy)?,
+            State::Ready => self.merge_ready(&mut evaluation, job.is_some())?,
             _ => {}
         }
         Ok(evaluation)
@@ -398,13 +415,28 @@ impl<'a, G: GitHub> Engine<'a, G> {
         Ok(())
     }
 
-    fn main_passed(&mut self, base: &str) -> Result<bool> {
+    /// CI takes precedence. Read the contract from the exact revision being authorized.
+    fn deploy_proof(&mut self, base: &str) -> Result<Option<String>> {
+        let ci = parse_yaml(proof::CI, &self.file_at(proof::CI, base)?)?;
+        if proof::triggers(ci.get("on")).contains("push") {
+            return Ok(None);
+        }
+        let config = Config::parse(&self.file_at(CONFIG_PATH, base)?)?;
+        if config.delivery.is_none() {
+            return Err("Configure delivery in akros.toml when ci.yml has no push trigger".into());
+        }
+        let deploy = parse_yaml(proof::DEPLOY, &self.file_at(proof::DEPLOY, base)?)?;
+        Ok(Some(proof::deploy_job(&deploy)?.to_owned()))
+    }
+
+    fn final_source_run(&mut self, base: &str, name: &str) -> Result<Option<Run>> {
+        let deploy = name == "deploy.yml";
         let workflow: Workflow = get(
             self.github,
-            &format!("repos/{}/actions/workflows/ci.yml", self.repository),
+            &format!("repos/{}/actions/workflows/{name}", self.repository),
         )?;
-        if workflow.path != ".github/workflows/ci.yml" || workflow.state != "active" {
-            return Ok(false);
+        if workflow.path != format!(".github/workflows/{name}") || workflow.state != "active" {
+            return Ok(None);
         }
         let runs: Vec<Run> = pages(
             self.github,
@@ -415,7 +447,7 @@ impl<'a, G: GitHub> Engine<'a, G> {
             Some("workflow_runs"),
         )?;
         let run = runs
-            .iter()
+            .into_iter()
             .filter(|run| {
                 run.head_sha == base
                     && run.workflow_id == workflow.id
@@ -423,12 +455,45 @@ impl<'a, G: GitHub> Engine<'a, G> {
                     && run.repository.matches(self.repository)
                     && !run.validation_dispatch()
                     && matches!(run.event.as_str(), "push" | "workflow_dispatch")
-                    && run.conclusion.as_deref() != Some("cancelled")
+                    && if deploy {
+                        run.head_branch.as_deref() == Some(BASE)
+                            && run
+                                .head_repository
+                                .as_ref()
+                                .is_some_and(|repo| repo.matches(self.repository))
+                    } else {
+                        run.conclusion.as_deref() != Some("cancelled")
+                    }
             })
-            .max_by_key(|run| run.id);
-        Ok(run.is_some_and(|run| {
+            .max_by_key(|run| (run.id, if deploy { run.run_attempt } else { 0 }));
+        Ok(run)
+    }
+
+    fn proof_passed(&mut self, run: Option<&Run>, deploy_job: Option<&str>) -> Result<bool> {
+        let Some(run) = run.filter(|run| {
             run.status == "completed" && run.conclusion.as_deref() == Some("success")
-        }))
+        }) else {
+            return Ok(false);
+        };
+        let Some(name) = deploy_job else {
+            return Ok(true);
+        };
+        // GitHub can report success when the build-and-test job was skipped.
+        let jobs: Vec<Job> = pages(
+            self.github,
+            &format!(
+                "repos/{}/actions/runs/{}/attempts/{}/jobs",
+                self.repository, run.id, run.run_attempt
+            ),
+            Some("jobs"),
+        )?;
+        let mut matching = jobs.iter().filter(|job| job.name == name);
+        Ok(matching.next().is_some_and(|job| {
+            job.head_sha == run.head_sha
+                && job.run_attempt == run.run_attempt
+                && job.status == "completed"
+                && job.conclusion.as_deref() == Some("success")
+        }) && matching.next().is_none())
     }
 
     fn workflow_accepts(
@@ -437,31 +502,30 @@ impl<'a, G: GitHub> Engine<'a, G> {
         revision: &str,
         inputs: &[&str],
     ) -> Result<bool> {
+        let source = self.file_at(&workflow.path, revision)?;
+        let document = parse_yaml(&workflow.path, &source)?;
+        Ok(accepts_dispatch_inputs(&document, inputs))
+    }
+
+    fn file_at(&mut self, path: &str, revision: &str) -> Result<String> {
         let file: Value = get(
             self.github,
-            &format!(
-                "repos/{}/contents/{}?ref={revision}",
-                self.repository, workflow.path
-            ),
+            &format!("repos/{}/contents/{}?ref={revision}", self.repository, path),
         )?;
-        if file["type"] != "file" || file["path"] != workflow.path || file["encoding"] != "base64" {
-            return Err("GitHub did not return the exact workflow file".into());
+        if file["type"] != "file" || file["path"] != path || file["encoding"] != "base64" {
+            return Err(format!("GitHub did not return the exact file {path}").into());
         }
-        let encoded = file["content"]
-            .as_str()
-            .ok_or("Missing workflow contents")?;
+        let encoded = file["content"].as_str().ok_or("Missing file contents")?;
         let decoded = STANDARD.decode(
             encoded
                 .bytes()
                 .filter(|byte| !byte.is_ascii_whitespace())
                 .collect::<Vec<_>>(),
         )?;
-        let source = std::str::from_utf8(&decoded)?;
-        let document = parse_yaml(&workflow.path, source)?;
-        Ok(accepts_dispatch_inputs(&document, inputs))
+        Ok(String::from_utf8(decoded)?)
     }
 
-    fn merge_ready(&mut self, evaluation: &mut Evaluation, deploy: bool) -> Result<()> {
+    fn merge_ready(&mut self, evaluation: &mut Evaluation, deploy_proof: bool) -> Result<()> {
         let repository = self.repository;
         let number = evaluation.number;
         let settings: Value = get(self.github, &format!("repos/{repository}"))?;
@@ -480,7 +544,16 @@ impl<'a, G: GitHub> Engine<'a, G> {
                 commit_tree(&commit)?.to_owned()
             }
         };
-        let mut destinations = vec!["ci.yml"];
+        let deploy = deploy_proof
+            || match self.file_at(proof::DEPLOY, &evaluation.base) {
+                Ok(_) => true,
+                Err(error) if http_status(error.as_ref()) == Some(404) => false,
+                Err(error) => return Err(error),
+            };
+        let mut destinations = Vec::new();
+        if !deploy_proof {
+            destinations.push("ci.yml");
+        }
         if deploy {
             destinations.push("deploy.yml");
         }
@@ -945,6 +1018,7 @@ struct Run {
     event: String,
     path: String,
     head_sha: String,
+    head_branch: Option<String>,
     head_repository: Option<Repository>,
     repository: Repository,
     status: String,

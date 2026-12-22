@@ -1,6 +1,7 @@
-use crate::expression::{self, Token};
 use crate::trusted::{self, TRUSTED};
 use crate::{Check, DeliveryCause, Rule, Scope};
+use akros_config::expression::{self, Token};
+use akros_config::proof::{self, triggers};
 use akros_config::{accepts_dispatch_inputs, read_yaml};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -18,8 +19,10 @@ const PUBLIC_RUNNERS: &[&str] = &[
 ];
 const BLACKSMITH_RUNNERS: &[&str] = &[
     "blacksmith-4vcpu-ubuntu-2204",
+    "blacksmith-2vcpu-ubuntu-2404",
     "blacksmith-4vcpu-ubuntu-2404",
 ];
+const FLEX: &str = ";scheduling=flex";
 
 pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
     for required in check.config.stack.required_workflows(check.config.delivery) {
@@ -32,12 +35,13 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
             );
         }
     }
+    let deploy_follow_ups = check_main_proof(check);
     for path in paths {
         if let Some(name) = path.strip_prefix(ROOT)
             && !name.contains('/')
             && (name.ends_with(".yml") || name.ends_with(".yaml"))
         {
-            check_workflow(check, path, name);
+            check_workflow(check, path, name, &deploy_follow_ups);
         } else if path.starts_with(".github/actions/")
             && (path.ends_with("/action.yml") || path.ends_with("/action.yaml"))
         {
@@ -64,7 +68,63 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
     check_merge_coverage(check, paths);
 }
 
-fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
+fn check_main_proof(check: &mut Check<'_>) -> BTreeSet<String> {
+    let Ok(ci) = read_yaml(check.root, proof::CI) else {
+        return BTreeSet::new();
+    };
+    if triggers(ci.get("on")).contains("push") {
+        return BTreeSet::new();
+    }
+    if check.config.delivery.is_none() {
+        check.report_required(Rule::Structure, proof::CI, 1,
+            "Configure delivery in akros.toml to use Deploy as main proof when ci.yml has no push trigger");
+        return BTreeSet::new();
+    }
+    let Ok(deploy) = read_yaml(check.root, proof::DEPLOY) else {
+        check.report_required(Rule::Structure, proof::CI, 1,
+            "Provide a readable deploy.yml to use Deploy as main proof when ci.yml has no push trigger");
+        return BTreeSet::new();
+    };
+    let follow_ups = match proof::deploy_contract(&deploy) {
+        Ok((_, follow_ups)) => follow_ups,
+        Err(message) => {
+            check.report_required(Rule::Structure, proof::DEPLOY, 1, message);
+            return BTreeSet::new();
+        }
+    };
+    let name = deploy["name"].as_str().unwrap_or(proof::DEPLOY);
+    let path = ".github/workflows/merge.yml";
+    if let Ok(merge) = read_yaml(check.root, path)
+        && !watches_main_completion(&merge, name)
+    {
+        check.report_required(
+            Rule::Structure,
+            path,
+            1,
+            format!("Watch {name} completion in merge.yml for main proof"),
+        );
+    }
+    follow_ups.into_iter().map(str::to_owned).collect()
+}
+
+fn watches_main_completion(merge: &Value, name: &str) -> bool {
+    let run = &merge["on"]["workflow_run"];
+    watches(merge, name)
+        && run.get("types").is_none_or(|types| {
+            types
+                .as_array()
+                .is_some_and(|types| types.iter().any(|event| event == "completed"))
+        })
+        && run.get("branches-ignore").is_none()
+        && run.get("branches").is_none_or(proof::includes_main)
+}
+
+fn check_workflow(
+    check: &mut Check<'_>,
+    path: &str,
+    name: &str,
+    deploy_follow_ups: &BTreeSet<String>,
+) {
     let document = match read_yaml(check.root, path) {
         Ok(document) => document,
         Err(error) => {
@@ -138,7 +198,8 @@ fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
         check_merge_skips(check, path, jobs);
     }
     for (job_name, job) in jobs {
-        check_job(check, path, name, job_name, job, owned, &triggers);
+        let follow_up = path == proof::DEPLOY && deploy_follow_ups.contains(job_name);
+        check_job(check, path, name, job_name, job, follow_up, &triggers);
     }
     if name == "ci.yml" {
         check_cache_mode(check, path, &document, jobs);
@@ -421,7 +482,9 @@ fn check_verification(check: &mut Check<'_>, path: &str, name: &str, document: &
 }
 
 fn check_dispatch(check: &mut Check<'_>, path: &str, name: &str, document: &Value) {
-    if matches!(name, "ci.yml" | "deploy.yml") && !accepts_dispatch_inputs(document, &["source"]) {
+    if (name == "deploy.yml" || name == "ci.yml" && triggers(document.get("on")).contains("push"))
+        && !accepts_dispatch_inputs(document, &["source"])
+    {
         check.report(
             Rule::Dispatch,
             path,
@@ -446,13 +509,11 @@ fn is_reusable(triggers: &BTreeSet<&str>) -> bool {
     triggers.len() == 1 && triggers.contains("workflow_call")
 }
 
-fn triggers(value: Option<&Value>) -> BTreeSet<&str> {
-    match value {
-        Some(Value::String(event)) => [event.as_str()].into_iter().collect(),
-        Some(Value::Array(events)) => events.iter().filter_map(Value::as_str).collect(),
-        Some(Value::Object(events)) => events.keys().map(String::as_str).collect(),
-        _ => BTreeSet::new(),
-    }
+fn watches(document: &Value, name: &str) -> bool {
+    document
+        .pointer("/on/workflow_run/workflows")
+        .and_then(Value::as_array)
+        .is_some_and(|workflows| workflows.iter().any(|workflow| workflow == name))
 }
 
 fn check_triggers(
@@ -463,7 +524,10 @@ fn check_triggers(
     triggers: &BTreeSet<&str>,
 ) {
     let expected: &[&str] = match name {
-        "ci.yml" => &["pull_request", "push", "workflow_dispatch"],
+        "ci.yml" if triggers.contains("push") || check.config.merge.validate_stale => {
+            &["pull_request", "workflow_dispatch"]
+        }
+        "ci.yml" => &["pull_request"],
         "release.yml" => &["workflow_dispatch"],
         "deploy.yml" => &["push", "workflow_dispatch"],
         "ops.yml" => &["schedule"],
@@ -497,16 +561,7 @@ fn check_triggers(
             );
         }
     }
-    if name == "merge.yml"
-        && document
-            .pointer("/on/workflow_run/workflows")
-            .and_then(Value::as_array)
-            .is_none_or(|workflows| {
-                !workflows
-                    .iter()
-                    .any(|workflow| workflow.as_str() == Some("ci"))
-            })
-    {
+    if name == "merge.yml" && !watches(document, "ci") {
         check.report(Rule::Structure, path, "Watch ci completion in merge.yml");
     }
 }
@@ -517,7 +572,7 @@ fn check_job(
     workflow: &str,
     name: &str,
     job: &Value,
-    owned: bool,
+    follow_up: bool,
     triggers: &BTreeSet<&str>,
 ) {
     let permissions = job.get("permissions").and_then(Value::as_object);
@@ -529,7 +584,7 @@ fn check_job(
             format!("Pull request job {name} must be read-only"),
         );
     } else if permissions
-        .is_none_or(|permissions| !valid_permissions(workflow, permissions, triggers))
+        .is_none_or(|permissions| !valid_permissions(workflow, permissions, triggers, follow_up))
     {
         check.report_scoped(
             Rule::Permissions,
@@ -553,7 +608,7 @@ fn check_job(
         triggers.contains("pull_request"),
         is_reusable(triggers),
     );
-    check_runners(check, path, name, job);
+    check_runners(check, path, name, job, triggers);
     if let Some(action) = job.get("uses").and_then(Value::as_str) {
         check_use(check, path, action);
         let group = job["concurrency"]
@@ -577,6 +632,7 @@ fn check_job(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let owned = owned_workflow(workflow);
     let delegation = if owned {
         delivery_delegation(workflow, name, job, triggers)
     } else {
@@ -1036,6 +1092,7 @@ fn valid_permissions(
     workflow: &str,
     permissions: &Map<String, Value>,
     triggers: &BTreeSet<&str>,
+    follow_up: bool,
 ) -> bool {
     permissions.iter().all(|(key, value)| {
         let Some(scope) = value.as_str() else {
@@ -1057,6 +1114,7 @@ fn valid_permissions(
                 _ => false,
             },
             "preview.yml" if key == "pull-requests" => scope == "read",
+            "deploy.yml" if follow_up && key == "issues" => matches!(scope, "read" | "write"),
             "release.yml" | "deploy.yml" | "ops.yml" | "preview.yml" => {
                 matches!(
                     key.as_str(),
@@ -1197,36 +1255,45 @@ fn secret_expression(expression: &str, named_allowed: bool) -> bool {
     false
 }
 
-fn check_runners(check: &mut Check<'_>, path: &str, name: &str, job: &Value) {
+fn check_runners(
+    check: &mut Check<'_>,
+    path: &str,
+    name: &str,
+    job: &Value,
+    triggers: &BTreeSet<&str>,
+) {
     let Some(runner) = job.get("runs-on") else {
         return;
     };
-    let valid = match runner {
-        Value::String(runner) => {
-            allowed_runner(check, runner)
-                || runner
-                    .strip_prefix("${{ matrix.")
-                    .and_then(|field| field.strip_suffix(" }}"))
-                    .is_some_and(|field| {
-                        job.pointer("/strategy/matrix")
-                            .and_then(|matrix| matrix_values(matrix, field))
-                            .is_some_and(|labels| {
-                                !labels.is_empty()
-                                    && labels.iter().all(|label| allowed_runner(check, label))
-                            })
-                    })
-        }
-        _ => false,
+    let labels = runner
+        .as_str()
+        .and_then(|runner| {
+            if let Some(field) = runner
+                .strip_prefix("${{")
+                .and_then(|expr| expr.strip_suffix("}}"))
+                .and_then(|expr| expr.trim().strip_prefix("matrix."))
+            {
+                matrix_values(&job["strategy"]["matrix"], field)
+            } else {
+                Some(vec![runner])
+            }
+        })
+        .unwrap_or_default();
+    let flex = labels.iter().any(|label| label.ends_with(FLEX));
+    let flex_allowed = !triggers.is_empty()
+        && triggers
+            .iter()
+            .all(|event| matches!(*event, "schedule" | "workflow_dispatch"));
+    let message = if flex && !flex_allowed {
+        format!(
+            "Remove {FLEX} from {name}: flex runners can start up to 24 hours late and are allowed only when every trigger is schedule or workflow_dispatch"
+        )
+    } else if labels.is_empty() || !labels.iter().all(|label| allowed_runner(check, label)) {
+        format!("Set {name} to an allowed runner and opt in to Blacksmith where installed")
+    } else {
+        return;
     };
-    if !valid {
-        check.report_scoped(
-            Rule::Runners,
-            path,
-            1,
-            Some(Scope::Job(name)),
-            format!("Set {name} to an allowed runner and opt in to Blacksmith where installed"),
-        );
-    }
+    check.report_scoped(Rule::Runners, path, 1, Some(Scope::Job(name)), message);
 }
 
 fn grants_write(permissions: &Value) -> bool {
@@ -1238,7 +1305,11 @@ fn grants_write(permissions: &Value) -> bool {
 
 fn allowed_runner(check: &Check<'_>, runner: &str) -> bool {
     PUBLIC_RUNNERS.contains(&runner)
-        || check.config.check.blacksmith && BLACKSMITH_RUNNERS.contains(&runner)
+        || check.config.check.blacksmith
+            && (BLACKSMITH_RUNNERS.contains(&runner)
+                || runner.strip_suffix(FLEX).is_some_and(|base| {
+                    base.ends_with("-2404") && BLACKSMITH_RUNNERS.contains(&base)
+                }))
 }
 
 fn matrix_values<'a>(matrix: &'a Value, field: &str) -> Option<Vec<&'a str>> {
@@ -1309,12 +1380,14 @@ mod tests {
         assert!(valid_permissions(
             "preview.yml",
             read.as_object().unwrap(),
-            &events
+            &events,
+            false,
         ));
         assert!(!valid_permissions(
             "preview.yml",
             write.as_object().unwrap(),
-            &events
+            &events,
+            false,
         ));
     }
 

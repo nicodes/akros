@@ -124,7 +124,7 @@ Findings include a rule, file and line, and a fix. Run `akros check --explain <r
 | C-MERGE-SKIPPED | Warning | Next release |
 | C-CACHE-MODE | Warning | Next release |
 
-C-CACHE-MODE protects the caches that later runs restore. Only the trusted CI run may save them. The trusted run builds `main` code that nobody proposed: a push to `main`, or a dispatch on `main` with an empty `head` input. The merge robot's final-source dispatch is such a run.
+C-CACHE-MODE protects the caches that later runs restore. Only the trusted CI run may save them. The trusted run builds `main` code that nobody proposed: a push to `main`, or a dispatch on `main` with an empty `head` input. When CI provides main proof, the merge robot's final-source CI dispatch is such a run.
 
 `ci.yml` sets `cache-mode: read` at the top. A job that should save caches is excluded from the trusted run by starting its condition with `!(github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.head == '')) &&`. Its copy, `<job>-main`, runs with exactly that trusted condition and `cache-mode: write`.
 
@@ -143,6 +143,14 @@ GitHub compares strings without regard to case. A dispatch on a branch named `MA
 Use `[[check.allow]]` with the exemptible rule, repository-relative path, and reason. A `job` or `task` field narrows a workflow or Mise exemption. For an intentionally unmanaged vendor or fixture lockfile, give `C-DEPS-PATHS` an explicit file or directory exemption. Invalid workflow YAML, write access in pull request jobs, and Mise task auto-installation are enforced regardless of exemptions.
 
 `C-SHA` accepts full, lowercase 40-character commit SHAs for remote actions. GitHub-owned actions under `actions/` or `github/` can also use a major tag such as `v4`.
+
+`C-RUNNERS` allows `blacksmith-2vcpu-ubuntu-2404`, `blacksmith-4vcpu-ubuntu-2404` and `blacksmith-4vcpu-ubuntu-2204` with `[check] blacksmith = true` in `akros.toml`. The two Ubuntu 24.04 labels can end in `;scheduling=flex` only when every workflow trigger is `schedule` or `workflow_dispatch`. Flex jobs can start up to 24 hours late. This applies to direct labels and matrix entries. With Actionlint 1.7.12, list the complete label, including the suffix, under `self-hosted-runner.labels` in `.github/actionlint.yaml`, for example:
+
+```yaml
+self-hosted-runner:
+  labels:
+    - 'blacksmith-2vcpu-ubuntu-2404;scheduling=flex'
+```
 
 Run a headless Godot test with a deadline and an exact success marker. Akros fails the test if Godot reports an engine error, even if the process exits successfully. Set `GODOT_BIN` to use a specific editor binary.
 
@@ -231,7 +239,7 @@ In `task: setup`, the `cache` input selects caches by name, separated by any whi
 - `cargo-target` keeps the Rust target directory. The action asks `cargo metadata` for the directory, which honours `.cargo/config.toml`. If Cargo or `jq` cannot answer, the action logs a warning that names the fallback, which is `CARGO_TARGET_DIR` or else `target`. The workspace must be at the repository root, and steps that use another `working-directory` are not covered. If the target directory contains glob characters, `!` or `~`, or is a symbolic link, the step fails the job with exit code 65. It sets `CARGO_INCREMENTAL=0` unless that is already set.
 - `tools` keeps the installed Mise tools.
 
-The action uses these caches only in jobs defined in the repository's own `.github/workflows/ci.yml`. Reusable workflows get none.
+The action uses these caches only in jobs defined in the repository's own `.github/workflows/ci.yml`. Reusable workflows get none. Switching main proof to Deploy does not move cache writes to Deploy. Without CI pushes or trusted CI dispatches, CI can restore existing caches but will not refresh them.
 
 Trusted runs of `main` code save: a push to `main`, or a dispatch on `main` with an empty `head` input. Pull request, merge queue and dependency-validation dispatch runs only restore. Other workflows, including releases, get no cache.
 
@@ -383,6 +391,20 @@ last = ["test:integration"]
 Each list runs in the order given. Unlisted tests keep their normal order between the two lists. Both lists are optional. Repeated names and missing groups fail validation.
 
 Use `akros template mise.toml` to review tool versions before changing a pin. Managed projects check the recipe template’s Rust, Godot, Node and Bun, or Actionlint versions as applicable. Projects that supply their own Godot installation can declare the matching stable version in `env.GODOT_VERSION`. Run `akros check` after updating the tools and lockfile. Omit `managed_tests` to retain the original task configuration.
+
+## Use Deploy as main proof
+
+While `ci.yml` has a `push` trigger, CI supplies main proof. To use Deploy instead, configure `delivery` in `akros.toml` and remove `push` from `ci.yml`. Keep its ready pull request triggers, draft guard and required checks. If `[merge] validate_stale = true`, keep `workflow_dispatch` with `source`, `pr` and `head` in CI for proposed merge validation.
+
+Set `deploy.yml` to run on every push to `main`, without path filters, and accept a string `source` on dispatch. Give it a read-only build-and-test job with a unique literal name, no matrix or dependencies, and no `continue-on-error`. Check out the workflow revision first with `persist-credentials: false`. Run `mise run setup`, `mise run build` and `mise run test` as separate, unconditional steps in that order, without `continue-on-error` or skipping Mise task dependencies. Other steps can record the source, upload artifacts between tasks, or collect logs after failure. Use this job condition:
+
+```yaml
+if: github.ref == 'refs/heads/main' && (inputs.source == '' || inputs.source == github.sha)
+```
+
+Attestation, publication and deployment jobs must depend on that job's success, directly or through another success-gated job. A follow-up can notify or file issues on failure: it must depend on a success-gated job, use steps rather than a reusable workflow, and explicitly grant only read access or `issues: write`. No success-gated job may need a follow-up. If a follow-up uses an environment, set `deployment: false` to avoid creating a deployment when tests fail.
+
+In `merge.yml`, watch the exact Deploy workflow name alongside `ci`, for example `workflows: [ci, Deploy packet]`, on completed runs. Keep the skipped-run guard. The robot reads the workflow files and delivery setting at the exact main SHA through GitHub, and requires a successful main run and a successful build-and-test job in its latest attempt. After verifying a merge's parents and tested tree, it dispatches Deploy and any existing verification workflows that accept `source`.
 
 ## Optional Komizo delivery
 

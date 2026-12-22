@@ -21,8 +21,15 @@ struct Replay {
     rebase_comment_hours: Option<i64>,
     proposed_validation: Option<&'static str>,
     wrong_tree: bool,
+    wrong_parent: bool,
     ci_inputs: Option<&'static str>,
     deploy_inputs: Option<&'static str>,
+    deploy: bool,
+    deploy_proof: bool,
+    no_delivery: bool,
+    no_deploy_test: bool,
+    deploy_result: Option<&'static str>,
+    pause_open: bool,
     verify: Option<&'static str>,
     reject_dispatch: bool,
     unrecognized_signer: bool,
@@ -102,6 +109,7 @@ impl GitHub for Replay {
                     Ok(Value::Null)
                 }
                 ("POST", "/issues") => Ok(Value::Null),
+                ("POST", "/issues/8/comments") | ("PATCH", "/issues/8") => Ok(Value::Null),
                 ("POST", "/issues/7/comments") => Ok(Value::Null),
                 ("POST", "/issues/7/labels") => Ok(Value::Null),
                 _ => Err(format!("unexpected write {method} {route}").into()),
@@ -156,6 +164,7 @@ impl GitHub for Replay {
                 return Err("Not Found (HTTP 404)".into());
             }
             "/contents/.github/workflows/verify-production.yml" => {
+                assert!(endpoint.ends_with(&format!("?ref={BASE}")));
                 let yaml = format!(
                     "on:\n  workflow_dispatch:\n    inputs: {{{}}}\n",
                     self.verify.unwrap()
@@ -163,14 +172,31 @@ impl GitHub for Replay {
                 json!({"type": "file", "path": ".github/workflows/verify-production.yml",
                     "encoding": "base64", "content": STANDARD.encode(yaml)})
             }
+            "/contents/akros.toml" => {
+                assert!(endpoint.ends_with(&format!("?ref={BASE}")));
+                let delivery = if self.no_delivery { "" } else { "delivery = 'komizo'\n" };
+                json!({"type": "file", "path": "akros.toml", "encoding": "base64",
+                    "content": STANDARD.encode(format!("version = 1\nstack = 'godot-game'\n{delivery}"))})
+            }
             "/contents/.github/workflows/ci.yml" | "/contents/.github/workflows/deploy.yml" => {
                 assert!(endpoint.ends_with(&format!("?ref={BASE}")));
-                let inputs = if route.ends_with("ci.yml") {
-                    self.ci_inputs.unwrap_or("source: {}, head: {}, pr: {}")
+                let yaml = if route.ends_with("ci.yml") {
+                    let inputs = self.ci_inputs.unwrap_or("source: {}, head: {}, pr: {}");
+                    let push = if self.deploy_proof { "" } else { "  push: {branches: [main]}\n" };
+                    format!("on:\n{push}  workflow_dispatch:\n    inputs: {{{inputs}}}\n")
+                } else if self.deploy_proof {
+                    let deploy = include_str!("../../../templates/delivery/deploy.yml");
+                    if self.no_deploy_test {
+                        deploy.replace("mise run test", "mise run test:lint")
+                    } else {
+                        deploy.to_owned()
+                    }
+                } else if self.deploy {
+                    let inputs = self.deploy_inputs.unwrap_or("source: {}");
+                    format!("on:\n  workflow_dispatch:\n    inputs: {{{inputs}}}\n")
                 } else {
-                    self.deploy_inputs.unwrap_or("source: {}")
+                    return Err("Not Found (HTTP 404)".into());
                 };
-                let yaml = format!("on:\n  workflow_dispatch:\n    inputs: {{{inputs}}}\n");
                 json!({"type": "file", "path": route.trim_start_matches("/contents/"),
                     "encoding": "base64", "content": STANDARD.encode(yaml)})
             }
@@ -193,7 +219,49 @@ impl GitHub for Replay {
                 }
                 json!({"workflow_runs": runs})
             }
-            "/issues" => json!([]),
+            "/actions/workflows/18/runs" => {
+                assert!(self.deploy_proof);
+                assert!(endpoint.ends_with(&format!("?branch=main&head_sha={BASE}&per_page=100&page=1")));
+                let result = self.deploy_result.unwrap_or("success");
+                let mut run = json!({"id": 35, "workflow_id": 18, "run_attempt": 1,
+                    "event": "push", "path": ".github/workflows/deploy.yml",
+                    "head_sha": BASE, "head_branch": "main", "head_repository": repository,
+                    "repository": repository, "status": "completed", "conclusion": "success"});
+                let mut runs = Vec::new();
+                match result {
+                    "absent" => return Ok(json!({"workflow_runs": []})),
+                    "wrong-sha" => run["head_sha"] = json!(HEAD),
+                    "wrong-branch" => run["head_branch"] = json!("other"),
+                    "wrong-path" => run["path"] = json!(".github/workflows/other.yml"),
+                    "wrong-workflow" => run["workflow_id"] = json!(17),
+                    "wrong-repo" => run["repository"]["full_name"] = json!("owner/other"),
+                    "pr" => run["event"] = json!("pull_request"),
+                    "dispatch" => run["event"] = json!("workflow_dispatch"),
+                    "running" => {
+                        runs.push(run.clone());
+                        run["run_attempt"] = json!(2);
+                        run["status"] = json!("in_progress");
+                        run["conclusion"] = Value::Null;
+                    }
+                    "cancelled" | "skipped" | "failure" => {
+                        runs.push(run.clone());
+                        run["id"] = json!(36);
+                        run["conclusion"] = json!(result);
+                    }
+                    _ => {}
+                }
+                runs.push(run);
+                json!({"workflow_runs": runs})
+            }
+            "/actions/runs/35/attempts/1/jobs" => json!({"jobs": [{
+                "name": "packet", "head_sha": BASE, "run_attempt": 1, "status": "completed",
+                "conclusion": if self.deploy_result == Some("skipped-job") { "skipped" } else { "success" }
+            }]}),
+            "/issues" if self.pause_open => json!([{
+                "number": 8, "title": "akros: main is red — merges paused",
+                "body": "<!-- akros:main-paused -->", "user": {"login": "github-actions[bot]"}
+            }]),
+            "/issues" | "/issues/8/comments" => json!([]),
             "/issues/7/comments" => json!(self.rebase_comment_hours.map(|hours| json!({
                 "body": format!("@dependabot rebase\n\n<!-- akros:rebase:{HEAD} -->"),
                 "user": {"login": "github-actions[bot]"},
@@ -227,7 +295,7 @@ impl GitHub for Replay {
             }
             path if path == format!("/git/commits/{HEAD}") => json!({"tree": {"sha": TREE}}),
             path if path == format!("/git/commits/{MERGE}") => {
-                json!({"parents": [{"sha": BASE}, {"sha": HEAD}], "tree": {"sha": if self.wrong_tree { HEAD } else { TREE }}})
+                json!({"parents": [{"sha": if self.wrong_parent { TREE } else { BASE }}, {"sha": HEAD}], "tree": {"sha": if self.wrong_tree { HEAD } else { TREE }}})
             }
             _ => return Err(format!("unexpected read {route}").into()),
         };
@@ -273,7 +341,7 @@ fn r_merge_labels_workflow_permission_denials_and_expired_rebases_for_review() {
     ] {
         let report = Engine::new(&mut replay, REPO, &policy)
             .unwrap()
-            .apply(7, BASE, false)
+            .apply(7, BASE)
             .unwrap();
         assert_eq!(report.state, State::Review);
         assert!(report.reason.contains(reason));
@@ -305,7 +373,7 @@ fn r_merge_excludes_unrecognized_committers() {
     };
     let report = Engine::new(&mut replay, REPO, &policy)
         .unwrap()
-        .apply(7, BASE, false)
+        .apply(7, BASE)
         .unwrap();
     assert_eq!(report.state, State::Excluded);
     assert!(report.reason.contains("web-flow"));
@@ -350,7 +418,7 @@ fn r_merge_rebase_requests_once_and_releases_a_stuck_pr() {
         };
         let report = Engine::new(&mut replay, REPO, &policy)
             .unwrap()
-            .apply(7, BASE, false)
+            .apply(7, BASE)
             .unwrap();
         assert_eq!(report.state, expected);
         assert_eq!(replay.writes.len(), writes);
@@ -380,7 +448,7 @@ fn r_merge_stale_proof_requires_an_exact_successful_bot_dispatch() {
         };
         let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
         assert!(engine.reconcile_main(BASE).unwrap());
-        assert_eq!(engine.apply(7, BASE, false).unwrap().state, expected);
+        assert_eq!(engine.apply(7, BASE).unwrap().state, expected);
         assert_eq!(replay.writes.len(), writes);
     }
 }
@@ -402,6 +470,141 @@ fn r_merge_pause_uses_latest_main_result_and_opens_one_issue() {
     let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
     assert!(engine.reconcile_main(BASE).unwrap());
     assert!(replay.writes.is_empty());
+}
+
+#[test]
+fn r_merge_requires_the_latest_exact_main_deploy_and_its_successful_test_job() {
+    let policy = MergePolicy::default();
+    for result in [
+        "absent",
+        "wrong-sha",
+        "wrong-branch",
+        "wrong-path",
+        "wrong-workflow",
+        "wrong-repo",
+        "pr",
+        "failure",
+        "cancelled",
+        "skipped",
+        "running",
+        "skipped-job",
+    ] {
+        let mut replay = Replay {
+            deploy_proof: true,
+            deploy_result: Some(result),
+            ..Replay::default()
+        };
+        let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+        assert!(!engine.reconcile_main(BASE).unwrap(), "{result}");
+        assert_eq!(
+            engine.apply(7, BASE).unwrap().state,
+            State::Paused,
+            "{result}"
+        );
+        if result == "failure" {
+            let [(path, issue)] = replay.writes.as_slice() else {
+                panic!("expected a pause issue");
+            };
+            assert_eq!(path, "/issues");
+            assert!(
+                issue["body"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Final-source Deploy failed")
+            );
+        } else {
+            assert!(replay.writes.is_empty(), "{result}: {:?}", replay.writes);
+        }
+    }
+}
+
+#[test]
+fn r_merge_deploy_proof_resumes_and_dispatches_deploy_then_verification() {
+    let policy = MergePolicy::default();
+    let mut replay = Replay {
+        deploy_proof: true,
+        deploy_result: Some("dispatch"),
+        pause_open: true,
+        verify: Some("source: {}"),
+        ..Replay::default()
+    };
+    let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+    assert!(engine.reconcile_main(BASE).unwrap());
+    assert_eq!(engine.apply(7, BASE).unwrap().state, State::Merged);
+    assert_eq!(
+        replay
+            .writes
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/issues/8/comments",
+            "/issues/8",
+            "/pulls/7/merge",
+            "/actions/workflows/18/dispatches",
+            "/actions/workflows/19/dispatches"
+        ]
+    );
+    assert!(
+        replay.writes[0].1["body"]
+            .as_str()
+            .unwrap()
+            .contains("Final-source Deploy passed")
+    );
+}
+
+#[test]
+fn r_merge_deploy_proof_requires_delivery_and_verifies_the_merged_tree() {
+    let policy = MergePolicy::default();
+    for (no_delivery, message) in [(true, "Configure delivery"), (false, "runs mise run setup")] {
+        let mut replay = Replay {
+            deploy_proof: true,
+            no_delivery,
+            no_deploy_test: !no_delivery,
+            ..Replay::default()
+        };
+        let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+        assert!(
+            engine
+                .reconcile_main(BASE)
+                .unwrap_err()
+                .to_string()
+                .contains(message)
+        );
+        assert!(engine.apply(7, BASE).is_err());
+        assert!(replay.writes.is_empty());
+    }
+    for wrong_parent in [true, false] {
+        let mut replay = Replay {
+            deploy_proof: true,
+            wrong_parent,
+            wrong_tree: !wrong_parent,
+            ..Replay::default()
+        };
+        let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+        assert_eq!(engine.apply(7, BASE).unwrap().state, State::DeliveryError);
+        assert_eq!(replay.writes.len(), 2);
+        assert_eq!(replay.writes[1].0, "/issues");
+    }
+}
+
+#[test]
+fn r_merge_deploy_proof_keeps_proposed_merge_validation_in_ci() {
+    let policy = MergePolicy {
+        validate_stale: true,
+        ..MergePolicy::default()
+    };
+    let mut replay = Replay {
+        deploy_proof: true,
+        behind: true,
+        ..Replay::default()
+    };
+    let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+    assert_eq!(
+        engine.apply(7, BASE).unwrap().state,
+        State::ValidationRequested
+    );
+    assert_eq!(replay.writes[0].0, "/actions/workflows/17/dispatches");
 }
 
 #[test]
@@ -441,7 +644,7 @@ fn r_merge_final_only_a_verified_tree_dispatches_final_source_ci() {
     let mut replay = Replay::default();
     let report = Engine::new(&mut replay, REPO, &policy)
         .unwrap()
-        .apply(7, BASE, false)
+        .apply(7, BASE)
         .unwrap();
     assert_eq!(report.state, State::Merged);
     assert_eq!(report.merge_commit.as_deref(), Some(MERGE));
@@ -453,7 +656,7 @@ fn r_merge_final_only_a_verified_tree_dispatches_final_source_ci() {
     };
     let report = Engine::new(&mut replay, REPO, &policy)
         .unwrap()
-        .apply(7, BASE, false)
+        .apply(7, BASE)
         .unwrap();
     assert_eq!(report.state, State::DeliveryError);
     assert_eq!(replay.writes.len(), 2);
@@ -475,11 +678,12 @@ fn r_merge_checks_both_dispatch_contracts_before_merging() {
         let mut replay = Replay {
             ci_inputs,
             deploy_inputs,
+            deploy: true,
             ..Replay::default()
         };
         let report = Engine::new(&mut replay, REPO, &policy)
             .unwrap()
-            .apply(7, BASE, true)
+            .apply(7, BASE)
             .unwrap();
         if let Some(path) = expected {
             assert_eq!(report.state, State::Blocked);
@@ -506,11 +710,12 @@ fn r_merge_dispatches_production_verification_after_deploy_when_it_accepts_sourc
     ] {
         let mut replay = Replay {
             verify,
+            deploy: true,
             ..Replay::default()
         };
         let report = Engine::new(&mut replay, REPO, &policy)
             .unwrap()
-            .apply(7, BASE, true)
+            .apply(7, BASE)
             .unwrap();
         assert_eq!(report.state, State::Merged);
         let routes: Vec<_> = replay.writes.iter().map(|write| write.0.as_str()).collect();
@@ -539,7 +744,7 @@ fn r_merge_stale_dispatch_reports_incompatible_inputs() {
         };
         let report = Engine::new(&mut replay, REPO, &policy)
             .unwrap()
-            .apply(7, BASE, false)
+            .apply(7, BASE)
             .unwrap();
         assert_eq!(report.state, State::Blocked);
         assert!(report.reason.contains("ci.yml"));

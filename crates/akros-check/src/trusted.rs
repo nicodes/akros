@@ -6,8 +6,8 @@
 //! A CI job that saves is a twin: `ci.yml` excludes a job from the trusted run with
 //! `!(<trusted>) &&` and adds `<job>-main`, an exact copy limited to the trusted run.
 
-use crate::expression::{self, Token};
 use crate::{Check, Rule, Scope};
+use akros_config::expression::{self, Token};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 

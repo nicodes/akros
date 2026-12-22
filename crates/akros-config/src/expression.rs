@@ -2,7 +2,7 @@
 //! `||` and `&&` terms and to render a term with normalised whitespace. It does not evaluate.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Token {
+pub enum Token {
     /// An identifier, property path, keyword or number.
     Word(String),
     /// A string literal's value, with `''` unescaped.
@@ -19,7 +19,7 @@ const OPERATORS: &[&str] = &["||", "&&", "==", "!=", "<=", ">=", "<", ">", "!"];
 
 /// Tokenizes a condition, removing one `${{ }}` wrapper. Returns `None` for text that is not an
 /// expression this tokenizer understands.
-pub(crate) fn tokenize(condition: &str) -> Option<Vec<Token>> {
+pub fn tokenize(condition: &str) -> Option<Vec<Token>> {
     let condition = condition.trim();
     let condition = condition
         .strip_prefix("${{")
@@ -90,7 +90,7 @@ fn balanced(tokens: &[Token]) -> bool {
 }
 
 /// Removes parentheses that enclose the whole term.
-pub(crate) fn strip(mut tokens: &[Token]) -> &[Token] {
+pub fn strip(mut tokens: &[Token]) -> &[Token] {
     while let [Token::Open, inner @ .., Token::Close] = tokens
         && balanced(inner)
     {
@@ -101,7 +101,7 @@ pub(crate) fn strip(mut tokens: &[Token]) -> &[Token] {
 
 /// Splits a term at the given operator outside parentheses, brackets and strings, removing
 /// enclosing parentheses from each part.
-pub(crate) fn split<'a>(tokens: &'a [Token], operator: &str) -> Vec<&'a [Token]> {
+pub fn split<'a>(tokens: &'a [Token], operator: &str) -> Vec<&'a [Token]> {
     let tokens = strip(tokens);
     let mut parts = Vec::new();
     let mut depth = 0usize;
@@ -123,7 +123,7 @@ pub(crate) fn split<'a>(tokens: &'a [Token], operator: &str) -> Vec<&'a [Token]>
 
 /// The terms of a condition read as a conjunction. `&&` binds tighter than `||`, so a condition
 /// with a top-level `||` is a single term.
-pub(crate) fn conjuncts(tokens: &[Token]) -> Vec<&[Token]> {
+pub fn conjuncts(tokens: &[Token]) -> Vec<&[Token]> {
     let disjuncts = split(tokens, "||");
     if disjuncts.len() > 1 {
         vec![strip(tokens)]
@@ -134,7 +134,7 @@ pub(crate) fn conjuncts(tokens: &[Token]) -> Vec<&[Token]> {
 
 /// Whether a term compares the named property with the string literal, in either order. GitHub
 /// compares property names and strings without regard to case.
-pub(crate) fn compares(tokens: &[Token], property: &str, operator: &str, value: &str) -> bool {
+pub fn compares(tokens: &[Token], property: &str, operator: &str, value: &str) -> bool {
     let matches = |left: &Token, right: &Token| {
         matches!(left, Token::Word(word) if word.eq_ignore_ascii_case(property))
             && matches!(right, Token::Text(text) if text.eq_ignore_ascii_case(value))
@@ -148,7 +148,7 @@ pub(crate) fn compares(tokens: &[Token], property: &str, operator: &str, value: 
 }
 
 /// Whether the condition calls one of the named functions.
-pub(crate) fn calls(tokens: &[Token], functions: &[&str]) -> bool {
+pub fn calls(tokens: &[Token], functions: &[&str]) -> bool {
     tokens.windows(2).any(|pair| {
         matches!(pair, [Token::Word(word), Token::Open]
             if functions.iter().any(|function| word.eq_ignore_ascii_case(function)))
@@ -156,7 +156,7 @@ pub(crate) fn calls(tokens: &[Token], functions: &[&str]) -> bool {
 }
 
 /// Renders tokens with normalised whitespace.
-pub(crate) fn render(tokens: &[Token]) -> String {
+pub fn render(tokens: &[Token]) -> String {
     let mut text = String::new();
     let mut previous: Option<&Token> = None;
     for token in tokens {
