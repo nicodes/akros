@@ -613,6 +613,10 @@ pub enum Rule {
     PreviewQueue,
     #[serde(rename = "C-PREVIEW-BYTES")]
     PreviewBytes,
+    #[serde(rename = "C-PREVIEW-PLAN")]
+    PreviewPlan,
+    #[serde(rename = "C-PREVIEW-ACTION")]
+    PreviewAction,
     #[serde(rename = "C-DOC")]
     Documentation,
 }
@@ -648,6 +652,8 @@ impl Rule {
             Self::CacheMode => "C-CACHE-MODE",
             Self::PreviewQueue => "C-PREVIEW-QUEUE",
             Self::PreviewBytes => "C-PREVIEW-BYTES",
+            Self::PreviewPlan => "C-PREVIEW-PLAN",
+            Self::PreviewAction => "C-PREVIEW-ACTION",
             Self::Documentation => "C-DOC",
         }
     }

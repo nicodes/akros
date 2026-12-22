@@ -239,6 +239,14 @@ pub fn explain(id: &str) -> Option<&'static str> {
             "Save preview.yml as UTF-8 without a byte-order mark, with LF line endings, with spaces instead of tabs, and with no other control character or Unicode line or paragraph separator. Komizo refuses a queued caller whose file does not meet its caller contract, described in the Komizo README section \"Queued pull request previews\".",
         ),
         (
+            Rule::PreviewPlan,
+            "In a preview.yml with a job that calls Komizo's accept-packet-preview.yml, run each job whose step invokes Komizo's packet_preview.py only for manual dispatches, with github.event_name == 'workflow_dispatch' as a top-level && term of its if, and pass --queued to the script, as the Komizo README section \"Queued pull request previews\" shows.",
+        ),
+        (
+            Rule::PreviewAction,
+            "In a preview.yml with a job that calls Komizo's accept-packet-preview.yml, read the action from the plan job's outputs, needs.<plan job>.outputs.action, never from inputs.action, as the Komizo README section \"Queued pull request previews\" requires.",
+        ),
+        (
             Rule::Documentation,
             "Keep the reviewed README projection and its digest, and maintain other documentation in the private source repository.",
         ),
@@ -397,7 +405,9 @@ impl Check<'_> {
                 | Rule::MergeSkipped
                 | Rule::CacheMode
                 | Rule::PreviewQueue
-                | Rule::PreviewBytes => Severity::Warning,
+                | Rule::PreviewBytes
+                | Rule::PreviewPlan
+                | Rule::PreviewAction => Severity::Warning,
                 _ => Severity::Error,
             },
             path: path.to_owned(),
