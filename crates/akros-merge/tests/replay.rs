@@ -276,7 +276,9 @@ impl GitHub for Replay {
                     Some("other-branch") => run["head_branch"] = json!("other"),
                     Some("other-repository") => run["repository"]["full_name"] = json!("owner/other"),
                     Some("other-workflow") => run["path"] = json!(".github/workflows/other.yml"),
-                    Some("queued" | "waiting") => run["status"] = json!(self.release),
+                    Some("queued" | "waiting" | "requested" | "pending") => {
+                        run["status"] = json!(self.release);
+                    }
                     _ => {}
                 }
                 json!({"workflow_runs": [run]})
@@ -805,44 +807,19 @@ fn r_merge_checks_dry_run_draft_and_skipped_validation_never_write() {
 #[test]
 fn r_merge_leaves_main_alone_while_a_release_runs() {
     let policy = MergePolicy::default();
+    let merged = "Exact tested tree merged and final-source workflows dispatched";
+    let deferred = "A release is running on main, so Akros will merge on a later run";
     for (release, state, reason) in [
-        (None, State::Merged, "Exact tested tree merged"),
-        (Some("finished"), State::Merged, "Exact tested tree merged"),
-        (
-            Some("other-branch"),
-            State::Merged,
-            "Exact tested tree merged",
-        ),
-        (
-            Some("other-repository"),
-            State::Merged,
-            "Exact tested tree merged",
-        ),
-        (
-            Some("other-workflow"),
-            State::Merged,
-            "Exact tested tree merged",
-        ),
-        (
-            Some("in_progress"),
-            State::Paused,
-            "A release is running on main",
-        ),
-        (
-            Some("queued"),
-            State::Paused,
-            "A release is running on main",
-        ),
-        (
-            Some("waiting"),
-            State::Paused,
-            "A release is running on main",
-        ),
-        (
-            Some("unavailable"),
-            State::Paused,
-            "could not tell whether a release is running",
-        ),
+        (None, State::Merged, merged),
+        (Some("finished"), State::Merged, merged),
+        (Some("other-branch"), State::Merged, merged),
+        (Some("other-repository"), State::Merged, merged),
+        (Some("other-workflow"), State::Merged, merged),
+        (Some("in_progress"), State::Deferred, deferred),
+        (Some("queued"), State::Deferred, deferred),
+        (Some("waiting"), State::Deferred, deferred),
+        (Some("requested"), State::Deferred, deferred),
+        (Some("pending"), State::Deferred, deferred),
     ] {
         let mut replay = Replay {
             release,
@@ -852,17 +829,54 @@ fn r_merge_leaves_main_alone_while_a_release_runs() {
         assert!(engine.reconcile_main(BASE).unwrap());
         let report = engine.apply(7, BASE).unwrap();
         assert_eq!(report.state, state, "{release:?}");
-        assert!(
-            report.reason.contains(reason),
-            "{release:?}: {}",
-            report.reason
-        );
+        assert_eq!(report.reason, reason, "{release:?}");
+        assert!(report.state.ends_run());
         let evidence = serde_json::to_value(&report).unwrap();
         assert_eq!(evidence["state"], json!(state));
-        assert_eq!(evidence["reason"], json!(report.reason));
-        assert_eq!(replay.merged, state == State::Merged, "{release:?}");
-        if state == State::Paused {
+        if state == State::Deferred {
+            assert_eq!(evidence["state"], json!("deferred"));
+            assert!(!replay.merged, "{release:?}");
             assert!(replay.writes.is_empty(), "{release:?}: {:?}", replay.writes);
+        } else {
+            assert!(replay.merged, "{release:?}");
         }
     }
+}
+
+#[test]
+fn r_merge_release_check_errors_fail_the_run_without_merging() {
+    let policy = MergePolicy::default();
+    let mut replay = Replay {
+        release: Some("unavailable"),
+        ..Replay::default()
+    };
+    let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+    assert!(engine.reconcile_main(BASE).unwrap());
+    let error = engine.apply(7, BASE).unwrap_err().to_string();
+    assert!(
+        error.starts_with("Could not check for a running release: "),
+        "{error}"
+    );
+    assert!(error.contains("HTTP 502"), "{error}");
+    assert!(!replay.merged);
+    assert!(replay.writes.is_empty(), "{:?}", replay.writes);
+}
+
+#[test]
+fn r_merge_missing_main_proof_still_pauses_while_a_release_runs() {
+    let policy = MergePolicy::default();
+    let mut replay = Replay {
+        main_failure: true,
+        release: Some("in_progress"),
+        ..Replay::default()
+    };
+    let report = Engine::new(&mut replay, REPO, &policy)
+        .unwrap()
+        .apply(7, BASE)
+        .unwrap();
+    assert_eq!(report.state, State::Paused);
+    assert!(report.reason.contains("final-source validation"));
+    assert!(!replay.merged);
+    assert!(State::Paused.ends_run());
+    assert!(!State::Waiting.ends_run());
 }

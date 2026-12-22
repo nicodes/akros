@@ -37,8 +37,25 @@ pub enum State {
     ValidationRequested,
     Ready,
     Paused,
+    /// A release run on main is unfinished. Nothing needs a person; a later run merges.
+    Deferred,
     Merged,
     DeliveryError,
+}
+
+impl State {
+    /// Whether a sweep stops after this result instead of evaluating the next pull request.
+    pub fn ends_run(&self) -> bool {
+        matches!(
+            self,
+            Self::Merged
+                | Self::DeliveryError
+                | Self::Paused
+                | Self::Deferred
+                | Self::RebaseRequested
+                | Self::ValidationRequested
+        )
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -612,9 +629,9 @@ impl<'a, G: GitHub> Engine<'a, G> {
             evaluation.reason = "Pull request head or main changed before merge";
             return Ok(());
         }
-        if let Some(reason) = self.release_running() {
-            evaluation.state = State::Paused;
-            evaluation.reason = reason;
+        if self.release_running()? {
+            evaluation.state = State::Deferred;
+            evaluation.reason = "A release is running on main, so Akros will merge on a later run";
             return Ok(());
         }
         let merge = match self.github.request(
@@ -667,9 +684,9 @@ impl<'a, G: GitHub> Engine<'a, G> {
 
     /// A release that requires the current main fails when main moves during its run, so leave main
     /// alone while a release run on main is unfinished. Keep this the last read before the merge.
-    /// GitHub ends every run within 35 days, so a stuck release cannot hold merges longer than that.
-    /// When GitHub cannot answer, do not merge.
-    fn release_running(&mut self) -> Option<&'static str> {
+    /// GitHub ends every run within 35 days. A 404 means there is no release workflow; any other
+    /// error fails the run before the merge, like the engine's other reads.
+    fn release_running(&mut self) -> Result<bool> {
         let since = (OffsetDateTime::now_utc() - time::Duration::days(RELEASE_RUN_DAYS)).date();
         let runs: Vec<Run> = match pages(
             self.github,
@@ -680,21 +697,17 @@ impl<'a, G: GitHub> Engine<'a, G> {
             Some("workflow_runs"),
         ) {
             Ok(runs) => runs,
-            Err(error) if http_status(error.as_ref()) == Some(404) => return None,
-            Err(_) => {
-                return Some(
-                    "Akros could not tell whether a release is running, so it will merge on a later run",
-                );
+            Err(error) if http_status(error.as_ref()) == Some(404) => return Ok(false),
+            Err(error) => {
+                return Err(format!("Could not check for a running release: {error}").into());
             }
         };
-        runs.iter()
-            .any(|run| {
-                run.status != "completed"
-                    && run.path == RELEASE_WORKFLOW
-                    && run.head_branch.as_deref() == Some(BASE)
-                    && run.repository.matches(self.repository)
-            })
-            .then_some("A release is running on main, so Akros will merge on a later run")
+        Ok(runs.iter().any(|run| {
+            run.status != "completed"
+                && run.path == RELEASE_WORKFLOW
+                && run.head_branch.as_deref() == Some(BASE)
+                && run.repository.matches(self.repository)
+        }))
     }
 
     fn verify_and_dispatch(
