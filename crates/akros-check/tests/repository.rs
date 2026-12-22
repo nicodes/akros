@@ -1940,6 +1940,7 @@ fn r_check_deploy_can_replace_push_ci_only_with_a_required_full_test_job() {
         finding.path == ci_path && finding.message.contains("readable deploy.yml")
     }));
     let pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let notification_owner = "example-org";
     let deploy = format!(
         r#"name: Deploy example
 on:
@@ -1955,11 +1956,35 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with: {{persist-credentials: false}}
+      - name: Record source
+        run: |
+          printf 'SOURCE_COMMIT=%s\n' "$(git rev-parse --verify HEAD)" >> "$GITHUB_ENV"
       - uses: ./.akros
       - run: mise run setup
       - run: mise run build
-      - run: mise run test
+      - uses: actions/upload-artifact@v7
+        with: {{name: build, path: build/}}
+      - name: Test all tasks
+        timeout-minutes: 8
+        env: {{GH_TOKEN: '${{{{ github.token }}}}'}}
+        run: mise run test
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: {{name: logs, path: logs/}}
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with: {{name: failure, path: failure/}}
+  extra-test:
+    needs: build-test
+    permissions: {{contents: read}}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: {{persist-credentials: false}}
+      - uses: ./.akros
+      - run: mise run test:extra
   attest:
+    needs: extra-test
     permissions: {{attestations: write}}
     uses: nicodes/komizo/.github/workflows/attest-packet-private.yml@{pin}
     with: {{komizo-ref: {pin}}}
@@ -1975,14 +2000,27 @@ jobs:
     with: {{komizo-ref: {pin}}}
   notify:
     needs: deploy
-    if: ${{{{ !cancelled() && github.ref == 'refs/heads/main' }}}}
+    if: ${{{{ !cancelled() && (needs.deploy.result == 'success' || contains(needs.*.result, 'failure')) }}}}
+    environment: {{name: production, deployment: false}}
     permissions: {{contents: read}}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with: {{persist-credentials: false}}
       - uses: ./.akros
-      - run: echo "Deploy completed"
+      - uses: {notification_owner}/notify-example@{pin}
+        with:
+          webhook: ${{{{ secrets.EXAMPLE_WEBHOOK }}}}
+  report:
+    needs: [build-test, attest, publish, deploy]
+    if: ${{{{ failure() && !cancelled() }}}}
+    permissions: {{contents: read, issues: write}}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: {{persist-credentials: false}}
+      - uses: ./.akros
+      - run: bash scripts/report.sh
 "#
     );
     repo.write(deploy_path, &deploy);
@@ -2010,16 +2048,25 @@ jobs:
             .collect::<Vec<_>>()
     };
     assert!(proof_findings().is_empty(), "{:#?}", proof_findings());
+    let (checkout, rest) = deploy.split_once("      - name: Record source\n").unwrap();
+    let (record_source, tasks) = rest.split_once("      - uses: ./.akros\n").unwrap();
+    repo.write(
+        deploy_path,
+        format!(
+            "{checkout}      - uses: ./.akros\n      - name: Record source\n{record_source}{tasks}"
+        ),
+    );
+    assert!(proof_findings().is_empty(), "{:#?}", proof_findings());
     for (old, new, message) in [
         ("mise run test", "mise run test:lint", "runs mise run setup"),
         (
-            "- run: mise run test",
-            "- if: false\n        run: mise run test",
+            "        run: mise run test\n",
+            "        if: false\n        run: mise run test\n",
             "runs mise run setup",
         ),
         (
-            "- run: mise run test",
-            "- continue-on-error: true\n        run: mise run test",
+            "        run: mise run test\n",
+            "        continue-on-error: true\n        run: mise run test\n",
             "runs mise run setup",
         ),
         (
@@ -2028,34 +2075,40 @@ jobs:
             "runs mise run setup",
         ),
         (
+            "permissions: {contents: read}",
+            "permissions: {contents: write}",
+            "runs mise run setup",
+        ),
+        (
             "github.ref == 'refs/heads/main' && (inputs.source == '' || inputs.source == github.sha)",
             "github.ref == 'refs/heads/main'",
             "runs mise run setup",
         ),
         (
-            "- run: mise run test",
-            "- run: mise run test\n        env: {MISE_TASK_SKIP_DEPENDS: 'true'}",
+            "env: {GH_TOKEN: '${{ github.token }}'}",
+            "env: {MISE_TASK_SKIP_DEPENDS: 'true'}",
             "runs mise run setup",
-        ),
-        (
-            "- run: mise run test",
-            "- run: mise run test\n      - if: ${{ !cancelled() }}\n        run: komizo packet publish",
-            "runs mise run setup",
-        ),
-        (
-            "[build-test, attest]",
-            "[attest]",
-            "jobs: deploy, notify, publish",
         ),
         (
             "    needs: [build-test, attest]\n",
+            "",
+            "jobs: deploy, notify, publish.",
+        ),
+        ("    needs: extra-test\n", "", "jobs: attest."),
+        (
+            "    needs: [build-test, attest]\n",
             "    needs: [build-test, attest]\n    if: always()\n",
-            "jobs: deploy, notify, publish",
+            "jobs: deploy, notify, publish.",
         ),
         (
             "    needs: publish\n",
             "    needs: publish\n    if: ${{ !cancelled() }}\n",
-            "jobs: deploy, notify",
+            "jobs: deploy, notify.",
+        ),
+        (
+            "{name: production, deployment: false}",
+            "{name: production}",
+            "jobs: notify.",
         ),
         (
             "branches: [main]",
@@ -2068,7 +2121,8 @@ jobs:
             "every push to main",
         ),
     ] {
-        repo.write(deploy_path, deploy.replace(old, new));
+        assert!(deploy.contains(old), "fixture missing {old}");
+        repo.write(deploy_path, deploy.replacen(old, new, 1));
         assert!(
             proof_findings().iter().any(|finding| {
                 finding.severity == Severity::Error && finding.message.contains(message)
@@ -2077,11 +2131,55 @@ jobs:
             proof_findings()
         );
     }
+    for scope in ["packages", "contents", "id-token"] {
+        let permissions = if scope == "contents" {
+            "{contents: write}".to_string()
+        } else {
+            format!("{{contents: read, {scope}: write}}")
+        };
+        repo.write(
+            deploy_path,
+            deploy.replace("{contents: read, issues: write}", &permissions),
+        );
+        assert!(
+            proof_findings().iter().any(|finding| {
+                finding.rule == Rule::Structure && finding.message.contains("jobs: report.")
+            }),
+            "{scope}: {:#?}",
+            proof_findings()
+        );
+    }
+    let (delivery_jobs, _) = deploy.split_once("  report:\n").unwrap();
+    for invalid in [
+        format!(
+            "{delivery_jobs}  report:\n    needs: deploy\n    if: failure()\n    permissions: {{contents: read}}\n    uses: nicodes/komizo/.github/workflows/deploy-packet.yml@{pin}\n    with: {{komizo-ref: {pin}}}\n"
+        ),
+        deploy
+            .replace(
+                "    needs: [build-test, attest, publish, deploy]\n",
+                "    needs: build-test\n",
+            )
+            .replace(
+                "    needs: [build-test, attest]\n",
+                "    needs: [build-test, attest, report]\n",
+            ),
+    ] {
+        repo.write(deploy_path, invalid);
+        assert!(
+            proof_findings().iter().any(|finding| {
+                finding.rule == Rule::Structure && finding.message.contains("jobs: report.")
+            }),
+            "{:#?}",
+            proof_findings()
+        );
+    }
     repo.write(ci_path, CI);
     repo.write(MERGE_PATH, MERGE);
     repo.write(
         deploy_path,
-        deploy.replace("mise run test", "mise run test:lint"),
+        deploy
+            .replace("mise run test", "mise run test:lint")
+            .replace("{contents: read, issues: write}", "{contents: read}"),
     );
     assert!(proof_findings().is_empty(), "{:#?}", proof_findings());
 }

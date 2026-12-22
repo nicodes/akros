@@ -32,6 +32,11 @@ pub fn includes_main(branches: &Value) -> bool {
 
 /// The literal display name of the job whose success must be visible on the Deploy run.
 pub fn deploy_job(deploy: &Value) -> Result<&str, String> {
+    deploy_contract(deploy).map(|(test_name, _)| test_name)
+}
+
+/// The proof job's display name and the IDs of follow-up jobs that may report failure.
+pub fn deploy_contract(deploy: &Value) -> Result<(&str, BTreeSet<&str>), String> {
     let on = &deploy["on"];
     let pushes_main = triggers(Some(on)).contains("push")
         && match &on["push"] {
@@ -59,7 +64,7 @@ pub fn deploy_job(deploy: &Value) -> Result<&str, String> {
         .ok_or("Declare jobs in deploy.yml")?;
     let mut candidates = jobs.iter().filter(|(_, job)| tests_source(deploy, job));
     let (test_id, test) = candidates.next().ok_or(
-        "Give deploy.yml a job that verifies the dispatched source, checks out this revision and runs mise run setup, mise run build and mise run test in order, without skipping or ignoring failures",
+        "Give deploy.yml a read-only job guarded for main and the dispatched source that checks out this revision and runs mise run setup, mise run build and mise run test in order, without skipping or ignoring failures",
     )?;
     let test_name = test["name"].as_str().unwrap_or(test_id);
     if candidates.next().is_some()
@@ -74,13 +79,17 @@ pub fn deploy_job(deploy: &Value) -> Result<&str, String> {
         );
     }
 
-    // A dependency protects delivery only if GitHub still requires its success. Keep
-    // notification jobs and independent attestation out of this success chain.
+    // A dependency protects delivery only if GitHub still requires its success.
+    let needs_gated = |job: &Value, gated: &BTreeSet<&str>| {
+        needs(job)
+            .iter()
+            .any(|need| gated.iter().any(|id| need.eq_ignore_ascii_case(id)))
+    };
     let mut gated = BTreeSet::from([test_id.as_str()]);
     loop {
         let count = gated.len();
         for (id, job) in jobs {
-            if required_success(job) && needs(job).iter().any(|need| gated.contains(need)) {
+            if required_success(job) && needs_gated(job, &gated) {
                 gated.insert(id);
             }
         }
@@ -88,40 +97,32 @@ pub fn deploy_job(deploy: &Value) -> Result<&str, String> {
             break;
         }
     }
+    let mut follow_ups = BTreeSet::new();
     let mut ungated = Vec::new();
     for (id, job) in jobs {
-        if gated.contains(id.as_str()) || independent_attestation(job) {
+        if gated.contains(id.as_str()) {
             continue;
         }
-        let notification = id == "notify"
-            && job.get("uses").is_none()
-            && job.get("environment").is_none()
-            && job["steps"].as_array().is_some_and(|steps| {
-                steps.iter().all(|step| {
-                    step.get("uses").is_none()
-                        || step["uses"] == "./.akros"
-                        || step["uses"]
-                            .as_str()
-                            .is_some_and(|action| action.starts_with("actions/checkout@"))
-                })
-            })
-            && job["permissions"].as_object().is_some_and(|permissions| {
-                permissions
-                    .values()
-                    .all(|scope| matches!(scope.as_str(), Some("read" | "none")))
-            })
-            && needs(job).iter().any(|need| gated.contains(need))
-            && !jobs.values().any(|other| {
-                needs(other)
+        if job.get("uses").is_none()
+            && no_deployment(job)
+            && job["steps"]
+                .as_array()
+                .is_some_and(|steps| !steps.is_empty())
+            && limited_permissions(job, true)
+            && needs_gated(job, &gated)
+            && !gated.iter().any(|gated_id| {
+                needs(&jobs[*gated_id])
                     .iter()
                     .any(|need| need.eq_ignore_ascii_case(id))
-            });
-        if !notification {
+            })
+        {
+            follow_ups.insert(id.as_str());
+        } else {
             ungated.push(id.as_str());
         }
     }
     if ungated.is_empty() {
-        Ok(test_name)
+        Ok((test_name, follow_ups))
     } else {
         Err(format!(
             "Require successful {test_id} before publishing or deploying in these deploy.yml jobs: {}. Keep their success checks and do not ignore failure",
@@ -130,18 +131,19 @@ pub fn deploy_job(deploy: &Value) -> Result<&str, String> {
     }
 }
 
-fn independent_attestation(job: &Value) -> bool {
-    let Some(pin) = job["uses"].as_str().and_then(|reference| {
-        reference.strip_prefix("nicodes/komizo/.github/workflows/attest-packet-private.yml@")
-    }) else {
-        return false;
-    };
-    pin.len() == 40
-        && pin
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        && job["with"]["komizo-ref"] == pin
-        && job.get("steps").is_none()
+fn limited_permissions(job: &Value, issues_write: bool) -> bool {
+    job["permissions"].as_object().is_some_and(|permissions| {
+        permissions.iter().all(|(key, scope)| {
+            matches!(scope.as_str(), Some("read" | "none"))
+                || issues_write && key == "issues" && scope == "write"
+        })
+    })
+}
+
+fn no_deployment(job: &Value) -> bool {
+    // An environment normally creates a deployment even with a read-only token.
+    job.get("environment")
+        .is_none_or(|environment| environment["deployment"] == false)
 }
 
 fn needs(job: &Value) -> Vec<&str> {
@@ -179,10 +181,11 @@ fn tests_source(workflow: &Value, job: &Value) -> bool {
         .as_str()
         .and_then(expression::tokenize)
         .map(|tokens| expression::render(expression::strip(&tokens)));
-    let guarded = condition.as_deref() == Some(DEPLOY_SOURCE_GUARD);
-    if !(guarded || condition.as_deref() == Some("github.ref == 'refs/heads/main'"))
-        || !strict(job)
-        || ["needs", "uses", "strategy", "environment"]
+    if condition.as_deref() != Some(DEPLOY_SOURCE_GUARD)
+        || job.get("continue-on-error").is_some()
+        || !limited_permissions(job, false)
+        || !no_deployment(job)
+        || ["needs", "uses", "strategy"]
             .iter()
             .any(|key| job.get(key).is_some())
         || !job["runs-on"].is_string()
@@ -215,40 +218,18 @@ fn tests_source(workflow: &Value, job: &Value) -> bool {
     {
         return false;
     }
-    let commands = ["mise run setup", "mise run build", "mise run test"];
-    let mut next = 0;
-    let mut checked_source = guarded;
-    for step in steps {
-        // The delivery template checks a supplied source before running the tasks.
-        if next == 0 && source_assertion(step) {
-            checked_source = true;
-            continue;
-        }
-        if next == commands.len() {
-            if !required_success(step) {
-                return false;
-            }
-            continue;
-        }
-        if !strict(step) || step.get("if").is_some() {
-            return false;
-        }
-        if step["uses"] == "./.akros"
-            && next == 0
-            && step["with"].get("task").is_none_or(|task| task == "setup")
-        {
-            continue;
-        }
-        if !checked_source
-            || step["run"].as_str().map(str::trim) != Some(commands[next])
-            || !run_defaults(step)
-            || skips_tasks(step)
-        {
-            return false;
-        }
-        next += 1;
-    }
-    next == commands.len()
+    let mut steps = steps.iter();
+    ["mise run setup", "mise run build", "mise run test"]
+        .into_iter()
+        .all(|command| {
+            steps.any(|step| {
+                step["run"].as_str().map(str::trim) == Some(command)
+                    && step.get("if").is_none()
+                    && step.get("continue-on-error").is_none()
+                    && run_defaults(step)
+                    && !skips_tasks(step)
+            })
+        })
 }
 
 fn skips_tasks(node: &Value) -> bool {
@@ -258,20 +239,8 @@ fn skips_tasks(node: &Value) -> bool {
     })
 }
 
-fn source_assertion(step: &Value) -> bool {
-    strict(step)
-        && run_defaults(step)
-        && step.get("uses").is_none()
-        && step["if"]
-            .as_str()
-            .and_then(expression::tokenize)
-            .is_some_and(|tokens| expression::compares(&tokens, "inputs.source", "!=", ""))
-        && step["env"]["EXPECTED_SOURCE"] == "${{ inputs.source }}"
-        && step["run"].as_str().map(str::trim)
-            == Some("test \"$GITHUB_SHA\" = \"$EXPECTED_SOURCE\"")
-}
-
 fn run_defaults(value: &Value) -> bool {
+    // A custom shell can swallow a failed command, and another directory can select other tasks.
     value
         .get("shell")
         .is_none_or(|shell| matches!(shell.as_str(), Some("bash" | "sh")))

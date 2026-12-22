@@ -396,13 +396,13 @@ Use `akros template mise.toml` to review tool versions before changing a pin. Ma
 
 While `ci.yml` has a `push` trigger, CI supplies main proof. To use Deploy instead, configure `delivery` in `akros.toml` and remove `push` from `ci.yml`. Keep its ready pull request triggers, draft guard and required checks. If `[merge] validate_stale = true`, keep `workflow_dispatch` with `source`, `pr` and `head` in CI for proposed merge validation.
 
-Set `deploy.yml` to run on every push to `main`, without path filters, and accept a string `source` on dispatch. Give it a single build-and-test job with a unique literal name. Check out the workflow revision with `persist-credentials: false` and run `mise run setup`, `mise run build` and `mise run test` as separate, unconditional steps in that order. Use this job condition, or the deploy template's `main` guard and source assertion:
+Set `deploy.yml` to run on every push to `main`, without path filters, and accept a string `source` on dispatch. Give it a read-only build-and-test job with a unique literal name, no matrix or dependencies, and no `continue-on-error`. Check out the workflow revision first with `persist-credentials: false`. Run `mise run setup`, `mise run build` and `mise run test` as separate, unconditional steps in that order, without `continue-on-error` or skipping Mise task dependencies. Other steps can record the source, upload artifacts between tasks, or collect logs after failure. Use this job condition:
 
 ```yaml
 if: github.ref == 'refs/heads/main' && (inputs.source == '' || inputs.source == github.sha)
 ```
 
-Any publication or deployment in another job must depend on that job's success, directly or through another success-gated job. Steps after the tests must also require success. Independent pinned Komizo attestation can run before the tests. A terminal `notify` job with read-only permissions and no deployment environment may report failures; keep its steps for notifications only.
+Attestation, publication and deployment jobs must depend on that job's success, directly or through another success-gated job. A follow-up can notify or file issues on failure: it must depend on a success-gated job, use steps rather than a reusable workflow, and explicitly grant only read access or `issues: write`. No success-gated job may need a follow-up. If a follow-up uses an environment, set `deployment: false` to avoid creating a deployment when tests fail.
 
 In `merge.yml`, watch the exact Deploy workflow name alongside `ci`, for example `workflows: [ci, Deploy packet]`, on completed runs. Keep the skipped-run guard. The robot reads the workflow files and delivery setting at the exact main SHA through GitHub, and requires a successful main run and a successful build-and-test job in its latest attempt. After verifying a merge's parents and tested tree, it dispatches Deploy and any existing verification workflows that accept `source`.
 

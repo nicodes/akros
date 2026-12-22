@@ -35,12 +35,13 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
             );
         }
     }
+    let deploy_follow_ups = check_main_proof(check);
     for path in paths {
         if let Some(name) = path.strip_prefix(ROOT)
             && !name.contains('/')
             && (name.ends_with(".yml") || name.ends_with(".yaml"))
         {
-            check_workflow(check, path, name);
+            check_workflow(check, path, name, &deploy_follow_ups);
         } else if path.starts_with(".github/actions/")
             && (path.ends_with("/action.yml") || path.ends_with("/action.yaml"))
         {
@@ -64,31 +65,33 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
             }
         }
     }
-    check_main_proof(check);
     check_merge_coverage(check, paths);
 }
 
-fn check_main_proof(check: &mut Check<'_>) {
+fn check_main_proof(check: &mut Check<'_>) -> BTreeSet<String> {
     let Ok(ci) = read_yaml(check.root, proof::CI) else {
-        return;
+        return BTreeSet::new();
     };
     if triggers(ci.get("on")).contains("push") {
-        return;
+        return BTreeSet::new();
     }
     if check.config.delivery.is_none() {
         check.report_required(Rule::Structure, proof::CI, 1,
             "Configure delivery in akros.toml to use Deploy as main proof when ci.yml has no push trigger");
-        return;
+        return BTreeSet::new();
     }
     let Ok(deploy) = read_yaml(check.root, proof::DEPLOY) else {
         check.report_required(Rule::Structure, proof::CI, 1,
             "Provide a readable deploy.yml to use Deploy as main proof when ci.yml has no push trigger");
-        return;
+        return BTreeSet::new();
     };
-    if let Err(message) = proof::deploy_job(&deploy) {
-        check.report_required(Rule::Structure, proof::DEPLOY, 1, message);
-        return;
-    }
+    let follow_ups = match proof::deploy_contract(&deploy) {
+        Ok((_, follow_ups)) => follow_ups,
+        Err(message) => {
+            check.report_required(Rule::Structure, proof::DEPLOY, 1, message);
+            return BTreeSet::new();
+        }
+    };
     let name = deploy["name"].as_str().unwrap_or(proof::DEPLOY);
     let path = ".github/workflows/merge.yml";
     if let Ok(merge) = read_yaml(check.root, path)
@@ -101,6 +104,7 @@ fn check_main_proof(check: &mut Check<'_>) {
             format!("Watch {name} completion in merge.yml for main proof"),
         );
     }
+    follow_ups.into_iter().map(str::to_owned).collect()
 }
 
 fn watches_main_completion(merge: &Value, name: &str) -> bool {
@@ -115,7 +119,12 @@ fn watches_main_completion(merge: &Value, name: &str) -> bool {
         && run.get("branches").is_none_or(proof::includes_main)
 }
 
-fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
+fn check_workflow(
+    check: &mut Check<'_>,
+    path: &str,
+    name: &str,
+    deploy_follow_ups: &BTreeSet<String>,
+) {
     let document = match read_yaml(check.root, path) {
         Ok(document) => document,
         Err(error) => {
@@ -189,7 +198,8 @@ fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
         check_merge_skips(check, path, jobs);
     }
     for (job_name, job) in jobs {
-        check_job(check, path, name, job_name, job, owned, &triggers);
+        let follow_up = path == proof::DEPLOY && deploy_follow_ups.contains(job_name);
+        check_job(check, path, name, job_name, job, follow_up, &triggers);
     }
     if name == "ci.yml" {
         check_cache_mode(check, path, &document, jobs);
@@ -562,7 +572,7 @@ fn check_job(
     workflow: &str,
     name: &str,
     job: &Value,
-    owned: bool,
+    follow_up: bool,
     triggers: &BTreeSet<&str>,
 ) {
     let permissions = job.get("permissions").and_then(Value::as_object);
@@ -574,7 +584,7 @@ fn check_job(
             format!("Pull request job {name} must be read-only"),
         );
     } else if permissions
-        .is_none_or(|permissions| !valid_permissions(workflow, permissions, triggers))
+        .is_none_or(|permissions| !valid_permissions(workflow, permissions, triggers, follow_up))
     {
         check.report_scoped(
             Rule::Permissions,
@@ -622,6 +632,7 @@ fn check_job(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let owned = owned_workflow(workflow);
     let delegation = if owned {
         delivery_delegation(workflow, name, job, triggers)
     } else {
@@ -1081,6 +1092,7 @@ fn valid_permissions(
     workflow: &str,
     permissions: &Map<String, Value>,
     triggers: &BTreeSet<&str>,
+    follow_up: bool,
 ) -> bool {
     permissions.iter().all(|(key, value)| {
         let Some(scope) = value.as_str() else {
@@ -1102,6 +1114,7 @@ fn valid_permissions(
                 _ => false,
             },
             "preview.yml" if key == "pull-requests" => scope == "read",
+            "deploy.yml" if follow_up && key == "issues" => matches!(scope, "read" | "write"),
             "release.yml" | "deploy.yml" | "ops.yml" | "preview.yml" => {
                 matches!(
                     key.as_str(),
@@ -1367,12 +1380,14 @@ mod tests {
         assert!(valid_permissions(
             "preview.yml",
             read.as_object().unwrap(),
-            &events
+            &events,
+            false,
         ));
         assert!(!valid_permissions(
             "preview.yml",
             write.as_object().unwrap(),
-            &events
+            &events,
+            false,
         ));
     }
 

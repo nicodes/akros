@@ -179,7 +179,7 @@ pub fn explain(id: &str) -> Option<&'static str> {
         ),
         (
             Rule::Structure,
-            "Keep the stack's required workflows. Keep push in ci.yml for main proof, or configure delivery and run setup, build and the full test task in deploy.yml on every push to main before publication or deployment. In that case, watch Deploy by name alongside ci in merge.yml.",
+            "Keep the stack's required workflows. For Deploy main proof, configure delivery, run unconditional setup, build and full tests in a read-only job on main, and require that job's success for delivery. A follow-up may run on failure with only read or issues-write permissions, without creating a deployment or gating delivery. Watch Deploy by name alongside ci in merge.yml.",
         ),
         (
             Rule::Runners,
