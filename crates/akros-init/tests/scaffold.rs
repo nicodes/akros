@@ -88,6 +88,7 @@ fn validation_and_publication_have_separate_cache_access() {
         ("AKROS_REF", "${{ github.ref }}"),
         ("AKROS_WORKFLOW_REF", "${{ github.workflow_ref }}"),
         ("AKROS_JOB_WORKFLOW_REF", "${{ job.workflow_ref }}"),
+        ("AKROS_DISPATCH_HEAD", "${{ github.event.inputs.head }}"),
         ("AKROS_REPOSITORY", "${{ github.repository }}"),
         ("BASH_ENV", ""),
     ] {

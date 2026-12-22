@@ -33,18 +33,27 @@ access() {
     esac
   done
   # Only jobs defined in the repository's own ci.yml use the caches; a reusable workflow
-  # called from it is not ci.yml. Its push to main saves; validation events only restore.
+  # called from it is not ci.yml. Trusted runs of main code save; validation only restores.
+  # GitHub does not document job.workflow_ref for composite actions, and GitHub Enterprise
+  # Server lacks it, so an empty value falls back to github.workflow_ref.
+  local source=job.workflow_ref workflow=${AKROS_JOB_WORKFLOW_REF:-}
+  if [[ -z "$workflow" ]]; then
+    source=github.workflow_ref
+    workflow=${AKROS_WORKFLOW_REF:-}
+  fi
   ci="$AKROS_REPOSITORY/.github/workflows/ci.yml@"
-  if [[ -z "${AKROS_JOB_WORKFLOW_REF:-}" ]]; then
-    printf '::notice::Akros uses no cache because job.workflow_ref is unavailable\n'
-  elif [[ "$AKROS_JOB_WORKFLOW_REF" != "$AKROS_WORKFLOW_REF" ]]; then
+  if [[ "$source" == job.workflow_ref && "$workflow" != "${AKROS_WORKFLOW_REF:-}" ]]; then
     :
-  elif [[ "$AKROS_EVENT" == push && "$AKROS_REF" == refs/heads/main &&
-          "$AKROS_JOB_WORKFLOW_REF" == "${ci}refs/heads/main" ]]; then
+  elif [[ "$AKROS_REF" == refs/heads/main && "$workflow" == "${ci}refs/heads/main" &&
+          ( "$AKROS_EVENT" == push ||
+            "$AKROS_EVENT" == workflow_dispatch && -z "${AKROS_DISPATCH_HEAD:-}" ) ]]; then
     mode="write"
   elif [[ "$AKROS_EVENT" =~ ^(pull_request|merge_group|workflow_dispatch)$ &&
-          "$AKROS_JOB_WORKFLOW_REF" == "$ci"* ]]; then
+          "$workflow" == "$ci"* ]]; then
     mode="read"
+  fi
+  if [[ "$cargo$target$tools" == *true* ]]; then
+    printf 'Akros caches use %s and mode %s\n' "$source" "$mode"
   fi
   output cargo "$cargo"
   output cargo-target "$target"
@@ -55,15 +64,21 @@ access() {
 fail() { printf '%s\n' "$1" >&2; exit "$2"; }
 
 target() {
-  local directory metadata toolchain system='' image
+  local directory metadata error toolchain system='' fallback=target image
+  if [[ -n "${CARGO_TARGET_DIR+set}" ]]; then fallback=CARGO_TARGET_DIR; fi
   # Ask Cargo first: it honours .cargo/config.toml and CARGO_BUILD_TARGET_DIR.
-  if metadata=$(cargo metadata --format-version 1 --no-deps --offline 2>/dev/null) &&
-     directory=$(jq -er '.target_directory | strings' <<< "$metadata"); then
-    :
-  elif [[ -n "${CARGO_TARGET_DIR+set}" ]]; then
-    directory=$CARGO_TARGET_DIR
-  else
-    directory=target
+  error=$(mktemp)
+  if ! metadata=$(cargo metadata --format-version 1 --no-deps --offline 2> "$error"); then
+    printf '::warning::cargo metadata failed, so cache: cargo-target uses %s: %s\n' \
+      "$fallback" "$(tr '\r\n' '  ' < "$error")"
+  elif ! command -v jq >/dev/null; then
+    printf '::warning::jq is missing, so cache: cargo-target uses %s\n' "$fallback"
+  elif ! directory=$(jq -er '.target_directory | strings' <<< "$metadata"); then
+    printf '::warning::cargo metadata has no target_directory, so cache: cargo-target uses %s\n' "$fallback"
+  fi
+  rm -f -- "$error"
+  if [[ -z "${directory+set}" ]]; then
+    if [[ "$fallback" == CARGO_TARGET_DIR ]]; then directory=$CARGO_TARGET_DIR; else directory=target; fi
   fi
   case "$directory" in
     '') fail 'cache: cargo-target needs a non-empty CARGO_TARGET_DIR' 65 ;;
@@ -75,13 +90,14 @@ target() {
   fi
   toolchain=$(rustc -vV) || fail 'cache: cargo-target needs rustc from the app tools' 69
   if [[ -r /etc/os-release ]]; then system=$(< /etc/os-release); fi
-  # Hosted images name themselves; containers and self-hosted machines differ by os-release.
-  image="${ImageOS:-self-hosted}-${ImageVersion:-0}"
   # Incremental data is large, changes on every build and does not help clean CI builds.
   if [[ -z "${CARGO_INCREMENTAL+set}" ]]; then
     printf 'CARGO_INCREMENTAL=0\n' >> "$GITHUB_ENV"
   fi
   output path "$directory"
+  # The image name and os-release separate distributions and libc; the weekly image version
+  # is left out so that main and pull request runs keep sharing entries across updates.
+  image=${ImageOS:-self-hosted}
   output image "${image//[^A-Za-z0-9._-]/_}"
   output toolchain "$(printf '%s\n%s\n' "$toolchain" "$system" | tr -d '\r' | digest)"
 }

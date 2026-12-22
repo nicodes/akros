@@ -8,8 +8,8 @@ inputs:
     description: >-
       Space-separated caches for the app: cargo (Cargo downloads), cargo-target (the Rust target
       directory) and tools (installed app tools). These steps save only in jobs defined in the
-      repository's ci.yml on a push to main, and only restore in its pull request, merge queue and
-      dispatch runs. GitHub's cache scopes and the job's cache-mode decide what a job may write.
+      repository's ci.yml on main for a push or a dispatch without a head input, and only restore
+      in its other pull request, merge queue and dispatch runs. GitHub's cache scopes and the job's cache-mode decide what a job may write.
     default: ""
   subject-path:
     description: Files to attest in attest mode
@@ -54,6 +54,7 @@ runs:
         AKROS_REF: ${{ github.ref }}
         AKROS_WORKFLOW_REF: ${{ github.workflow_ref }}
         AKROS_JOB_WORKFLOW_REF: ${{ job.workflow_ref }}
+        AKROS_DISPATCH_HEAD: ${{ github.event.inputs.head }}
         AKROS_REPOSITORY: ${{ github.repository }}
         BASH_ENV: ''
       run: bash "$GITHUB_ACTION_PATH/caches.sh" access

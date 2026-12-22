@@ -211,14 +211,18 @@ For dependency validation, the pinned composite action accepts `task: prepare-me
 In `task: setup`, the `cache` input selects caches by name, separated by any whitespace.
 
 - `cargo` keeps Cargo downloads.
-- `cargo-target` keeps the Rust target directory. The action asks `cargo metadata` for the directory, which honours `.cargo/config.toml`. If that fails, it uses `CARGO_TARGET_DIR` or `target`. The workspace must be at the repository root, and steps that use another `working-directory` are not covered. The action refuses a target directory that contains glob characters, `!` or `~`, or that is a symbolic link. It sets `CARGO_INCREMENTAL=0` unless that is already set.
+- `cargo-target` keeps the Rust target directory. The action asks `cargo metadata` for the directory, which honours `.cargo/config.toml`. If Cargo or `jq` cannot answer, the action logs a warning that names the fallback, which is `CARGO_TARGET_DIR` or else `target`. The workspace must be at the repository root, and steps that use another `working-directory` are not covered. If the target directory contains glob characters, `!` or `~`, or is a symbolic link, the step fails the job with exit code 65. It sets `CARGO_INCREMENTAL=0` unless that is already set.
 - `tools` keeps the installed Mise tools.
 
-The action uses these caches only in jobs defined in the repository's own `.github/workflows/ci.yml`; reusable workflows get none. A push to `main` saves. Pull request, merge queue and dispatch runs only restore. Other workflows, including releases, get no cache.
+The action uses these caches only in jobs defined in the repository's own `.github/workflows/ci.yml`. Reusable workflows get none.
+
+Trusted runs of `main` code save: a push to `main`, or a dispatch on `main` with an empty `head` input. Pull request, merge queue and dependency-validation dispatch runs only restore. Other workflows, including releases, get no cache.
+
+The action identifies the workflow from `job.workflow_ref`. GitHub does not document that context for composite actions, and GitHub Enterprise Server lacks it. When it is empty, the action uses `github.workflow_ref` instead, which cannot tell a reusable workflow apart. When any cache is selected, the step logs which reference it used and the resulting mode.
 
 These rules govern only the action's own steps. GitHub's cache scopes and the workflow's or job's `cache-mode` are the security boundary. Any job on `main` that may write caches can replace what later runs restore. Give only the push to `main` write access, and keep `cache-mode: read` for every other job.
 
-Keys include the runner OS and architecture, `mise.lock` and every `Cargo.lock`. Target keys also include the runner image, `rustc -vV` and `/etc/os-release`. Steps that save restore only their exact key. Restore-only steps fall back to the newest cache with the same prefix.
+Keys include the runner OS and architecture, `mise.lock` and every `Cargo.lock`. Target keys also include the runner image name (`ImageOS`, not its weekly version), `rustc -vV` and `/etc/os-release`. Steps that save restore only their exact key. Restore-only steps fall back to the newest cache with the same prefix.
 
 ### Verification policy
 
