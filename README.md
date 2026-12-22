@@ -33,7 +33,7 @@ akros doctor --format json
 akros plan --format json
 ```
 
-Review the generated tasks against your build outputs and tests. Commit the lock and the generated configuration. The generated CI runs a source check on pull request updates. Request full validation by marking a draft ready or adding the `full-validation` label for the current revision. Require the full Test job before merging. Main runs the full suite.
+Review the generated tasks against your build outputs and tests. Commit the lock and the generated configuration. The generated CI runs a source check on pull request updates. Request full validation by marking a draft ready or adding the `full-validation` label for the current revision. Require the full Test job before merging. Main runs the full suite. The generated merge workflow starts no job for a CI run that concluded skipped, so draft pull request updates allocate no runner.
 
 For a single component, omit the path in the CLI. Use `path = "."` in `akros.toml`. The following example adds an explicit database ingredient.
 
@@ -121,6 +121,7 @@ Findings include a rule, file and line, and a fix. Run `akros check --explain <r
 | C-DOC | Error | v0.0.5 |
 | C-PARSE | Error | v0.0.26 |
 | C-DISPATCH, C-DEPS-PATHS, C-MISE-VERSION, C-TASK-SHAPE, C-MERGE-CHECKS | Warning | v0.0.26 |
+| C-MERGE-SKIPPED | Warning | Next release |
 
 Use `[[check.allow]]` with the exemptible rule, repository-relative path, and reason. A `job` or `task` field narrows a workflow or Mise exemption. For an intentionally unmanaged vendor or fixture lockfile, give `C-DEPS-PATHS` an explicit file or directory exemption. Invalid workflow YAML, write access in pull request jobs, and Mise task auto-installation are enforced regardless of exemptions.
 
@@ -206,6 +207,22 @@ The workflow report groups CI variants by recipe and shows ingredients, trigger 
 The dependency report compares direct Cargo, npm and Mise declarations, including inherited Cargo workspace requirements. Use the reported manifest hashes to identify changed inputs. A candidate indicates a possible common version. Check registry availability, lockfiles and tests before adoption. Unsupported selectors require review. The report leaves files unchanged. Differences are findings. Input diagnostics cause a nonzero exit.
 
 For dependency validation, the pinned composite action accepts `task: prepare-merge`. Give the step the reviewed `AKROS_BASE` and `AKROS_HEAD` environment variables. Set `AKROS_PR` for numeric PR validation and `AKROS_MERGE_BASE_DATE=true` for a consistent timestamp across jobs. The action checks the bot dispatch and current main revision and returns the resulting `tree` output. Keep the final tree and clean-worktree checks after the test steps.
+
+In `task: setup`, the `cache` input selects caches by name, separated by any whitespace.
+
+- `cargo` keeps Cargo downloads.
+- `cargo-target` keeps the Rust target directory. The action asks `cargo metadata` for the directory, which honours `.cargo/config.toml`. If Cargo or `jq` cannot answer, the action logs a warning that names the fallback, which is `CARGO_TARGET_DIR` or else `target`. The workspace must be at the repository root, and steps that use another `working-directory` are not covered. If the target directory contains glob characters, `!` or `~`, or is a symbolic link, the step fails the job with exit code 65. It sets `CARGO_INCREMENTAL=0` unless that is already set.
+- `tools` keeps the installed Mise tools.
+
+The action uses these caches only in jobs defined in the repository's own `.github/workflows/ci.yml`. Reusable workflows get none.
+
+Trusted runs of `main` code save: a push to `main`, or a dispatch on `main` with an empty `head` input. Pull request, merge queue and dependency-validation dispatch runs only restore. Other workflows, including releases, get no cache.
+
+The action identifies the workflow from `job.workflow_ref`. GitHub does not document that context for composite actions, and GitHub Enterprise Server lacks it. When it is empty, the action uses `github.workflow_ref` instead. This happens on GitHub Enterprise Server, or if composite actions turn out not to see the context. That reference names the caller, so a reusable workflow called from `ci.yml` then gets `write` or `read` like its caller. When any cache is selected, the step logs which reference it used and the resulting mode, so the run shows whether that limit applies.
+
+These rules govern only the action's own steps. GitHub's cache scopes and the workflow's or job's `cache-mode` are the security boundary. Any job on `main` that may write caches can replace what later runs restore. Give only the push to `main` write access, and keep `cache-mode: read` for every other job.
+
+Keys include the runner OS and architecture, `mise.lock` and every `Cargo.lock`. Target keys also include the runner image name (`ImageOS`, not its weekly version), `rustc -vV` and `/etc/os-release`. Steps that save restore only their exact key. Restore-only steps fall back to the newest cache with the same prefix.
 
 ### Verification policy
 
