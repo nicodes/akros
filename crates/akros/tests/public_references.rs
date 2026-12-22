@@ -37,13 +37,7 @@ const PUBLIC: &[&str] = &[
 #[test]
 fn repository_references_and_commit_identities_meet_the_public_policy() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let repository = "([a-z0-9][a-z0-9-]*/[a-z0-9_.-]+)";
-    let patterns = [
-        format!(r"(?i)(?:api\.github\.com/repos/|github\.com[/:]|\b(?:github|aqua):){repository}"),
-        format!(r#"(?im)^\s*(?:-\s*)?uses:\s*['"]?{repository}(?:/[^@\s]+)?@"#),
-        r"(?i)\b((?:nicodes|aviorstudio|anser-web|astrylogical|bouldergamedev|kiwidating)/[a-z0-9_.-]+)".to_owned(),
-    ]
-    .map(|pattern| Regex::new(&pattern).unwrap());
+    let patterns = reference_patterns();
     let merge_header =
         Regex::new(r"^Merge pull request #[0-9]+ from nicodes/[a-zA-Z0-9_./-]+$").unwrap();
     let private_hashes = env::var("AKROS_PRIVATE_REFERENCE_SHA256").unwrap_or_default();
@@ -116,7 +110,9 @@ fn repository_references_and_commit_identities_meet_the_public_policy() {
         } else {
             &message
         };
-        inspect(&location, prose, &patterns, &private, &mut violations);
+        let verified_dependabot = verified_dependabot(revision, author, committer, parents, || {
+            github_commit(revision)
+        });
         let diff = git(
             &root,
             &[
@@ -129,26 +125,21 @@ fn repository_references_and_commit_identities_meet_the_public_policy() {
                 revision,
             ],
         );
-        for line in diff.split(|byte| *byte == b'\n') {
-            if line.starts_with(b"+") && !line.starts_with(b"+++") {
-                inspect(
-                    &format!("{revision} additions"),
-                    &line[1..],
-                    &patterns,
-                    &private,
-                    &mut violations,
-                );
-            }
-        }
+        inspect_commit(
+            revision,
+            prose,
+            &diff,
+            verified_dependabot,
+            &patterns,
+            &private,
+            &mut violations,
+        );
         if revision != HISTORICAL_EXCEPTION {
             let synthetic_pull_merge = head.trim() == revision
                 && parents == 2
                 && env::var("GITHUB_EVENT_NAME").as_deref() == Ok("pull_request")
                 && author == GITHUB_EMAIL
                 && committer == GITHUB_EMAIL;
-            let verified_dependabot = author == DEPENDABOT_EMAIL
-                && committer == GITHUB_EMAIL
-                && dependabot_signature(revision);
             if !synthetic_pull_merge
                 && !verified_dependabot
                 && (author != OWNER_EMAIL || !matches!(committer, OWNER_EMAIL | GITHUB_EMAIL))
@@ -160,16 +151,91 @@ fn repository_references_and_commit_identities_meet_the_public_policy() {
     assert!(violations.is_empty(), "{}", violations.join("\n"));
 }
 
-fn dependabot_signature(revision: &str) -> bool {
-    let path = format!("repos/nicodes/akros/commits/{revision}");
-    Gh.request("GET", &path, None).is_ok_and(|response| {
-        response["sha"] == revision
-            && response["author"]["login"] == "dependabot[bot]"
-            && response["committer"]["login"] == "web-flow"
-            && response["commit"]["committer"]["email"] == GITHUB_EMAIL
-            && response["commit"]["verification"]["verified"] == true
-            && response["commit"]["verification"]["reason"] == "valid"
-    })
+fn reference_patterns() -> [Regex; 3] {
+    let repository = "([a-z0-9][a-z0-9-]*/[a-z0-9_.-]+)";
+    [
+        format!(r"(?i)(?:api\.github\.com/repos/|github\.com[/:]|\b(?:github|aqua):){repository}"),
+        format!(r#"(?im)^\s*(?:-\s*)?uses:\s*['"]?{repository}(?:/[^@\s]+)?@"#),
+        r"(?i)\b((?:nicodes|aviorstudio|anser-web|astrylogical|bouldergamedev|kiwidating)/[a-z0-9_.-]+)".to_owned(),
+    ]
+    .map(|pattern| Regex::new(&pattern).unwrap())
+}
+
+/// Checks one commit's message prose and added lines. Dependabot's message links the upstream
+/// project, so a verified Dependabot commit skips only the allowlist on that prose. Private
+/// identifiers are still rejected there, and every added line is checked.
+///
+/// Residual: whoever squash-merges a Dependabot pull request can edit the squash message, and the
+/// messages of any commits a person added to that branch are folded into it. That text is exempt
+/// from the allowlist on main, so a reference outside the allowlist there goes undetected. The
+/// private identifier check still applies to it.
+fn inspect_commit(
+    revision: &str,
+    prose: &[u8],
+    diff: &[u8],
+    verified_dependabot: bool,
+    patterns: &[Regex],
+    private: &BTreeSet<&str>,
+    violations: &mut Vec<String>,
+) {
+    let message_patterns = if verified_dependabot { &[] } else { patterns };
+    let location = format!("{revision} message");
+    inspect(&location, prose, message_patterns, private, violations);
+    for line in diff.split(|byte| *byte == b'\n') {
+        if line.starts_with(b"+") && !line.starts_with(b"+++") {
+            inspect(
+                &format!("{revision} additions"),
+                &line[1..],
+                patterns,
+                private,
+                violations,
+            );
+        }
+    }
+}
+
+/// Decides whether a commit is Dependabot's own, from local facts and the GitHub commit API
+/// response (None when the lookup failed, which fails closed). The lookup runs only once the local
+/// facts match.
+///
+/// GitHub derives the reported `author.login` and `committer.login` from the same two emails that
+/// are checked locally, so they add no independent evidence. The safety rests on the signature:
+/// verified with reason valid means GitHub itself signed this exact commit carrying Dependabot's
+/// author email. GitHub does that for Dependabot's own commits and for squash merges of a pull
+/// request Dependabot opened. Merge commits are authored by the person merging and are checked as
+/// theirs, while the Dependabot commit they bring in qualifies on its own.
+///
+/// Merge Dependabot pull requests with a squash or a merge commit, never with a rebase merge.
+/// GitHub re-commits rebased commits as the person merging and does not sign them, so they fail
+/// both the message and identity checks on main, and stay in the history every later run reads.
+fn verified_dependabot(
+    revision: &str,
+    author: &str,
+    committer: &str,
+    parents: usize,
+    commit: impl FnOnce() -> Option<Value>,
+) -> bool {
+    parents == 1
+        && author == DEPENDABOT_EMAIL
+        && committer == GITHUB_EMAIL
+        && commit().is_some_and(|response| {
+            response["sha"] == revision
+                && response["author"]["login"] == "dependabot[bot]"
+                && response["committer"]["login"] == "web-flow"
+                && response["commit"]["author"]["email"] == DEPENDABOT_EMAIL
+                && response["commit"]["committer"]["email"] == GITHUB_EMAIL
+                && response["commit"]["verification"]["verified"] == true
+                && response["commit"]["verification"]["reason"] == "valid"
+        })
+}
+
+fn github_commit(revision: &str) -> Option<Value> {
+    Gh.request(
+        "GET",
+        &format!("repos/nicodes/akros/commits/{revision}"),
+        None,
+    )
+    .ok()
 }
 
 fn inspect(
@@ -221,3 +287,160 @@ fn git(root: &Path, args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 use akros_merge::{Gh, GitHub};
+use serde_json::{Value, json};
+
+mod commit_policy {
+    use super::*;
+
+    const REVISION: &str = "0000000000000000000000000000000000000001";
+
+    fn upstream(path: &str) -> String {
+        // Built at run time so this source file holds no reference outside the allowlist.
+        format!("https://github.com/{}/{path}", "example-org")
+    }
+
+    fn violations(prose: &str, diff: &str, verified_dependabot: bool) -> Vec<String> {
+        let secret = sha256::digest(b"quokkaharbor".as_slice());
+        let private = BTreeSet::from([secret.as_str()]);
+        let mut violations = Vec::new();
+        inspect_commit(
+            REVISION,
+            prose.as_bytes(),
+            diff.as_bytes(),
+            verified_dependabot,
+            &reference_patterns(),
+            &private,
+            &mut violations,
+        );
+        violations
+    }
+
+    fn dependabot_message() -> String {
+        format!(
+            "Bump example-crate from 1.0.0 to 1.0.1\n\nBumps [example-crate]({}).\n- [Release notes]({})\n- [Commits]({})\n",
+            upstream("example-crate"),
+            upstream("example-crate/releases"),
+            upstream("example-crate/compare/v1.0.0...v1.0.1"),
+        )
+    }
+
+    const LOCK_DIFF: &str = "+++ b/Cargo.lock\n+version = \"1.0.1\"\n";
+
+    #[test]
+    fn verified_dependabot_message_may_link_upstream() {
+        assert_eq!(
+            violations(&dependabot_message(), LOCK_DIFF, true),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn unverified_message_with_upstream_links_fails() {
+        assert_eq!(
+            violations(&dependabot_message(), LOCK_DIFF, false),
+            [format!(
+                "{REVISION} message contains a repository reference outside the public allowlist"
+            )]
+        );
+    }
+
+    #[test]
+    fn verified_dependabot_message_with_private_identifier_fails() {
+        let prose = format!("{}\nSee quokkaharbor.\n", dependabot_message());
+        assert_eq!(
+            violations(&prose, LOCK_DIFF, true),
+            [format!("{REVISION} message contains a private identifier")]
+        );
+    }
+
+    #[test]
+    fn verified_dependabot_additions_are_still_checked() {
+        let diff = format!(
+            "{LOCK_DIFF}+source = \"git+{}\"\n",
+            upstream("example-crate")
+        );
+        assert_eq!(
+            violations(&dependabot_message(), &diff, true),
+            [format!(
+                "{REVISION} additions contains a repository reference outside the public allowlist"
+            )]
+        );
+    }
+}
+
+mod dependabot_identity {
+    use super::*;
+
+    const REVISION: &str = "0000000000000000000000000000000000000002";
+
+    fn signed() -> Value {
+        json!({
+            "sha": REVISION,
+            "author": {"login": "dependabot[bot]"},
+            "committer": {"login": "web-flow"},
+            "commit": {
+                "author": {"email": DEPENDABOT_EMAIL},
+                "committer": {"email": GITHUB_EMAIL},
+                "verification": {"verified": true, "reason": "valid"},
+            },
+        })
+    }
+
+    fn decide(author: &str, committer: &str, parents: usize, response: Option<Value>) -> bool {
+        verified_dependabot(REVISION, author, committer, parents, || response)
+    }
+
+    #[test]
+    fn signed_dependabot_commit_is_verified() {
+        assert!(decide(DEPENDABOT_EMAIL, GITHUB_EMAIL, 1, Some(signed())));
+    }
+
+    #[test]
+    fn local_facts_must_match_before_the_lookup() {
+        let unreachable = || -> Option<Value> { panic!("looked up a commit that cannot qualify") };
+        for (author, committer, parents) in [
+            (DEPENDABOT_EMAIL, GITHUB_EMAIL, 0),
+            (DEPENDABOT_EMAIL, GITHUB_EMAIL, 2),
+            (OWNER_EMAIL, GITHUB_EMAIL, 1),
+            (DEPENDABOT_EMAIL, OWNER_EMAIL, 1),
+            (DEPENDABOT_EMAIL, DEPENDABOT_EMAIL, 1),
+        ] {
+            assert!(
+                !verified_dependabot(REVISION, author, committer, parents, unreachable),
+                "{author} {committer} {parents}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_lookup_fails_closed() {
+        assert!(!decide(DEPENDABOT_EMAIL, GITHUB_EMAIL, 1, None));
+    }
+
+    #[test]
+    fn every_response_field_is_required() {
+        for (pointer, value) in [
+            ("/sha", json!("0000000000000000000000000000000000000003")),
+            ("/author/login", json!("nicodes")),
+            ("/committer/login", json!("nicodes")),
+            ("/commit/author/email", json!(OWNER_EMAIL)),
+            ("/commit/committer/email", json!(OWNER_EMAIL)),
+            ("/commit/verification/verified", json!(false)),
+            ("/commit/verification/reason", json!("unsigned")),
+            ("/commit/verification/reason", json!("unknown_key")),
+        ] {
+            let mut response = signed();
+            *response.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                !decide(DEPENDABOT_EMAIL, GITHUB_EMAIL, 1, Some(response)),
+                "{pointer}"
+            );
+        }
+        let mut response = signed();
+        response["commit"]
+            .as_object_mut()
+            .unwrap()
+            .remove("verification");
+        assert!(!decide(DEPENDABOT_EMAIL, GITHUB_EMAIL, 1, Some(response)));
+    }
+}
