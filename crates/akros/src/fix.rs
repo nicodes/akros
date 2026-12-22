@@ -10,7 +10,10 @@ Set the komizo-ref input of each job that delegates to a pinned Komizo workflow
 to the commit that job's uses pin names, which is the commit the workflow runs.
 A komizo-ref deliberately set to another commit is moved back to the pin. Only
 the values akros check compares change, and every other byte of the file is
-kept. Only ci.yml, release.yml, deploy.yml, ops.yml, merge.yml and
+kept. A value is changed only when written as komizo-ref: <value> on its own
+line in the job's block with: mapping, plain or quoted, with an optional
+comment; any other form is refused with its line, to be set by hand. At most
+32 values change in one file. Only ci.yml, release.yml, deploy.yml, ops.yml, merge.yml and
 preview.yml are read, and only they can cause a refusal. Checkouts of the
 Komizo repository are never edited; one at another commit is listed as a
 notice, as is a temporary file left by an interrupted run. Each file is

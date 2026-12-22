@@ -2,9 +2,12 @@
 //! Dependabot updates only the `uses` pin, so the duplicated input falls behind until it is
 //! rewritten. The command edits exactly the values that `akros check` compares and nothing else.
 //!
-//! Planning parses a workflow once, finds candidate spans in the text, and confirms them with a
-//! bounded number of further parses, so its cost grows with the file, not with the number of
-//! jobs or repeated values.
+//! It edits only a value written in one canonical form: `komizo-ref: <value>` on its own line in
+//! the job's block `with:` mapping, with optional quotes and an optional trailing comment. Any
+//! other form is refused with the line and the reason, for the author to set by hand. Each edit
+//! is proven by parsing: replacing that value alone changes exactly its job's input, and the
+//! whole edited file parses to exactly the planned values. Planning parses a file at most
+//! `MAX_TARGETS + 2` times and reads each job's lines a fixed number of times.
 
 use crate::workflow::{CallFault, KomizoCall, OWNED_WORKFLOWS, is_commit_sha, komizo_call};
 use akros_config::parse_yaml;
@@ -22,8 +25,9 @@ const PROVIDER_REPOSITORY: &str = "nicodes/komizo";
 const MAX_BYTES: u64 = 1024 * 1024;
 /// The most workflow bytes `akros check` plans to decide whether to name the fix command.
 pub(crate) const HINT_BUDGET_BYTES: u64 = 256 * 1024;
-/// The most candidate positions confirmed one by one in a file. Beyond this a value is refused.
-pub const MAX_CANDIDATES: usize = 64;
+/// The most values changed in one file. Each is proven by one parse, so beyond this the file is
+/// refused and the values are set by hand.
+pub const MAX_TARGETS: usize = 32;
 const TEMPORARY_MARK: &str = ".akros-fix-";
 
 thread_local! {
@@ -435,23 +439,78 @@ fn plan_source(path: &str, source: &str) -> FilePlan {
     if !plan.refusals.is_empty() || targets.is_empty() {
         return plan;
     }
+    if targets.len() > MAX_TARGETS {
+        plan.refusals.push(refusal(
+            targets[MAX_TARGETS].uses_line,
+            format!(
+                "This workflow has {} stale komizo-ref values, more than the {MAX_TARGETS} akros fix delivery-refs changes in one file. Set them to {pin} by hand",
+                targets.len()
+            ),
+        ));
+        return plan;
+    }
+    let mut spans = Vec::new();
+    for target in &targets {
+        match canonical_span(&index, target) {
+            Ok(span) => spans.push((span, target)),
+            Err((line, reason)) => plan.refusals.push(refusal(
+                line,
+                format!(
+                    "Line {line} {reason}, so akros fix delivery-refs does not change komizo-ref in job {}. Set it to {pin} by hand",
+                    target.job
+                ),
+            )),
+        }
+    }
+    if !plan.refusals.is_empty() {
+        return plan;
+    }
+    // Prove each span on its own: replacing it alone must change exactly its target's value.
+    for &((span, line), target) in &spans {
+        let alone = splice(source, &[span], &pin);
+        let proven = parse(path, &alone).is_ok_and(|after| {
+            let mut changed = Vec::new();
+            differences(&document, &after, &mut String::new(), &mut changed);
+            changed == [target.pointer.as_str()]
+                && after.pointer(&target.pointer) == Some(&Value::String(pin.clone()))
+        });
+        if !proven {
+            plan.refusals.push(refusal(
+                line,
+                format!(
+                    "Changing line {line} would not change only komizo-ref in job {}. Set it to {pin} by hand",
+                    target.job
+                ),
+            ));
+        }
+    }
+    if !plan.refusals.is_empty() {
+        return plan;
+    }
+    spans.sort_by_key(|(span, _)| *span);
+    let bounds: Vec<_> = spans.iter().map(|((span, _), _)| *span).collect();
+    let rewritten = splice(source, &bounds, &pin);
+    // Confirm the whole edit independently: the new text parses to exactly the planned values,
+    // and every byte outside the replaced values is unchanged.
     let mut expected = document.clone();
     for target in &targets {
         if let Some(value) = expected.pointer_mut(&target.pointer) {
             *value = Value::String(pin.clone());
         }
     }
-    let located = match locate(path, source, &index, &document, &expected, &targets, &pin) {
-        Ok(located) => located,
-        Err(refusals) => {
-            plan.refusals.extend(refusals);
-            return plan;
-        }
-    };
-    for ((start, _), target) in &located {
+    let confirmed = same_outside(source, &rewritten, &bounds, pin.len())
+        && parse(path, &rewritten).is_ok_and(|after| after == expected);
+    if !confirmed {
+        plan.refusals.push(refusal(
+            spans[0].0.1,
+            format!("The edited workflow would not parse to the planned values. Set komizo-ref to {pin} by hand"),
+        ));
+        return plan;
+    }
+    for ((_, line), target) in &spans {
         plan.changes.push(Change {
             path: path.to_owned(),
-            line: line_of(source, *start),
+            line: *line,
             job: target.job.clone(),
             key: "komizo-ref",
             from: target.from.clone(),
@@ -459,145 +518,207 @@ fn plan_source(path: &str, source: &str) -> FilePlan {
             uses_line: target.uses_line,
         });
     }
-    let spans: Vec<_> = located.iter().map(|(span, _)| *span).collect();
-    plan.rewritten = Some(splice(source, &spans, &pin));
+    plan.rewritten = Some(rewritten);
     plan
 }
 
-/// Each target with the byte span of its value in the text.
-type Located<'t> = Vec<((usize, usize), &'t Target)>;
+/// The byte range of a value in the text and its one-based line.
+type Span = ((usize, usize), usize);
 
-/// Find the one span of each target's value in the text, so that replacing all of them yields
-/// exactly `expected` and changes no byte outside them.
-///
-/// First, if each value occurs outside comments exactly once inside each target's job and
-/// nowhere else, one parse of the edited text confirms the whole set. Otherwise each candidate
-/// is confirmed alone with one parse, up to [`MAX_CANDIDATES`] per file, and a candidate counts
-/// only if it changes exactly one target value and nothing else.
-fn locate<'t>(
-    path: &str,
-    source: &str,
-    index: &JobIndex,
-    document: &Value,
-    expected: &Value,
-    targets: &'t [Target],
-    pin: &str,
-) -> Result<Located<'t>, Vec<Refusal>> {
-    let mut by_value: BTreeMap<&str, Vec<&Target>> = BTreeMap::new();
-    for target in targets {
-        by_value.entry(&target.from).or_default().push(target);
-    }
-    let candidates: BTreeMap<&str, Vec<(usize, usize)>> = by_value
-        .keys()
-        .map(|from| (*from, index.candidates(from)))
-        .collect();
-    let confirm = |located: &mut Located<'t>| {
-        located.sort_by_key(|((start, _), _)| *start);
-        let spans: Vec<_> = located.iter().map(|(span, _)| *span).collect();
-        !located.windows(2).any(|pair| pair[0].0.1 > pair[1].0.0) && {
-            let rewritten = splice(source, &spans, pin);
-            same_outside(source, &rewritten, &spans, pin.len())
-                && parse(path, &rewritten).ok().as_ref() == Some(expected)
-        }
+/// The byte span of a target's value, when the job writes it in the one form this command edits:
+/// a block `jobs:` mapping, the job's own block `with:` mapping, and on its own line
+/// `komizo-ref: <value>` with optional matching quotes and an optional trailing comment.
+/// Anything else is refused with the line and the reason, because the author should set it.
+fn canonical_span(index: &JobIndex, target: &Target) -> Result<Span, (usize, String)> {
+    let Some(jobs) = index.jobs_line else {
+        return Err((
+            1,
+            "does not start a block jobs: mapping that this command can read".to_owned(),
+        ));
     };
-    let mut located = Vec::new();
-    let quick = by_value.iter().all(|(from, group)| {
-        let found = &candidates[from];
-        found.len() == group.len()
-            && group.iter().all(|target| {
-                let inside: Vec<_> = found
-                    .iter()
-                    .filter(|(start, _)| index.job_contains(&target.job, *start))
-                    .collect();
-                if let [span] = inside[..] {
-                    located.push((*span, *target));
-                    true
-                } else {
-                    false
-                }
-            })
-    });
-    if quick && confirm(&mut located) {
-        return Ok(located);
+    if !bare_key(index.lines[jobs].trim_start_matches('\u{feff}'), "jobs") {
+        return Err((jobs + 1, describe(&index.lines[jobs], false)));
     }
-    let refusal = |target: &Target, message: String| Refusal {
-        path: path.to_owned(),
-        line: index.key_line(&target.job, "komizo-ref"),
-        message,
-    };
-    let total: usize = candidates.values().map(Vec::len).sum();
-    if total > MAX_CANDIDATES {
-        let (from, group) = by_value
-            .iter()
-            .max_by_key(|(from, _)| candidates[*from].len())
-            .expect("at least one target");
-        return Err(vec![refusal(
-            group[0],
+    let Some(&(start, end)) = index.jobs.get(&target.job) else {
+        return Err((
+            jobs + 1,
             format!(
-                "The value {from} of komizo-ref in job {} appears at {} places in the file's text, more than the {MAX_CANDIDATES} this command examines. Set it to {pin} by hand",
-                group[0].job,
-                candidates[from].len()
+                "does not give job {} a line of its own under jobs:",
+                target.job
             ),
-        )]);
+        ));
+    };
+    let job_line = index.lines[start].trim_start_matches(' ');
+    if !key_rest(job_line).is_some_and(|(_, rest)| nothing_but_comment(rest)) {
+        return Err((start + 1, describe(job_line, false)));
     }
-    let pointers: BTreeMap<&str, &Target> = targets
-        .iter()
-        .map(|target| (target.pointer.as_str(), target))
+    let with = child_lines(index, start, end).find(|&number| {
+        key_rest(index.lines[number].trim_start()).is_some_and(|(key, _)| key == "with")
+    });
+    let Some(with) = with else {
+        let culprit = child_lines(index, start, end).find(|&number| {
+            let code = index.lines[number].trim_start_matches(' ');
+            code.starts_with(['\t', '&', '*', '!', '{', '[']) || code.starts_with("<<")
+        });
+        return Err(match culprit {
+            Some(number) => (number + 1, describe(&index.lines[number], false)),
+            None => (
+                start + 1,
+                "has no with: block of its own for this job".to_owned(),
+            ),
+        });
+    };
+    if !bare_key(&index.lines[with], "with") {
+        return Err((with + 1, describe(&index.lines[with], false)));
+    }
+    let block_end = (with + 1..end)
+        .find(|&number| {
+            meaningful(&index.lines[number])
+                && indent(&index.lines[number]) <= indent(&index.lines[with])
+        })
+        .unwrap_or(end);
+    if let Some(number) = child_lines(index, with, block_end).find(|&number| {
+        let code = index.lines[number].trim_start_matches(' ');
+        code.starts_with(['\t', '&', '*', '!', '{', '[']) || code.starts_with("<<")
+    }) {
+        return Err((number + 1, describe(&index.lines[number], false)));
+    }
+    let references: Vec<_> = child_lines(index, with, block_end)
+        .filter(|&number| {
+            key_rest(index.lines[number].trim_start_matches(' '))
+                .is_some_and(|(key, _)| key == "komizo-ref")
+        })
         .collect();
-    let mut matches: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
-    for (from, spans) in &candidates {
-        for &span in spans {
-            let text = splice(source, &[span], pin);
-            let Ok(parsed) = parse(path, &text) else {
-                continue;
-            };
-            let mut changed = Vec::new();
-            differences(document, &parsed, &mut String::new(), &mut changed);
-            if let [pointer] = &changed[..]
-                && let Some(target) = pointers.get(pointer.as_str())
-                && target.from == *from
-                && parsed.pointer(pointer).and_then(Value::as_str) == Some(pin)
-            {
-                matches.entry(&target.pointer).or_default().push(span);
-            }
-        }
-    }
-    let mut refusals = Vec::new();
-    located.clear();
-    for target in targets {
-        match matches.get(target.pointer.as_str()).map(Vec::as_slice) {
-            Some([span]) => located.push((*span, target)),
-            Some(found) if found.len() > 1 => refusals.push(refusal(
-                target,
-                format!(
-                    "Found komizo-ref of job {} at {} places in the file's text. Set it to {pin} by hand",
-                    target.job,
-                    found.len()
-                ),
-            )),
-            _ => refusals.push(refusal(
-                target,
-                format!(
-                    "Could not locate the value of komizo-ref in job {} in the file's text. Set it to {pin} by hand",
-                    target.job
-                ),
-            )),
-        }
-    }
-    if !refusals.is_empty() {
-        return Err(refusals);
-    }
-    if confirm(&mut located) {
-        Ok(located)
-    } else {
-        Err(vec![Refusal {
-            path: path.to_owned(),
-            line: 1,
-            message: format!(
-                "Could not rewrite komizo-ref without changing other text. Set it to {pin} by hand"
+    let [number] = references[..] else {
+        return Err(match references[..] {
+            [first, second, ..] => (
+                second + 1,
+                format!("repeats komizo-ref, first set at line {}", first + 1),
             ),
-        }])
+            _ => (
+                with + 1,
+                "starts a with: block that has no komizo-ref line".to_owned(),
+            ),
+        });
+    };
+    let line = &index.lines[number];
+    let Some((from, to)) = reference_value(line) else {
+        return Err((number + 1, describe(line, true)));
+    };
+    if line[from..to] != target.from {
+        return Err((
+            number + 1,
+            "writes the value with characters this command does not edit".to_owned(),
+        ));
     }
+    let offset = index.offsets[number];
+    Ok(((offset + from, offset + to), number + 1))
+}
+
+/// The value span of `<spaces>komizo-ref: <value>`, where the value is plain or in matching
+/// quotes, is made of letters, digits, `.`, `_`, `/` and `-`, and is followed only by spaces and
+/// an optional comment. With the span removed nothing else on the line can be a value.
+fn reference_value(line: &str) -> Option<(usize, usize)> {
+    let rest = line.trim_start_matches(' ');
+    let rest = rest.strip_prefix("komizo-ref:")?;
+    let value = rest.trim_start_matches(' ');
+    if value.len() == rest.len() {
+        return None;
+    }
+    let quote = value
+        .chars()
+        .next()
+        .filter(|first| matches!(first, '"' | '\''));
+    let body = &value[quote.map_or(0, char::len_utf8)..];
+    let length = body
+        .find(|character: char| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '/' | '-'))
+        })
+        .unwrap_or(body.len());
+    let mut tail = &body[length..];
+    if let Some(quote) = quote {
+        tail = tail.strip_prefix(quote)?;
+    }
+    let first = body.chars().next()?;
+    if length == 0 || !first.is_ascii_alphanumeric() || !nothing_but_comment(tail) {
+        return None;
+    }
+    let from = line.len() - body.len();
+    Some((from, from + length))
+}
+
+/// Whether `rest` holds only spaces and an optional comment that follows a space.
+fn nothing_but_comment(rest: &str) -> bool {
+    let trimmed = rest.trim_start_matches(' ');
+    trimmed.is_empty() || trimmed.starts_with('#') && trimmed.len() < rest.len()
+}
+
+/// Whether the line is exactly `key:` indented by spaces, with an optional comment.
+fn bare_key(line: &str, key: &str) -> bool {
+    line.trim_start_matches(' ')
+        .strip_prefix(key)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(nothing_but_comment)
+}
+
+/// Why a line is not in the form this command edits. Only the text before a comment is read;
+/// the reason names the first construct found, in the order the reader would fix them.
+fn describe(line: &str, reference: bool) -> String {
+    let code = line
+        .find(" #")
+        .map_or(line, |comment| &line[..comment])
+        .trim_end();
+    let body = code.trim_start_matches(' ');
+    let (key, value) = body.split_once(':').unwrap_or((body, ""));
+    let value = value.trim_start_matches([' ', '\t']);
+    let reason = if code.contains('\t') {
+        "contains a tab"
+    } else if key.starts_with("<<") {
+        "uses a merge key"
+    } else if key.starts_with(['"', '\'']) {
+        "quotes the key"
+    } else if key.starts_with('&') {
+        "puts an anchor on the key"
+    } else if key.starts_with('*') {
+        "uses an alias as the key"
+    } else if key.starts_with(['{', '[']) || value.starts_with(['{', '[']) {
+        "uses a flow-style mapping"
+    } else if value.starts_with('&') {
+        "puts an anchor on the value"
+    } else if value.starts_with('*') {
+        "uses an alias for the value"
+    } else if value.starts_with('!') || key.starts_with('!') {
+        "uses a tag"
+    } else if value.starts_with(['|', '>']) {
+        "uses a block or folded scalar"
+    } else if reference && value.is_empty() {
+        "puts the value on the next line"
+    } else if reference {
+        "is not written as komizo-ref: <value> with a plain or quoted value"
+    } else {
+        "is not a plain key that starts a block mapping"
+    };
+    reason.to_owned()
+}
+
+/// The meaningful lines directly under line `parent`, up to line `end`: those at the indent of
+/// the first meaningful line after it.
+fn child_lines(index: &JobIndex, parent: usize, end: usize) -> impl Iterator<Item = usize> + '_ {
+    let depth = (parent + 1..end)
+        .find(|&number| meaningful(&index.lines[number]))
+        .map(|number| indent(&index.lines[number]));
+    (parent + 1..end).filter(move |&number| {
+        meaningful(&index.lines[number]) && Some(indent(&index.lines[number])) == depth
+    })
+}
+
+fn indent(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+fn meaningful(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    !trimmed.is_empty() && !trimmed.starts_with('#')
 }
 
 /// Collect the JSON pointers where `after` differs from `before`, stopping after two.
@@ -652,6 +773,9 @@ fn notices(
     pin: &str,
 ) {
     for (job_name, job) in jobs {
+        // Steps appear in order, so each search starts after the previous notice's line and the
+        // job's lines are read once in total.
+        let mut cursor = index.jobs.get(job_name).map_or(0, |&(start, _)| start);
         for step in job["steps"].as_array().into_iter().flatten() {
             let checkout = step["uses"]
                 .as_str()
@@ -668,9 +792,13 @@ fn notices(
             if !checkout || !provider || !is_commit_sha(reference) || reference == pin {
                 continue;
             }
-            let line = index
-                .value_line(job_name, reference)
-                .unwrap_or_else(|| index.key_line(job_name, "ref"));
+            let line = match index.value_line(job_name, reference, cursor) {
+                Some(found) => {
+                    cursor = found;
+                    found
+                }
+                None => index.key_line(job_name, "ref"),
+            };
             plan.notices.push(Notice {
                 path: path.to_owned(),
                 line,
@@ -700,76 +828,18 @@ fn same_outside(source: &str, rewritten: &str, spans: &[(usize, usize)], width: 
     source.get(original..) == rewritten.get(shifted..)
 }
 
-fn line_of(source: &str, offset: usize) -> usize {
-    source[..offset].matches('\n').count() + 1
-}
-
 fn escape(token: &str) -> String {
     token.replace('~', "~0").replace('/', "~1")
 }
 
-/// Find the next `key:` at or after `cursor`, returning the byte offset just past its colon.
-fn find_key(code: &str, mut cursor: usize, key: &str) -> Option<usize> {
-    while let Some(offset) = code[cursor..].find(key) {
-        let start = cursor + offset;
-        cursor = start + key.len();
-        let before = code[..start].chars().next_back();
-        let quoted = matches!(before, Some('"' | '\''))
-            && code[cursor..].starts_with(before.unwrap_or_default());
-        if quoted {
-            cursor += 1;
-        }
-        let boundary_at = if quoted { start - 1 } else { start };
-        let boundary = code[..boundary_at]
-            .chars()
-            .next_back()
-            .is_none_or(|before| before.is_whitespace() || matches!(before, '{' | ','));
-        if boundary
-            && let Some(after_colon) = code[cursor..]
-                .trim_start_matches([' ', '\t'])
-                .strip_prefix(':')
-        {
-            return Some(code.len() - after_colon.len());
-        }
-    }
-    None
-}
-
-/// The byte offset where a line's comment begins, or its length when it has none. A quote opens
-/// a quoted scalar only where a value starts, so a quote inside a plain scalar such as
-/// `echo "x # note` does not hide the comment that follows it.
-pub(crate) fn comment_start(line: &str) -> usize {
-    let mut quote = None;
-    let mut value_start = true;
-    let mut previous: Option<char> = None;
-    for (index, character) in line.char_indices() {
-        match quote {
-            Some(open) => {
-                if character == open {
-                    quote = None;
-                    value_start = false;
-                }
-            }
-            None => match character {
-                '#' if previous.is_none_or(char::is_whitespace) => return index,
-                '\'' | '"' if value_start => quote = Some(character),
-                ':' | ',' | '[' | '{' => value_start = true,
-                '-' if value_start => {}
-                _ if character.is_whitespace() => {}
-                _ => value_start = false,
-            },
-        }
-        previous = Some(character);
-    }
-    line.len()
-}
-
 /// The lines of a workflow and the line range of each top-level job, built in one pass so every
-/// lookup scans only that job's lines.
+/// lookup scans only that job's lines. It only places lines for messages and proposes spans;
+/// every proposed span is proven by parsing before anything is written.
 #[derive(Debug)]
 pub(crate) struct JobIndex {
     lines: Vec<String>,
     offsets: Vec<usize>,
+    jobs_line: Option<usize>,
     jobs: BTreeMap<String, (usize, usize)>,
 }
 
@@ -783,17 +853,13 @@ impl JobIndex {
             position += line.len();
             lines.push(line.trim_end_matches(['\n', '\r']).to_owned());
         }
-        let indent = |line: &str| line.len() - line.trim_start().len();
-        let meaningful = |line: &str| {
-            let trimmed = line.trim_start();
-            !trimmed.is_empty() && !trimmed.starts_with('#')
-        };
         let mut jobs = BTreeMap::new();
-        let start = lines.iter().position(|line| {
-            line.strip_prefix("jobs")
+        let jobs_line = lines.iter().position(|line| {
+            line.trim_start_matches('\u{feff}')
+                .strip_prefix("jobs")
                 .is_some_and(|rest| rest.trim_start().starts_with(':'))
         });
-        if let Some(start) = start {
+        if let Some(start) = jobs_line {
             let depth = lines[start + 1..]
                 .iter()
                 .find(|line| meaningful(line))
@@ -827,71 +893,51 @@ impl JobIndex {
         Self {
             lines,
             offsets,
+            jobs_line,
             jobs,
         }
     }
 
-    /// The one-based line of `key:` inside `job`, else the job's own line, else 1.
+    /// The one-based line where `key:` starts a line inside `job`, else the line that first
+    /// mentions `key:` there, else the job's own line, else 1. It places messages only.
     pub(crate) fn key_line(&self, job: &str, key: &str) -> usize {
         let Some(&(start, end)) = self.jobs.get(job) else {
             return 1;
         };
+        let starts = |line: &str| {
+            let code = line.trim_start().trim_start_matches("- ").trim_start();
+            key_name(code).as_deref() == Some(key)
+        };
+        let mentions = |line: &str| {
+            meaningful(line)
+                && line.match_indices(key).any(|(at, _)| {
+                    let before = line[..at].chars().next_back();
+                    let after = line[at + key.len()..].trim_start_matches(['"', '\'', ' ']);
+                    before.is_none_or(|character| !character.is_alphanumeric() && character != '-')
+                        && after.starts_with(':')
+                })
+        };
         (start + 1..end)
-            .find(|&number| {
-                let line = &self.lines[number];
-                find_key(&line[..comment_start(line)], 0, key).is_some()
-            })
+            .find(|&number| starts(&self.lines[number]))
+            .or_else(|| (start + 1..end).find(|&number| mentions(&self.lines[number])))
             .map_or(start + 1, |number| number + 1)
     }
 
-    /// The one-based line where `value` first appears outside comments inside `job`.
-    fn value_line(&self, job: &str, value: &str) -> Option<usize> {
+    /// The one-based line at or after zero-based line `from` inside `job` that contains `value`
+    /// and is not a comment line.
+    fn value_line(&self, job: &str, value: &str, from: usize) -> Option<usize> {
         let &(start, end) = self.jobs.get(job)?;
-        (start..end)
+        (from.max(start)..end)
             .find(|&number| {
                 let line = &self.lines[number];
-                !occurrences(&line[..comment_start(line)], value).is_empty()
+                meaningful(line) && line.contains(value)
             })
             .map(|number| number + 1)
     }
-
-    /// Whether the byte offset lies inside `job`.
-    fn job_contains(&self, job: &str, offset: usize) -> bool {
-        self.jobs.get(job).is_some_and(|&(start, end)| {
-            offset >= self.offsets[start]
-                && self.offsets.get(end).is_none_or(|limit| offset < *limit)
-        })
-    }
-
-    /// The byte spans of `value` outside comments, not adjacent to a letter or digit.
-    fn candidates(&self, value: &str) -> Vec<(usize, usize)> {
-        let mut spans = Vec::new();
-        for (line, offset) in self.lines.iter().zip(&self.offsets) {
-            for start in occurrences(&line[..comment_start(line)], value) {
-                spans.push((offset + start, offset + start + value.len()));
-            }
-        }
-        spans
-    }
 }
 
-/// The starts of `value` in `code` that are not adjacent to a letter or digit.
-fn occurrences(code: &str, value: &str) -> Vec<usize> {
-    if value.is_empty() {
-        return Vec::new();
-    }
-    let word = |character: Option<char>| character.is_some_and(char::is_alphanumeric);
-    code.match_indices(value)
-        .map(|(start, _)| start)
-        .filter(|&start| {
-            !word(code[..start].chars().next_back())
-                && !word(code[start + value.len()..].chars().next())
-        })
-        .collect()
-}
-
-/// The key of a `key:` mapping line, plain or quoted.
-fn key_name(line: &str) -> Option<String> {
+/// The key of a `key:` mapping line, plain or quoted, and the text after its colon.
+fn key_rest(line: &str) -> Option<(String, &str)> {
     let (name, rest) = match line.chars().next()? {
         quote @ ('"' | '\'') => {
             let close = line[1..].find(quote)? + 1;
@@ -902,10 +948,14 @@ fn key_name(line: &str) -> Option<String> {
             (line[..colon].trim_end(), &line[colon..])
         }
     };
-    rest.trim_start().starts_with(':').then(|| name.to_owned())
+    let rest = rest.trim_start().strip_prefix(':')?;
+    Some((name.to_owned(), rest))
 }
 
-/// The one-based line of `key:` inside job `job`, else the job's own line, else 1.
+fn key_name(line: &str) -> Option<String> {
+    key_rest(line).map(|(name, _)| name)
+}
+
 #[cfg(test)]
 fn key_line(source: &str, job: &str, key: &str) -> usize {
     JobIndex::new(source).key_line(job, key)
@@ -935,16 +985,22 @@ mod tests {
         )
     }
 
-    fn rewritten(source: &str) -> String {
-        let plan = plan_source(PATH, source);
-        assert!(plan.refusals.is_empty(), "{:?}", plan.refusals);
-        plan.rewritten.expect("a rewrite")
+    /// A job's block `with:` holding `komizo-ref: <value>`.
+    fn block(value: &str) -> String {
+        format!("    with:\n      komizo-ref: {value}\n")
     }
 
-    fn refusal(source: &str) -> String {
+    fn refusal(source: &str) -> Refusal {
         let plan = plan_source(PATH, source);
-        assert!(plan.rewritten.is_none());
-        plan.refusals.first().expect("a refusal").message.clone()
+        assert!(plan.rewritten.is_none(), "{source}");
+        assert!(plan.changes.is_empty());
+        plan.refusals.into_iter().next().expect("a refusal")
+    }
+
+    fn parses(run: impl FnOnce()) -> usize {
+        let before = parses_on_this_thread();
+        run();
+        parses_on_this_thread() - before
     }
 
     #[test]
@@ -993,71 +1049,235 @@ mod tests {
     }
 
     #[test]
-    fn never_edits_a_comment_after_an_unbalanced_quote() {
-        let source = format!(
-            "jobs:\n{}    with: {{komizo-ref: {OLD}}}\n  notes:\n    runs-on: ubuntu-24.04\n    steps:\n      \
-             - run: echo \"unbalanced # komizo-ref: {OLD}\n",
-            call("publish", NEW, "")
-        );
-        assert_eq!(
-            comment_start("      - run: echo \"unbalanced # komizo-ref: x"),
-            30
-        );
-        let plan = plan_source(PATH, &source);
-        assert_eq!(plan.changes.len(), 1, "{plan:?}");
-        assert_eq!(
-            plan.rewritten.as_deref(),
-            Some(
-                source
-                    .replacen(
-                        &format!("komizo-ref: {OLD}}}"),
-                        &format!("komizo-ref: {NEW}}}"),
-                        1
-                    )
-                    .as_str()
-            )
-        );
+    fn edits_the_canonical_form_and_nothing_else() {
+        let plain = format!("jobs:\n{}", call("publish", NEW, &block(OLD)));
+        let cases = [
+            plain.clone(),
+            plain.replace(&format!(": {OLD}"), &format!(": '{OLD}'")),
+            plain.replace(&format!(": {OLD}"), &format!(": \"{OLD}\"   ")),
+            plain.replace(
+                &format!(": {OLD}"),
+                &format!(": {OLD}  # was {OLD} # \"{OLD}'"),
+            ),
+            plain.replace('\n', "\r\n"),
+            format!("\u{feff}{plain}"),
+            plain.trim_end().to_owned(),
+            plain
+                .trim_end()
+                .replace(&format!(": {OLD}"), &format!(": '{OLD}' # {OLD}")),
+        ];
+        for source in cases {
+            let mut plan = FilePlan::default();
+            // The initial parse, the proof of the one span, and the whole-file confirmation.
+            assert_eq!(
+                parses(|| plan = plan_source(PATH, &source)),
+                3,
+                "{source:?}"
+            );
+            let at = source.find("komizo-ref: ").unwrap() + "komizo-ref: ".len();
+            let at = at + usize::from(source[at..].starts_with(['\'', '"']));
+            let mut expected = source.clone();
+            expected.replace_range(at..at + OLD.len(), NEW);
+            assert_eq!(
+                plan.rewritten.as_deref(),
+                Some(expected.as_str()),
+                "{source:?}"
+            );
+            assert_eq!(plan.changes.len(), 1);
+            assert_eq!(plan.changes[0].line, 5);
+        }
     }
 
     #[test]
-    fn locates_quoted_keys_and_values_on_the_next_line() {
-        for with in [
-            format!("    with:\n      \"komizo-ref\": {OLD}\n"),
-            format!("    with:\n      komizo-ref:\n        {OLD}\n"),
-            format!("    with: {{'komizo-ref': \"{OLD}\", other: {OLD}x}}\n"),
-        ] {
-            let source = format!("jobs:\n{}", call("publish", NEW, &with));
-            assert_eq!(
-                rewritten(&source),
-                source
-                    .replacen(&format!("{OLD}\n"), &format!("{NEW}\n"), 1)
-                    .replacen(&format!("{OLD}\""), &format!("{NEW}\""), 1)
+    fn edits_two_stale_jobs_and_leaves_lookalikes_untouched() {
+        let source = format!(
+            "env:\n  NOTE: |\n    jobs:\n      a:\n        with:\n          komizo-ref: {OLD}\njobs:\n{}{}  \
+             tools:\n    runs-on: ubuntu-24.04\n    env:\n      komizo-ref: {OLD}\n    steps:\n      \
+             - run: |\n          echo komizo-ref: {OLD}\n          a:\n            with:\n              komizo-ref: {OLD}\n",
+            call("a", NEW, &block(OLD)),
+            call("b", NEW, &block(&format!("\"{OLD}\" # {OLD}"))),
+        );
+        let plan = plan_source(PATH, &source);
+        assert_eq!(
+            plan.changes
+                .iter()
+                .map(|change| (change.job.as_str(), change.line))
+                .collect::<Vec<_>>(),
+            [("a", 11), ("b", 15)]
+        );
+        let expected = source
+            .replacen(
+                &format!("    with:\n      komizo-ref: {OLD}"),
+                &format!("    with:\n      komizo-ref: {NEW}"),
+                1,
+            )
+            .replacen(&format!("\"{OLD}\""), &format!("\"{NEW}\""), 1);
+        assert_eq!(plan.rewritten.as_deref(), Some(expected.as_str()));
+        assert_eq!(expected.matches(OLD).count(), 5);
+    }
+
+    #[test]
+    fn refuses_the_alias_reproductions() {
+        let a = format!(
+            "jobs:\n{}{}",
+            call("a", NEW, &block(&format!("&r {OLD}"))),
+            call(
+                "b",
+                NEW,
+                &format!(
+                    "    with:\n      komizo-ref: *r\n      note: first\n        \"second # {OLD}\n"
+                )
+            ),
+        );
+        let b = a.replace(
+            &format!("      note: first\n        \"second # {OLD}\n"),
+            &format!("      note: &{OLD} hello\n"),
+        );
+        for source in [a, b] {
+            let plan = plan_source(PATH, &source);
+            assert!(
+                plan.rewritten.is_none() && plan.changes.is_empty(),
+                "{plan:?}"
+            );
+            let messages: Vec<_> = plan
+                .refusals
+                .iter()
+                .map(|r| (r.line, r.message.as_str()))
+                .collect();
+            assert_eq!(messages.len(), 2, "{messages:?}");
+            assert_eq!(messages[0].0, 5);
+            assert!(messages[0].1.starts_with("Line 5 puts an anchor on the value, so akros fix delivery-refs does not change komizo-ref in job a. Set it to"), "{messages:?}");
+            assert_eq!(messages[1].0, 9);
+            assert!(
+                messages[1]
+                    .1
+                    .starts_with("Line 9 uses an alias for the value"),
+                "{messages:?}"
             );
         }
     }
 
     #[test]
-    fn refuses_an_alias_with_an_accurate_reason() {
-        let source = format!(
-            "x-pin: &pin {OLD}\njobs:\n{}",
-            call("publish", NEW, "    with:\n      komizo-ref: *pin\n")
-        );
-        assert!(
-            refusal(&source).starts_with("Could not locate the value of komizo-ref in job publish"),
-            "{}",
-            refusal(&source)
-        );
+    fn refuses_each_form_it_does_not_edit() {
+        let job = |with: &str| format!("jobs:\n{}", call("a", NEW, with));
+        let cases = [
+            (
+                job(&block(&format!("&r {OLD}"))),
+                5,
+                "puts an anchor on the value",
+            ),
+            (
+                job(&format!("    with:\n      &k komizo-ref: {OLD}\n")),
+                5,
+                "puts an anchor on the key",
+            ),
+            (
+                format!("x-pin: &pin {OLD}\n{}", job(&block("*pin"))),
+                6,
+                "uses an alias for the value",
+            ),
+            (
+                format!(
+                    "x-key: &k komizo-ref\n{}",
+                    job(&format!("    with:\n      *k : {OLD}\n"))
+                ),
+                6,
+                "uses an alias as the key",
+            ),
+            (
+                job(&format!("    with:\n      komizo-ref:\n        {OLD}\n")),
+                5,
+                "puts the value on the next line",
+            ),
+            (
+                job(&block(&format!("|-\n        {OLD}"))),
+                5,
+                "uses a block or folded scalar",
+            ),
+            (
+                job(&block(&format!(">-\n        {OLD}"))),
+                5,
+                "uses a block or folded scalar",
+            ),
+            (job(&block(&format!("!!str {OLD}"))), 5, "uses a tag"),
+            (
+                job(&format!("    with: {{komizo-ref: {OLD}}}\n")),
+                4,
+                "uses a flow-style mapping",
+            ),
+            (
+                format!(
+                    "jobs: {{a: {{uses: nicodes/komizo/.github/workflows/deploy-packet.yml@{NEW}, with: {{komizo-ref: {OLD}}}}}}}\n"
+                ),
+                1,
+                "uses a flow-style mapping",
+            ),
+            (
+                job(&format!("    with:\n      \"komizo-ref\": {OLD}\n")),
+                5,
+                "quotes the key",
+            ),
+            (
+                job(&format!("    with:\n      'komizo-ref': {OLD}\n")),
+                5,
+                "quotes the key",
+            ),
+            (
+                format!(
+                    "x-with: &w {{komizo-ref: {OLD}}}\n{}",
+                    job("    with:\n      <<: *w\n")
+                ),
+                6,
+                "uses a merge key",
+            ),
+            (
+                job(&format!("    with:\n      komizo-ref:\t{OLD}\n")),
+                5,
+                "contains a tab",
+            ),
+            (
+                job(&format!("    with:\n      komizo-ref: {OLD}\t# note\n")),
+                5,
+                "contains a tab",
+            ),
+            (
+                format!(
+                    "jobs:\n{}  b: *a\n",
+                    call("a", NEW, &block(OLD)).replace("  a:\n", "  a: &a\n")
+                ),
+                2,
+                "puts an anchor on the value",
+            ),
+        ];
+        for (source, line, reason) in cases {
+            let refused = refusal(&source);
+            assert_eq!(
+                (
+                    refused.line,
+                    refused
+                        .message
+                        .starts_with(&format!("Line {line} {reason}, so"))
+                ),
+                (line, true),
+                "{source}\n{}",
+                refused.message
+            );
+            assert!(
+                refused
+                    .message
+                    .ends_with(&format!("Set it to {NEW} by hand"))
+            );
+        }
     }
 
     #[test]
     fn refuses_what_it_cannot_align() {
-        let with = |value: &str| format!("    with: {{komizo-ref: {value}}}\n");
         for (source, message) in [
             (
                 format!(
                     "jobs:\n{}{}",
-                    call("a", NEW, &with(NEW)),
-                    call("b", OLD, &with(OLD))
+                    call("a", NEW, &block(NEW)),
+                    call("b", OLD, &block(OLD))
                 ),
                 "more than one Komizo commit",
             ),
@@ -1066,43 +1286,53 @@ mod tests {
                 "passes no komizo-ref",
             ),
             (
-                format!("jobs:\n{}", call("a", NEW, &with("'${{ inputs.ref }}'"))),
+                format!("jobs:\n{}", call("a", NEW, &block("'${{ inputs.ref }}'"))),
                 "is an expression",
             ),
             (
-                format!("jobs:\n{}", call("a", NEW, &with("12345"))),
+                format!("jobs:\n{}", call("a", NEW, &block("12345"))),
                 "not a string",
             ),
             (
-                format!("jobs:\n{}", call("a", NEW, &with("null"))),
+                format!("jobs:\n{}", call("a", NEW, &block("null"))),
                 "not a string",
             ),
             (
-                format!("jobs:\n{}", call("a", "main", &with(OLD))),
+                format!("jobs:\n{}", call("a", "main", &block(OLD))),
                 "to a full commit SHA",
             ),
             (
                 format!(
                     "jobs:\n{}",
-                    call("a", NEW, &with(OLD)).replace("nicodes/komizo", "Nicodes/Komizo")
+                    call("a", NEW, &block(OLD)).replace("nicodes/komizo", "Nicodes/Komizo")
                 ),
                 "Akros matches the provider path exactly",
             ),
+            (
+                format!("jobs:\n{}", call("a", NEW, &block("\"v1\\x2e0\""))),
+                "is not written as komizo-ref: <value>",
+            ),
+            (
+                format!(
+                    "jobs:\n{}{}",
+                    call("a", NEW, &block(OLD)),
+                    call("a", NEW, &block(OLD)).replace("  a:", "  'a':")
+                ),
+                "Correct the workflow YAML first",
+            ),
         ] {
+            let refused = refusal(&source);
             assert!(
-                refusal(&source).contains(message),
+                refused.message.contains(message),
                 "{message}: {}",
-                refusal(&source)
+                refused.message
             );
         }
     }
 
     #[test]
     fn ignores_files_and_jobs_the_check_does_not_compare() {
-        let source = format!(
-            "jobs:\n{}",
-            call("a", NEW, &format!("    with: {{komizo-ref: {OLD}}}\n"))
-        );
+        let source = format!("jobs:\n{}", call("a", NEW, &block(OLD)));
         let other = plan_source(".github/workflows/extra.yml", &source);
         assert!(other.rewritten.is_none() && other.refusals.is_empty());
         let misplaced = source.replace("deploy-packet.yml", "operations-packet.yml");
@@ -1117,26 +1347,20 @@ mod tests {
             source.push_str(&call(
                 &format!("job{job}"),
                 NEW,
-                &format!("    with:\n      komizo-ref: {OLD} # stale since {OLD}\n"),
+                &block(&format!("{OLD} # stale since {OLD}")),
             ));
         }
         source
     }
 
-    fn parses(run: impl FnOnce()) -> usize {
-        let before = parses_on_this_thread();
-        run();
-        parses_on_this_thread() - before
-    }
-
     #[test]
-    fn planning_many_stale_jobs_takes_two_parses() {
-        for (jobs, comments) in [(1, 0), (40, 0), (40, 2000)] {
+    fn parses_once_per_target_and_caps_the_targets() {
+        for (jobs, comments) in [(1, 0), (MAX_TARGETS, 0), (MAX_TARGETS, 2000)] {
             let source = stale_jobs(jobs, comments);
             let mut plan = FilePlan::default();
             assert_eq!(
                 parses(|| plan = plan_source(PATH, &source)),
-                2,
+                jobs + 2,
                 "{jobs} jobs"
             );
             assert_eq!(plan.changes.len(), jobs);
@@ -1153,47 +1377,14 @@ mod tests {
                 )
             );
         }
-    }
-
-    #[test]
-    fn confirms_candidates_one_by_one_within_a_fixed_budget() {
-        let elsewhere = format!(
-            "jobs:\n{}  other:\n    runs-on: ubuntu-24.04\n    env: {{OLD_PIN: {OLD}}}\n    steps: [{{run: echo}}]\n",
-            call(
-                "publish",
-                NEW,
-                &format!("    with: {{komizo-ref: {OLD}}}\n")
-            )
-        );
+        let source = stale_jobs(MAX_TARGETS + 1, 0);
         let mut plan = FilePlan::default();
-        // The value occurs twice, so the quick path does not apply: the initial parse, one
-        // per candidate, and the final confirmation.
-        assert_eq!(parses(|| plan = plan_source(PATH, &elsewhere)), 4);
-        assert_eq!(
-            plan.rewritten.as_deref(),
-            Some(
-                elsewhere
-                    .replacen(
-                        &format!("komizo-ref: {OLD}"),
-                        &format!("komizo-ref: {NEW}"),
-                        1
-                    )
-                    .as_str()
-            )
-        );
-
-        let crowded = format!(
-            "{elsewhere}  more:\n    runs-on: ubuntu-24.04\n    env:\n{}    steps: [{{run: echo}}]\n",
-            (0..MAX_CANDIDATES)
-                .map(|n| format!("      V{n}: {OLD}\n"))
-                .collect::<String>()
-        );
-        let mut plan = FilePlan::default();
-        assert_eq!(parses(|| plan = plan_source(PATH, &crowded)), 1);
+        assert_eq!(parses(|| plan = plan_source(PATH, &source)), 1);
         assert!(plan.rewritten.is_none());
         assert!(
-            plan.refusals[0].message.contains(&format!(
-                "more than the {MAX_CANDIDATES} this command examines"
+            plan.refusals[0].message.starts_with(&format!(
+                "This workflow has {} stale komizo-ref values, more than the {MAX_TARGETS}",
+                MAX_TARGETS + 1
             )),
             "{:?}",
             plan.refusals

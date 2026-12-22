@@ -47,7 +47,7 @@ jobs:
 fn ops(komizo_ref: &str, padding: usize) -> String {
     format!(
         "{}on: {{schedule: [{{cron: '0 0 * * *'}}]}}\npermissions: {{}}\njobs:\n  operate:\n    \
-         uses: nicodes/komizo/.github/workflows/operations-packet.yml@{PINNED}\n    with: {{komizo-ref: {komizo_ref}}}\n",
+         uses: nicodes/komizo/.github/workflows/operations-packet.yml@{PINNED}\n    with:\n      komizo-ref: {komizo_ref}\n",
         "# padding\n".repeat(padding)
     )
 }
@@ -169,6 +169,23 @@ fn fix_delivery_refs_reports_json_changes() {
             "notices": [], "refusals": [], "replaced": [DEPLOY], "not_replaced": [],
         })
     );
+}
+
+#[test]
+fn fix_delivery_refs_refuses_a_form_it_does_not_edit() {
+    let app = app();
+    let root = app.path();
+    let source = deploy(&format!("&pin {STALE}"), STALE).replace('"', "");
+    fs::write(root.join(DEPLOY), &source).unwrap();
+
+    let output = fix(root, &["delivery-refs", "--check"]);
+    assert_eq!(output.status.code(), Some(65), "{output:?}");
+    assert!(stdout(&output).contains(&format!(
+        "refused {DEPLOY}:11: Line 11 puts an anchor on the value, so akros fix delivery-refs does not change komizo-ref in job publish. Set it to {PINNED} by hand"
+    )), "{}", stdout(&output));
+    let output = fix(root, &["delivery-refs"]);
+    assert_eq!(output.status.code(), Some(65), "{output:?}");
+    assert_eq!(read(root, DEPLOY), source);
 }
 
 #[test]
