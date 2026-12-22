@@ -605,6 +605,8 @@ pub enum Rule {
     MergeChecks,
     #[serde(rename = "C-MERGE-SKIPPED")]
     MergeSkipped,
+    #[serde(rename = "C-CACHE-MODE")]
+    CacheMode,
     #[serde(rename = "C-DOC")]
     Documentation,
 }
@@ -637,6 +639,7 @@ impl Rule {
             Self::TaskShape => "C-TASK-SHAPE",
             Self::MergeChecks => "C-MERGE-CHECKS",
             Self::MergeSkipped => "C-MERGE-SKIPPED",
+            Self::CacheMode => "C-CACHE-MODE",
             Self::Documentation => "C-DOC",
         }
     }
@@ -651,6 +654,7 @@ impl Rule {
                 | Self::Images
                 | Self::DependabotPaths
                 | Self::MergeSkipped
+                | Self::CacheMode
         )
     }
 }

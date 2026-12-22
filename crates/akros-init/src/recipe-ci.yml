@@ -51,14 +51,16 @@ jobs:
            github.event.action == 'labeled' && github.event.label.name == 'full-validation') && 'Test' ||
           'Awaiting full validation' }}
     if: >-
+      ${{ !(github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.head == '')) &&
       github.event.pull_request.draft != true &&
       (github.event_name != 'pull_request' || github.event.action == 'ready_for_review' ||
-       github.event.action == 'labeled' && github.event.label.name == 'full-validation')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+      github.event.action == 'labeled' && github.event.label.name == 'full-validation') }}
+    runs-on: &runs-on ubuntu-24.04
+    timeout-minutes: &timeout-minutes 45
     permissions:
       contents: read
-    steps:
+    steps: &steps
       - uses: actions/checkout@v7
         with:
           fetch-depth: ${{ inputs.head != '' && '0' || '2' }}
@@ -98,3 +100,15 @@ jobs:
           set -euo pipefail
           test "$(git show -s --format=%T HEAD)" = "$AKROS_TREE"
           git diff --quiet HEAD --
+
+  test-main:
+    name: Main - Test
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.head == '')
+    runs-on: *runs-on
+    timeout-minutes: *timeout-minutes
+    cache-mode: write
+    permissions:
+      contents: read
+    steps: *steps

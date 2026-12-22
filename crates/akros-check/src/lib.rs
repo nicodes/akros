@@ -8,6 +8,7 @@ mod mise_pypi;
 mod source;
 mod stack;
 mod tasks;
+mod trusted;
 pub use inspection::inspect;
 pub use stack::test_plan;
 mod workflow;
@@ -194,6 +195,10 @@ pub fn explain(id: &str) -> Option<&'static str> {
             "Start merge.yml jobs for a watched workflow_run only when that run did not conclude skipped, so draft pull request updates allocate no runner. Akros recognises github.event.workflow_run.conclusion != 'skipped' or == 'success' as an && term of the job condition or of the branch after github.event_name != 'workflow_run' ||, and a job that needs a guarded job without calling a status function. Exempt an equivalent hand-written guard for that job with [[check.allow]].",
         ),
         (
+            Rule::CacheMode,
+            "Set cache-mode: read at the top of ci.yml and give cache-mode: write only to <job>-main copies limited to the trusted run: a push to main, or a dispatch on main without a head input.",
+        ),
+        (
             Rule::Documentation,
             "Keep the reviewed README projection and its digest, and maintain other documentation in the private source repository.",
         ),
@@ -290,7 +295,8 @@ impl Check<'_> {
                 | Rule::MiseVersion
                 | Rule::TaskShape
                 | Rule::MergeChecks
-                | Rule::MergeSkipped => Severity::Warning,
+                | Rule::MergeSkipped
+                | Rule::CacheMode => Severity::Warning,
                 _ => Severity::Error,
             },
             path: path.to_owned(),

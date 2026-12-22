@@ -770,6 +770,595 @@ fn r_check_accepts_runner_free_draft_skips_for_source_free_ci_aggregation() {
     );
 }
 
+const TRUSTED: &str = "github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.head == '')";
+
+const TWIN: &str = r#"
+  test-main:
+    name: Main - Test
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.head == '')
+    cache-mode: write
+    permissions: {contents: read}
+    runs-on: *runs-on
+    steps: *steps
+"#;
+
+/// The CI fixture with its test job excluded from the trusted run and the trusted twin added.
+fn trusted_shape() -> String {
+    let excluded = CI
+        .replace(
+            "    if: github.event.pull_request.draft != true\n",
+            &format!(
+                "    if: ${{{{ !({TRUSTED}) && github.event.pull_request.draft != true }}}}\n"
+            ),
+        )
+        .replace(
+            "    runs-on: ubuntu-24.04\n    steps:\n",
+            "    runs-on: &runs-on ubuntu-24.04\n    steps: &steps\n",
+        );
+    format!("{excluded}{TWIN}")
+}
+
+fn rule_findings(repo: &Repository, rule: Rule) -> Vec<Finding> {
+    repo.findings()
+        .into_iter()
+        .filter(|finding| finding.rule == rule)
+        .collect()
+}
+
+#[test]
+fn ci_cache_mode_lets_only_the_trusted_run_save() {
+    let repo = Repository::new();
+    let shape = trusted_shape();
+    repo.write(".github/workflows/ci.yml", &shape);
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:#?}");
+
+    // Repositories enrolled before cache-mode let every job on main write caches.
+    let open = shape.replace("cache-mode: read\n", "");
+    repo.write(".github/workflows/ci.yml", &open);
+    let [finding] = rule_findings(&repo, Rule::CacheMode).try_into().unwrap();
+    assert_eq!(finding.severity, Severity::Warning);
+    assert_eq!(finding.path, ".github/workflows/ci.yml");
+    assert_eq!(
+        finding.message,
+        format!(
+            "Set cache-mode: read at the top of ci.yml so test cannot save caches. To save \
+             caches, copy the job as <job>-main with if: {TRUSTED} and cache-mode: write"
+        )
+    );
+
+    // A widened guard is not the trusted run, so its write access is reported.
+    for guard in [
+        "github.ref == 'refs/heads/main'",
+        "github.event_name == 'push' || github.event_name == 'workflow_dispatch'",
+        &format!("{TRUSTED} || true"),
+        &TRUSTED.replace("inputs.head == ''", "true"),
+    ] {
+        repo.write(
+            ".github/workflows/ci.yml",
+            shape.replace(
+                &format!("    if: {TRUSTED}\n"),
+                &format!("    if: {guard}\n"),
+            ),
+        );
+        let findings = rule_findings(&repo, Rule::CacheMode);
+        assert_eq!(findings.len(), 1, "{guard}: {findings:#?}");
+        assert!(
+            findings[0]
+                .message
+                .starts_with("Remove cache-mode: write from test-main"),
+            "{guard}"
+        );
+    }
+    for mode in ["write", "write-only"] {
+        let widened = shape.replacen(
+            "    permissions: {contents: read}\n",
+            &format!("    cache-mode: {mode}\n    permissions: {{contents: read}}\n"),
+            1,
+        );
+        repo.write(".github/workflows/ci.yml", widened);
+        let [finding] = rule_findings(&repo, Rule::CacheMode).try_into().unwrap();
+        assert_eq!(
+            finding.message,
+            format!(
+                "Remove cache-mode: {mode} from test, or make test the trusted-run copy of a \
+                 job, limited to if: {TRUSTED}"
+            )
+        );
+    }
+
+    // Each finding names its job, so a repository can exempt one job.
+    repo.write(".github/workflows/ci.yml", &open);
+    repo.write(
+        "akros.toml",
+        r#"version = 1
+stack = "rust-cli"
+
+[[check.allow]]
+rule = "C-CACHE-MODE"
+path = ".github/workflows/ci.yml"
+job = "test"
+reason = "Example exemption"
+"#,
+    );
+    assert!(rule_findings(&repo, Rule::CacheMode).is_empty());
+}
+
+#[test]
+fn ci_exclusion_requires_an_exact_trusted_twin() {
+    let repo = Repository::new();
+    let shape = trusted_shape();
+    let structure = |repo: &Repository| {
+        rule_findings(repo, Rule::Structure)
+            .into_iter()
+            .map(|finding| {
+                assert_eq!(finding.severity, Severity::Error);
+                finding.message
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // A half-applied migration tests nothing on main.
+    repo.write(".github/workflows/ci.yml", shape.replace(TWIN, "\n"));
+    assert_eq!(
+        structure(&repo),
+        [format!(
+            "Add test-main, a copy of test with if: {TRUSTED}. Without it, test does not run on main"
+        )]
+    );
+
+    // A twin without the exclusion runs beside the job it copies.
+    let unexcluded = format!(
+        "{}{TWIN}",
+        CI.replace(
+            "    runs-on: ubuntu-24.04\n    steps:\n",
+            "    runs-on: &runs-on ubuntu-24.04\n    steps: &steps\n",
+        )
+    );
+    repo.write(".github/workflows/ci.yml", unexcluded);
+    assert_eq!(
+        structure(&repo),
+        [format!(
+            "Name the trusted-run job test-main after the job it copies, as <job>-main, and start \
+             that job's condition with !({TRUSTED}) &&"
+        )]
+    );
+
+    // The twin must copy every key but its own.
+    for (change, key) in [
+        ("    runs-on: *runs-on\n", "runs-on"),
+        ("    steps: *steps\n", "steps"),
+    ] {
+        let replacement = if key == "steps" {
+            "    steps:\n      - uses: actions/checkout@v7\n        with:\n          persist-credentials: false\n      - uses: ./.akros\n"
+        } else {
+            "    runs-on: ubuntu-22.04\n"
+        };
+        repo.write(
+            ".github/workflows/ci.yml",
+            shape.replace(change, replacement),
+        );
+        assert_eq!(
+            structure(&repo),
+            [format!(
+                "Make test-main an exact copy of test: {key} differs. Only if, name, cache-mode \
+                 and permissions may differ, and needs names the -main copy of each excluded job"
+            )]
+        );
+    }
+    repo.write(
+        ".github/workflows/ci.yml",
+        shape.replace(
+            "    cache-mode: write\n",
+            "    cache-mode: write\n    timeout-minutes: 10\n",
+        ),
+    );
+    assert!(structure(&repo)[0].contains(": timeout-minutes differs."));
+
+    // A skipped twin named like a pull request check could satisfy that required check.
+    repo.write(
+        ".github/workflows/ci.yml",
+        shape.replace("    name: Main - Test\n", "    name: Test\n"),
+    );
+    assert_eq!(
+        structure(&repo),
+        [
+            "Give test-main a literal name that no other check uses, such as Main - Test, so a \
+          skipped test-main never satisfies a required check"
+        ]
+    );
+
+    // The draft guard still follows the exclusion, and an always-true tail does not pass.
+    repo.write(
+        ".github/workflows/ci.yml",
+        shape.replace(
+            "github.event.pull_request.draft != true }}",
+            "github.event.pull_request.draft != true || true }}",
+        ),
+    );
+    assert!(
+        structure(&repo)
+            .iter()
+            .any(|message| message.starts_with("Skip test on drafts"))
+    );
+}
+
+#[test]
+fn ci_jobs_after_an_excluded_job_still_run_on_main() {
+    let repo = Repository::new();
+    let shape = trusted_shape();
+    let structure = |repo: &Repository| {
+        rule_findings(repo, Rule::Structure)
+            .into_iter()
+            .map(|finding| finding.message)
+            .collect::<Vec<_>>()
+    };
+    let follower = r#"
+  lint:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Lint' || 'Lint' }}
+    if: github.event.pull_request.draft != true
+    needs: test
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+"#;
+    repo.write(".github/workflows/ci.yml", format!("{shape}{follower}"));
+    assert_eq!(
+        structure(&repo),
+        [
+            "Exclude lint from the trusted run like test and add lint-main that needs test-main. \
+          Trusted runs skip test, so lint would not run on main"
+        ]
+    );
+
+    // A follower may itself be excluded and copied, needing the copy of its dependency.
+    let paired = follower
+        .replace(
+            "    if: github.event.pull_request.draft != true\n",
+            &format!(
+                "    if: ${{{{ !({TRUSTED}) && github.event.pull_request.draft != true }}}}\n"
+            ),
+        )
+        .replace(
+            "    runs-on: ubuntu-24.04\n    steps:\n",
+            "    runs-on: ubuntu-24.04\n    steps: &lint\n",
+        );
+    let twin = format!(
+        "\n  lint-main:\n    name: Main - Lint\n    if: {TRUSTED}\n    needs: test-main\n    permissions: {{contents: read}}\n    runs-on: ubuntu-24.04\n    steps: *lint\n"
+    );
+    repo.write(".github/workflows/ci.yml", format!("{shape}{paired}{twin}"));
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:#?}");
+    repo.write(
+        ".github/workflows/ci.yml",
+        format!(
+            "{shape}{paired}{}",
+            twin.replace("needs: test-main", "needs: test")
+        ),
+    );
+    assert!(structure(&repo)[0].contains(": needs differs."));
+
+    // An aggregate that needs both and accepts whichever ran keeps main passing.
+    let aggregate = r#"
+  result:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Required' || 'Required' }}
+    if: always() && github.event.pull_request.draft != true
+    needs: [test, test-main]
+    permissions: {}
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULT: ${{ needs.test.result == 'skipped' && needs.test-main.result || needs.test.result }}
+        run: test "$RESULT" = success
+"#;
+    repo.write(".github/workflows/ci.yml", format!("{shape}{aggregate}"));
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:#?}");
+    let expected = "Make result need both test and test-main, run with always(), and read \
+                    their results only as ${{ needs.test.result == 'skipped' && \
+                    needs.test-main.result || needs.test.result }}";
+    for broken in [
+        aggregate.replace("needs: [test, test-main]", "needs: [test]"),
+        aggregate.replace(
+            "${{ needs.test.result == 'skipped' && needs.test-main.result || needs.test.result }}",
+            "${{ needs.test.result }}",
+        ),
+        // Requiring both results fails every run, because one of the two is always skipped.
+        aggregate.replace(
+            "        run: test \"$RESULT\" = success\n",
+            "        run: test \"$RESULT\" = success\n      - run: test '${{ needs.test.result }}' = success && test '${{ needs.test-main.result }}' = success\n",
+        ),
+        aggregate.replace(
+            "        run: test \"$RESULT\" = success\n",
+            "        run: test \"$RESULT\" = success\n      - run: echo '${{ toJSON(needs) }}'\n",
+        ),
+    ] {
+        repo.write(".github/workflows/ci.yml", format!("{shape}{broken}"));
+        assert_eq!(structure(&repo), [expected]);
+    }
+}
+
+#[test]
+fn ci_copies_cannot_read_excluded_jobs_through_needs() {
+    let repo = Repository::new();
+    let changes = format!(
+        r#"
+  changes:
+    name: ${{{{ github.event.pull_request.draft == true && 'Draft - Changes' || 'Changes' }}}}
+    if: ${{{{ !({TRUSTED}) && github.event.pull_request.draft != true }}}}
+    permissions: {{contents: read}}
+    runs-on: ubuntu-24.04
+    outputs: {{rust: 'true'}}
+    steps: &changes
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+
+  changes-main:
+    name: Main - Changes
+    if: {TRUSTED}
+    permissions: {{contents: read}}
+    runs-on: ubuntu-24.04
+    outputs: {{rust: 'true'}}
+    steps: *changes
+"#
+    );
+    let shape = trusted_shape()
+        .replace(
+            "    permissions: {contents: read}\n    runs-on: &runs-on",
+            "    needs: changes\n    permissions: {contents: read}\n    runs-on: &runs-on",
+        )
+        .replace(
+            "    runs-on: *runs-on\n",
+            "    needs: changes-main\n    runs-on: *runs-on\n",
+        );
+    let workflow = |step: &str| {
+        format!(
+            "{}{changes}",
+            shape.replace("      - run: mise run test\n", step)
+        )
+    };
+    repo.write(
+        ".github/workflows/ci.yml",
+        workflow("      - run: mise run test\n"),
+    );
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:#?}");
+
+    // The copy would read needs.changes, which it does not need, and skip the tests.
+    for (step, need) in [
+        (
+            "      - if: needs.changes.outputs.rust == 'true'\n        run: mise run test\n",
+            "needs.changes",
+        ),
+        (
+            "      - if: ${{ needs['changes'].outputs.rust == 'true' }}\n        run: mise run test\n",
+            "needs.changes",
+        ),
+        (
+            "      - env:\n          RUST: ${{ needs.changes.outputs.rust }}\n        run: mise run test\n",
+            "needs.changes",
+        ),
+        (
+            "      - if: contains(needs.*.result, 'success')\n        run: mise run test\n",
+            "the needs context in a form Akros cannot resolve",
+        ),
+        (
+            "      - run: echo '${{ toJSON(needs) }}' && mise run test\n",
+            "the needs context in a form Akros cannot resolve",
+        ),
+        (
+            "      - run: echo '${{ needs.changes.outputs.rust ~ 1 }}' && mise run test\n",
+            "the needs context in a form Akros cannot resolve",
+        ),
+    ] {
+        repo.write(".github/workflows/ci.yml", workflow(step));
+        let messages: Vec<_> = rule_findings(&repo, Rule::Structure)
+            .into_iter()
+            .map(|finding| finding.message)
+            .collect();
+        assert_eq!(
+            messages,
+            [format!(
+                "test-main cannot copy test: test.steps reads {need}, which the copy does not \
+                 have, so anything guarded by it is skipped or empty on trusted runs. Stop \
+                 reading excluded jobs through needs in shared keys, or keep test unexcluded \
+                 with cache-mode: read and remove test-main"
+            )],
+            "{step}"
+        );
+    }
+}
+
+#[test]
+fn ci_needs_must_name_job_ids_exactly() {
+    let repo = Repository::new();
+    let shape = trusted_shape();
+    let structure = |repo: &Repository| {
+        let mut messages: Vec<_> = rule_findings(repo, Rule::Structure)
+            .into_iter()
+            .map(|finding| {
+                assert_eq!(finding.severity, Severity::Error);
+                finding.message
+            })
+            .collect();
+        messages.sort();
+        messages
+    };
+    let exactly = |id: &str, job: &str, written: &str| {
+        format!("Write needs: {id} in {job} exactly as the job id, not {written}")
+    };
+
+    // GitHub resolves needs without regard to case, so needs: Changes still waits on the
+    // excluded changes job. Without the finding, test-main would never run on main.
+    let changes = format!(
+        r#"
+  changes:
+    name: ${{{{ github.event.pull_request.draft == true && 'Draft - Changes' || 'Changes' }}}}
+    if: ${{{{ !({TRUSTED}) && github.event.pull_request.draft != true }}}}
+    permissions: {{contents: read}}
+    runs-on: ubuntu-24.04
+    steps: &changes
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+
+  changes-main:
+    name: Main - Changes
+    if: {TRUSTED}
+    permissions: {{contents: read}}
+    runs-on: ubuntu-24.04
+    steps: *changes
+"#
+    );
+    let needing = |test: &str, twin: &str| {
+        let workflow = shape
+            .replace(
+                "    permissions: {contents: read}\n    runs-on: &runs-on",
+                &format!(
+                    "    needs: {test}\n    permissions: {{contents: read}}\n    runs-on: &runs-on"
+                ),
+            )
+            .replace(
+                "    runs-on: *runs-on\n",
+                &format!("    needs: {twin}\n    runs-on: *runs-on\n"),
+            );
+        format!("{workflow}{changes}")
+    };
+    repo.write(
+        ".github/workflows/ci.yml",
+        needing("changes", "changes-main"),
+    );
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:#?}");
+    let unmapped = "Make test-main an exact copy of test: needs differs. Only if, name, cache-mode \
+                    and permissions may differ, and needs names the -main copy of each excluded job";
+    for (test, twin) in [("Changes", "Changes"), ("[Changes]", "[Changes]")] {
+        repo.write(".github/workflows/ci.yml", needing(test, twin));
+        assert_eq!(
+            structure(&repo),
+            [
+                unmapped.to_owned(),
+                exactly("changes", "test", "Changes"),
+                exactly("changes", "test-main", "Changes"),
+            ],
+            "{test}"
+        );
+    }
+    // A case variant of the right job is still asked to be written exactly.
+    for (test, twin) in [("CHANGES", "Changes-Main"), ("[changes]", "[Changes-main]")] {
+        repo.write(".github/workflows/ci.yml", needing(test, twin));
+        let mut expected = vec![exactly("changes-main", "test-main", "Changes-main")];
+        if test == "CHANGES" {
+            expected = vec![
+                exactly("changes", "test", "CHANGES"),
+                exactly("changes-main", "test-main", "Changes-Main"),
+            ];
+        }
+        expected.sort();
+        assert_eq!(structure(&repo), expected, "{test}");
+    }
+
+    // A follower that needs Test still waits on the excluded test job.
+    let follower = r#"
+  lint:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Lint' || 'Lint' }}
+    if: github.event.pull_request.draft != true
+    needs: test
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+"#;
+    for needs in ["needs: Test", "needs: [Test]"] {
+        repo.write(
+            ".github/workflows/ci.yml",
+            format!("{shape}{}", follower.replace("needs: test", needs)),
+        );
+        assert_eq!(
+            structure(&repo),
+            [
+                "Exclude lint from the trusted run like test and add lint-main that needs \
+                 test-main. Trusted runs skip test, so lint would not run on main"
+                    .to_owned(),
+                exactly("test", "lint", "Test"),
+            ],
+            "{needs}"
+        );
+    }
+
+    // An aggregate that writes either job in another case still pairs them.
+    let aggregate = r#"
+  result:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Required' || 'Required' }}
+    if: always() && github.event.pull_request.draft != true
+    needs: [test, test-main]
+    permissions: {}
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          RESULT: ${{ needs.test.result == 'skipped' && needs.test-main.result || needs.test.result }}
+        run: test "$RESULT" = success
+"#;
+    for (needs, written, id) in [
+        ("needs: [Test, test-main]", "Test", "test"),
+        ("needs: [test, Test-Main]", "Test-Main", "test-main"),
+    ] {
+        repo.write(
+            ".github/workflows/ci.yml",
+            format!(
+                "{shape}{}",
+                aggregate.replace("needs: [test, test-main]", needs)
+            ),
+        );
+        assert_eq!(
+            structure(&repo),
+            [exactly(id, "result", written)],
+            "{needs}"
+        );
+    }
+    // Without the copy, the aggregate is still told to need it.
+    repo.write(
+        ".github/workflows/ci.yml",
+        format!(
+            "{shape}{}",
+            aggregate.replace("needs: [test, test-main]", "needs: [Test]")
+        ),
+    );
+    assert_eq!(
+        structure(&repo),
+        [
+            "Make result need both test and test-main, run with always(), and read their \
+             results only as ${{ needs.test.result == 'skipped' && needs.test-main.result || \
+             needs.test.result }}"
+                .to_owned(),
+            exactly("test", "result", "Test"),
+        ]
+    );
+
+    // Two job ids that differ only in case are ambiguous.
+    let twin = TWIN.replace("  test-main:", "  Test-Main:");
+    repo.write(".github/workflows/ci.yml", format!("{shape}{twin}"));
+    assert!(
+        structure(&repo).contains(
+            &"Rename Test-Main or test-main: GitHub matches job ids without regard to case, \
+              so these two are ambiguous"
+                .to_owned()
+        ),
+        "{:#?}",
+        structure(&repo)
+    );
+}
+
 #[test]
 fn r_check_requires_real_tasks_pin_inputs_tools_and_workflows() {
     let repo = Repository::new();
@@ -866,6 +1455,7 @@ on:
   workflow_dispatch:
     inputs: {source: {type: string}}
 permissions: {}
+cache-mode: read
 jobs:
   test:
     name: ${{ github.event.pull_request.draft == true && 'Draft - Test' || 'Test' }}

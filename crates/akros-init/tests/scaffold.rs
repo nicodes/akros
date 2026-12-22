@@ -71,6 +71,36 @@ fn validation_and_publication_have_separate_cache_access() {
     .unwrap();
     assert_eq!(ci["cache-mode"], "read");
     assert_eq!(release["cache-mode"], "none");
+    let recipe: serde_json::Value =
+        serde_saphyr::from_str(&include_str!("../src/recipe-ci.yml").replace("@CARGO_CACHE@", ""))
+            .unwrap();
+    for workflow in [&ci, &recipe] {
+        assert_eq!(workflow["cache-mode"], "read");
+        let jobs = workflow["jobs"].as_object().unwrap();
+        let main = &jobs["test-main"];
+        assert_eq!(main["cache-mode"], "write");
+        let trusted = "github.ref == 'refs/heads/main' && (github.event_name == 'push' || \
+                       github.event_name == 'workflow_dispatch' && inputs.head == '')";
+        assert_eq!(main["if"], trusted);
+        assert_eq!(main["name"], "Main - Test");
+        let test = &jobs["test"];
+        assert!(test["if"].as_str().unwrap().starts_with(&format!(
+            "${{{{ !({trusted}) && github.event.pull_request.draft != true"
+        )));
+        for key in ["runs-on", "timeout-minutes", "steps"] {
+            assert_eq!(main[key], test[key], "{key}");
+        }
+        assert!(
+            main["steps"]
+                .as_array()
+                .is_some_and(|steps| steps.len() > 3)
+        );
+        for (name, job) in jobs {
+            if name != "test-main" {
+                assert!(job.get("cache-mode").is_none(), "{name}");
+            }
+        }
+    }
 
     let composite: serde_json::Value =
         serde_saphyr::from_str(include_str!("../../../actions/app/action.yml")).unwrap();

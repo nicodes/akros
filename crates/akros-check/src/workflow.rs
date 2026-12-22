@@ -1,4 +1,5 @@
 use crate::expression::{self, Token};
+use crate::trusted::{self, TRUSTED};
 use crate::{Check, Rule, Scope};
 use akros_config::{accepts_dispatch_inputs, read_yaml};
 use serde_json::{Map, Value};
@@ -142,6 +143,57 @@ fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
     for (job_name, job) in jobs {
         check_job(check, path, name, job_name, job, owned, &triggers);
     }
+    if name == "ci.yml" {
+        check_cache_mode(check, path, &document, jobs);
+        trusted::check(check, path, jobs, |job| {
+            let steps = job["steps"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            aggregates_ci(name, job, steps)
+        });
+    }
+}
+
+/// Jobs on `main` restore what earlier runs saved, so only the trusted run may save. Every other
+/// CI job, including the dependency validation dispatch, must be read-only. Other workflows keep
+/// GitHub's trigger defaults and are not covered.
+fn check_cache_mode(
+    check: &mut Check<'_>,
+    path: &str,
+    document: &Value,
+    jobs: &Map<String, Value>,
+) {
+    let workflow = document["cache-mode"].as_str();
+    for (name, job) in jobs {
+        if trusted::is_trusted(job) {
+            continue;
+        }
+        let message = match job["cache-mode"].as_str().or(workflow) {
+            Some("read" | "none") => continue,
+            Some(mode) if job.get("cache-mode").is_some() => format!(
+                "Remove cache-mode: {mode} from {name}, or make {name} the trusted-run copy of a job, limited to if: {TRUSTED}"
+            ),
+            _ => format!(
+                "Set cache-mode: read at the top of ci.yml so {name} cannot save caches. To save caches, copy the job as <job>-main with if: {TRUSTED} and cache-mode: write"
+            ),
+        };
+        check.report_scoped(Rule::CacheMode, path, 1, Some(Scope::Job(name)), message);
+    }
+}
+
+/// The job condition without an expression wrapper, with whitespace collapsed.
+fn job_condition(job: &Value) -> String {
+    let condition = job
+        .get("if")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let condition = condition
+        .strip_prefix("${{")
+        .and_then(|inner| inner.strip_suffix("}}"))
+        .unwrap_or(condition);
+    condition.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn check_merge_coverage(check: &mut Check<'_>, paths: &BTreeSet<String>) {
@@ -552,27 +604,27 @@ fn check_job(
         }
     }
     if workflow == "ci.yml" {
-        let condition = job.get("if").and_then(Value::as_str).unwrap_or_default();
         let draft_name = job.get("name").and_then(Value::as_str).unwrap_or_default();
-        let condition = condition
-            .trim()
-            .trim_start_matches("${{")
-            .trim_end_matches("}}")
-            .trim();
-        let draft_guard = condition == "github.event.pull_request.draft != true"
+        // A job excluded from the trusted run keeps its draft guard after the exclusion.
+        let condition = trusted::excluded_rest(job).unwrap_or_else(|| job_condition(job));
+        let is = |guard: &str| {
+            condition == guard
+                || expression::tokenize(guard).map(|tokens| expression::render(&tokens))
+                    == expression::tokenize(&condition).map(|tokens| expression::render(&tokens))
+        };
+        let draft_guard = is("github.event.pull_request.draft != true")
             || check.config.version == 2
-                && matches!(
-                    condition
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .as_str(),
-                    "github.event_name == 'pull_request' && github.event.pull_request.draft != true"
-                        | "github.event.pull_request.draft != true && (github.event_name != 'pull_request' || github.event.action == 'ready_for_review' || github.event.action == 'labeled' && github.event.label.name == 'full-validation')"
-                )
+                && (is(
+                    "github.event_name == 'pull_request' && github.event.pull_request.draft != true",
+                ) || is(
+                    "github.event.pull_request.draft != true && (github.event_name != 'pull_request' || github.event.action == 'ready_for_review' || github.event.action == 'labeled' && github.event.label.name == 'full-validation')",
+                ))
             || aggregates_ci(workflow, job, steps)
-                && condition == "always() && github.event.pull_request.draft != true";
-        if !draft_guard || !draft_name.contains("github.event.pull_request.draft") {
+                && is("always() && github.event.pull_request.draft != true");
+        // The trusted run never starts for a pull request, so it allocates no runner for drafts.
+        if !trusted::is_trusted(job)
+            && (!draft_guard || !draft_name.contains("github.event.pull_request.draft"))
+        {
             check.report(Rule::Structure, path, format!("Skip {name} on drafts before runner allocation and give its draft skip a distinct name"));
         }
     }

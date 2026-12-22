@@ -30,12 +30,15 @@ jobs:
   test:
     name: >-
       ${{ github.event.pull_request.draft == true && 'Draft - Test' || inputs.head != '' && 'Validate dependency merge' || 'Test' }}
-    if: github.event.pull_request.draft != true
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    if: >-
+      ${{ !(github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.head == '')) &&
+      github.event.pull_request.draft != true }}
+    runs-on: &runs-on ubuntu-24.04
+    timeout-minutes: &timeout-minutes 45
     permissions:
       contents: read
-    steps:
+    steps: &steps
       - uses: actions/checkout@v7
         with:
           fetch-depth: ${{ inputs.head != '' && '0' || '1' }}
@@ -76,3 +79,15 @@ jobs:
           set -euo pipefail
           test "$(git show -s --format=%T HEAD)" = "$AKROS_TREE"
           git diff --quiet HEAD --
+
+  test-main:
+    name: Main - Test
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.head == '')
+    runs-on: *runs-on
+    timeout-minutes: *timeout-minutes
+    cache-mode: write
+    permissions:
+      contents: read
+    steps: *steps
