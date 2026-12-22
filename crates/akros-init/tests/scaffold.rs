@@ -77,27 +77,26 @@ fn validation_and_publication_have_separate_cache_access() {
     for workflow in [&ci, &recipe] {
         assert_eq!(workflow["cache-mode"], "read");
         let jobs = workflow["jobs"].as_object().unwrap();
-        let main = &jobs["main"];
+        let main = &jobs["test-main"];
         assert_eq!(main["cache-mode"], "write");
-        assert_eq!(
-            main["if"],
-            "github.event_name == 'push' && github.ref == 'refs/heads/main'"
-        );
+        let trusted = "github.ref == 'refs/heads/main' && (github.event_name == 'push' || \
+                       github.event_name == 'workflow_dispatch' && inputs.head == '')";
+        assert_eq!(main["if"], trusted);
         assert_eq!(main["name"], "Main - Test");
         let test = &jobs["test"];
-        assert!(
-            test["if"].as_str().unwrap().starts_with(
-                "github.event_name != 'push' && github.event.pull_request.draft != true"
-            )
-        );
-        assert_eq!(main["steps"], test["steps"]);
+        assert!(test["if"].as_str().unwrap().starts_with(&format!(
+            "${{{{ !({trusted}) && github.event.pull_request.draft != true"
+        )));
+        for key in ["runs-on", "timeout-minutes", "steps"] {
+            assert_eq!(main[key], test[key], "{key}");
+        }
         assert!(
             main["steps"]
                 .as_array()
                 .is_some_and(|steps| steps.len() > 3)
         );
         for (name, job) in jobs {
-            if name != "main" {
+            if name != "test-main" {
                 assert!(job.get("cache-mode").is_none(), "{name}");
             }
         }

@@ -8,6 +8,7 @@ mod mise_pypi;
 mod source;
 mod stack;
 mod tasks;
+mod trusted;
 pub use inspection::inspect;
 pub use stack::test_plan;
 mod workflow;
@@ -195,7 +196,7 @@ pub fn explain(id: &str) -> Option<&'static str> {
         ),
         (
             Rule::CacheMode,
-            "Set cache-mode: read at the top of ci.yml and give cache-mode: write only to a job limited to the push to main.",
+            "Set cache-mode: read at the top of ci.yml and give cache-mode: write only to <job>-main copies limited to the trusted run: a push to main, or a dispatch on main without a head input.",
         ),
         (
             Rule::Documentation,

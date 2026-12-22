@@ -124,7 +124,15 @@ Findings include a rule, file and line, and a fix. Run `akros check --explain <r
 | C-MERGE-SKIPPED | Warning | Next release |
 | C-CACHE-MODE | Warning | Next release |
 
-C-CACHE-MODE protects the caches that later runs restore. `ci.yml` sets `cache-mode: read` at the top. Only one job may save caches: it uses `if: github.event_name == 'push' && github.ref == 'refs/heads/main'`, `cache-mode: write` and the same steps, through a YAML anchor. Every other CI job leaves the push to that job with `github.event_name != 'push' &&` at the start of its condition. Other jobs keep their check names and draft skips. The rule warns about any other CI job that could save caches, including the dependency validation dispatch.
+C-CACHE-MODE protects the caches that later runs restore. Only the trusted CI run may save them. The trusted run builds `main` code that nobody proposed: a push to `main`, or a dispatch on `main` with an empty `head` input. The merge robot's final-source dispatch is such a run.
+
+`ci.yml` sets `cache-mode: read` at the top. A job that should save caches is excluded from the trusted run by starting its condition with `!(github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.head == '')) &&`. Its copy, `<job>-main`, runs with exactly that trusted condition and `cache-mode: write`.
+
+The copy may change only `if`, `name`, `cache-mode` and `permissions`. Every other key, including `steps`, `strategy`, `env` and `defaults`, must match. The templates share those keys through YAML anchors, one anchor per key, because GitHub does not support merge keys. In `needs`, the copy names the `-main` copy of each excluded job. The copy's name is a literal that no other check uses, so a skipped copy never satisfies a required check.
+
+A job that needs an excluded job must either be excluded and copied itself, or be an aggregate. An aggregate needs both jobs, runs with `always()`, and accepts whichever ran.
+
+The rule warns about any other `ci.yml` job that could save caches, including the dependency-validation dispatch. It covers only `ci.yml`: other workflows on `main` keep GitHub's trigger defaults. A missing copy, an extra copy, a copy that differs, and a follower that would not run on `main` are C-STRUCT errors rather than warnings. A half-applied migration tests nothing on `main`, and only a repository that adopts the exclusion can reach that state.
 
 Use `[[check.allow]]` with the exemptible rule, repository-relative path, and reason. A `job` or `task` field narrows a workflow or Mise exemption. For an intentionally unmanaged vendor or fixture lockfile, give `C-DEPS-PATHS` an explicit file or directory exemption. Invalid workflow YAML, write access in pull request jobs, and Mise task auto-installation are enforced regardless of exemptions.
 
