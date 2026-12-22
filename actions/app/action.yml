@@ -7,8 +7,9 @@ inputs:
   cache:
     description: >-
       Space-separated caches for the app: cargo (Cargo downloads), cargo-target (the Rust target
-      directory) and tools (installed app tools). Only the CI workflow's push to main saves them;
-      its pull request, merge queue and dispatch runs restore them.
+      directory) and tools (installed app tools). These steps save only in jobs defined in the
+      repository's ci.yml on a push to main, and only restore in its pull request, merge queue and
+      dispatch runs. GitHub's cache scopes and the job's cache-mode decide what a job may write.
     default: ""
   subject-path:
     description: Files to attest in attest mode
@@ -52,7 +53,9 @@ runs:
         AKROS_EVENT: ${{ github.event_name }}
         AKROS_REF: ${{ github.ref }}
         AKROS_WORKFLOW_REF: ${{ github.workflow_ref }}
+        AKROS_JOB_WORKFLOW_REF: ${{ job.workflow_ref }}
         AKROS_REPOSITORY: ${{ github.repository }}
+        BASH_ENV: ''
       run: bash "$GITHUB_ACTION_PATH/caches.sh" access
     - name: Prepare app tools
       if: inputs.task == 'setup'
@@ -75,7 +78,6 @@ runs:
           ~/.cargo/registry/index
           ~/.cargo/git/db
         key: akros-ci-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.lock', '**/Cargo.lock') }}
-        restore-keys: akros-ci-cargo-v2-${{ runner.os }}-${{ runner.arch }}-
     - name: Restore Cargo downloads in CI validation
       if: steps.cache.outputs.cargo == 'true' && steps.cache.outputs.mode == 'read'
       uses: actions/cache/restore@v6
@@ -90,21 +92,23 @@ runs:
       id: target
       if: steps.cache.outputs.cargo-target == 'true' && steps.cache.outputs.mode != 'none'
       shell: bash
+      env:
+        BASH_ENV: ''
       run: bash "$GITHUB_ACTION_PATH/caches.sh" target
-    # Saved only from a build that started without restored artifacts, so stale outputs never accumulate.
+    # Steps that save restore only their exact key, so they never re-publish an older entry.
     - name: Cache Cargo build outputs after a trusted CI push
       if: steps.cache.outputs.cargo-target == 'true' && steps.cache.outputs.mode == 'write'
       uses: actions/cache@v6
       with:
         path: ${{ steps.target.outputs.path }}
-        key: akros-ci-cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.target.outputs.toolchain }}-${{ hashFiles('mise.lock', '**/Cargo.lock') }}
+        key: akros-ci-cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.target.outputs.image }}-${{ steps.target.outputs.toolchain }}-${{ hashFiles('mise.lock', '**/Cargo.lock') }}
     - name: Restore Cargo build outputs in CI validation
       if: steps.cache.outputs.cargo-target == 'true' && steps.cache.outputs.mode == 'read'
       uses: actions/cache/restore@v6
       with:
         path: ${{ steps.target.outputs.path }}
-        key: akros-ci-cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.target.outputs.toolchain }}-${{ hashFiles('mise.lock', '**/Cargo.lock') }}
-        restore-keys: akros-ci-cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.target.outputs.toolchain }}-
+        key: akros-ci-cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.target.outputs.image }}-${{ steps.target.outputs.toolchain }}-${{ hashFiles('mise.lock', '**/Cargo.lock') }}
+        restore-keys: akros-ci-cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.target.outputs.image }}-${{ steps.target.outputs.toolchain }}-
     - name: Attest the caller's assets
       if: inputs.task == 'attest'
       uses: actions/attest@v4

@@ -208,7 +208,17 @@ The dependency report compares direct Cargo, npm and Mise declarations, includin
 
 For dependency validation, the pinned composite action accepts `task: prepare-merge`. Give the step the reviewed `AKROS_BASE` and `AKROS_HEAD` environment variables. Set `AKROS_PR` for numeric PR validation and `AKROS_MERGE_BASE_DATE=true` for a consistent timestamp across jobs. The action checks the bot dispatch and current main revision and returns the resulting `tree` output. Keep the final tree and clean-worktree checks after the test steps.
 
-In `task: setup`, the `cache` input selects caches by name. `cargo` keeps Cargo downloads. `cargo-target` keeps the Rust target directory: `CARGO_TARGET_DIR` after the Mise environment loads, or `target`. It also sets `CARGO_INCREMENTAL=0` unless that is already set. `tools` keeps the installed Mise tools. Only the push of `.github/workflows/ci.yml` to `main` saves a cache, and only when the job's `cache-mode` allows writes. Pull request, merge queue and dispatch runs of that workflow restore without saving. Other workflows, including releases, get no cache. Keys include the runner OS and architecture with `mise.lock` and every `Cargo.lock`. Target keys also include `rustc -vV`. Validation runs fall back to the newest cache with the same prefix. A target cache is saved only after a build that did not restore older outputs.
+In `task: setup`, the `cache` input selects caches by name, separated by any whitespace.
+
+- `cargo` keeps Cargo downloads.
+- `cargo-target` keeps the Rust target directory. The action asks `cargo metadata` for the directory, which honours `.cargo/config.toml`. If that fails, it uses `CARGO_TARGET_DIR` or `target`. The workspace must be at the repository root, and steps that use another `working-directory` are not covered. The action refuses a target directory that contains glob characters, `!` or `~`, or that is a symbolic link. It sets `CARGO_INCREMENTAL=0` unless that is already set.
+- `tools` keeps the installed Mise tools.
+
+The action uses these caches only in jobs defined in the repository's own `.github/workflows/ci.yml`; reusable workflows get none. A push to `main` saves. Pull request, merge queue and dispatch runs only restore. Other workflows, including releases, get no cache.
+
+These rules govern only the action's own steps. GitHub's cache scopes and the workflow's or job's `cache-mode` are the security boundary. Any job on `main` that may write caches can replace what later runs restore. Give only the push to `main` write access, and keep `cache-mode: read` for every other job.
+
+Keys include the runner OS and architecture, `mise.lock` and every `Cargo.lock`. Target keys also include the runner image, `rustc -vV` and `/etc/os-release`. Steps that save restore only their exact key. Restore-only steps fall back to the newest cache with the same prefix.
 
 ### Verification policy
 
