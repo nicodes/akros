@@ -33,7 +33,7 @@ akros doctor --format json
 akros plan --format json
 ```
 
-Review the generated tasks against your build outputs and tests. Commit the lock and the generated configuration. The generated CI runs a source check on pull request updates. Request full validation by marking a draft ready or adding the `full-validation` label for the current revision. Require the full Test job before merging. Main runs the full suite.
+Review the generated tasks against your build outputs and tests. Commit the lock and the generated configuration. The generated CI runs a source check on pull request updates. Request full validation by marking a draft ready or adding the `full-validation` label for the current revision. Require the full Test job before merging. Main runs the full suite. The generated merge workflow starts no job for a CI run that concluded skipped, so draft pull request updates allocate no runner.
 
 For a single component, omit the path in the CLI. Use `path = "."` in `akros.toml`. The following example adds an explicit database ingredient.
 
@@ -121,6 +121,7 @@ Findings include a rule, file and line, and a fix. Run `akros check --explain <r
 | C-DOC | Error | v0.0.5 |
 | C-PARSE | Error | v0.0.26 |
 | C-DISPATCH, C-DEPS-PATHS, C-MISE-VERSION, C-TASK-SHAPE, C-MERGE-CHECKS | Warning | v0.0.26 |
+| C-MERGE-SKIPPED | Warning | v0.9.0 |
 
 Use `[[check.allow]]` with the exemptible rule, repository-relative path, and reason. A `job` or `task` field narrows a workflow or Mise exemption. For an intentionally unmanaged vendor or fixture lockfile, give `C-DEPS-PATHS` an explicit file or directory exemption. Invalid workflow YAML, write access in pull request jobs, and Mise task auto-installation are enforced regardless of exemptions.
 

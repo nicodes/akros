@@ -189,6 +189,10 @@ pub fn explain(id: &str) -> Option<&'static str> {
             "Watch the named validation workflows in merge.yml so the robot sees required checks finish.",
         ),
         (
+            Rule::MergeSkipped,
+            "Start merge.yml jobs for a watched workflow_run only when that run did not conclude skipped, so draft pull request updates allocate no runner.",
+        ),
+        (
             Rule::Documentation,
             "Keep the reviewed README projection and its digest, and maintain other documentation in the private source repository.",
         ),
@@ -284,7 +288,8 @@ impl Check<'_> {
                 | Rule::DependabotPaths
                 | Rule::MiseVersion
                 | Rule::TaskShape
-                | Rule::MergeChecks => Severity::Warning,
+                | Rule::MergeChecks
+                | Rule::MergeSkipped => Severity::Warning,
                 _ => Severity::Error,
             },
             path: path.to_owned(),

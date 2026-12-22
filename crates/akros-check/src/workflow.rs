@@ -135,6 +135,9 @@ fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
         check_triggers(check, path, name, &document, &triggers);
         check_dispatch(check, path, name, &document);
     }
+    if name == "merge.yml" && triggers.contains("workflow_run") {
+        check_merge_skips(check, path, jobs);
+    }
     for (job_name, job) in jobs {
         check_job(check, path, name, job_name, job, owned, &triggers);
     }
@@ -184,6 +187,71 @@ fn check_merge_coverage(check: &mut Check<'_>, paths: &BTreeSet<String>) {
                 }
             }
         }
+    }
+}
+
+const WORKFLOW_RUN_EVENT: &str = "github.event_name != 'workflow_run'";
+const NOT_SKIPPED: &str = "github.event.workflow_run.conclusion != 'skipped'";
+
+/// GitHub fires `workflow_run` when a watched run completes, including a run whose jobs were all
+/// skipped, such as CI for a draft pull request. A skipped run gives the robot nothing to act on,
+/// so each merge job must exclude it in its own condition to allocate no runner.
+fn check_merge_skips(check: &mut Check<'_>, path: &str, jobs: &Map<String, Value>) {
+    let condition_of = |job: &Value| {
+        let condition = job["if"].as_str().unwrap_or_default().trim();
+        let condition = condition
+            .strip_prefix("${{")
+            .and_then(|condition| condition.strip_suffix("}}"))
+            .unwrap_or(condition);
+        condition.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let mut guarded = BTreeSet::new();
+    loop {
+        let count = guarded.len();
+        for (name, job) in jobs {
+            let condition = condition_of(job);
+            // A job that needs a guarded job is skipped with it unless a status function overrides
+            // the implicit success() check.
+            let inherited = !["always(", "failure(", "cancelled("]
+                .iter()
+                .any(|function| condition.contains(function))
+                && match &job["needs"] {
+                    Value::String(need) => guarded.contains(need.as_str()),
+                    Value::Array(needs) => needs
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|need| guarded.contains(need)),
+                    _ => false,
+                };
+            if condition.contains(NOT_SKIPPED) || inherited {
+                guarded.insert(name.as_str());
+            }
+        }
+        if guarded.len() == count {
+            break;
+        }
+    }
+    for (name, job) in jobs {
+        if guarded.contains(name.as_str()) {
+            continue;
+        }
+        let condition = condition_of(job);
+        let replacement = if condition.is_empty() {
+            format!("{WORKFLOW_RUN_EVENT} || {NOT_SKIPPED}")
+        } else if let Some(rest) = condition
+            .strip_prefix(WORKFLOW_RUN_EVENT)
+            .and_then(|rest| rest.strip_prefix(" || "))
+            .filter(|rest| !rest.contains("||"))
+        {
+            format!("{WORKFLOW_RUN_EVENT} || ({NOT_SKIPPED} && {rest})")
+        } else {
+            format!("({WORKFLOW_RUN_EVENT} || {NOT_SKIPPED}) && ({condition})")
+        };
+        check.report(
+            Rule::MergeSkipped,
+            path,
+            format!("Set the if condition of job {name} to {replacement} so a skipped watched run, such as CI for a draft pull request, starts no runner"),
+        );
     }
 }
 

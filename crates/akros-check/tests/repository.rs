@@ -905,6 +905,10 @@ on:
 permissions: {}
 jobs:
   merge:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion != 'skipped' &&
+      contains(fromJSON('["pull_request","push","workflow_dispatch"]'), github.event.workflow_run.event))
     permissions: {contents: write}
     runs-on: ubuntu-24.04
     steps:
@@ -913,6 +917,77 @@ jobs:
           persist-credentials: false
       - uses: ./.akros
 "#;
+
+const MERGE_CONDITION: &str = r#"      (github.event.workflow_run.conclusion != 'skipped' &&
+      contains(fromJSON('["pull_request","push","workflow_dispatch"]'), github.event.workflow_run.event))"#;
+
+#[test]
+fn r_check_warns_when_merge_starts_for_skipped_watched_runs() {
+    let repo = Repository::new();
+    let skipped = |findings: Vec<Finding>| {
+        findings
+            .into_iter()
+            .filter(|finding| finding.rule == Rule::MergeSkipped)
+            .collect::<Vec<_>>()
+    };
+    let path = ".github/workflows/merge.yml";
+
+    // The condition before draft skips were excluded starts a runner for every skipped CI run.
+    repo.write(
+        path,
+        MERGE.replace(
+            MERGE_CONDITION,
+            r#"      contains(fromJSON('["pull_request","push","workflow_dispatch"]'), github.event.workflow_run.event)"#,
+        ),
+    );
+    let findings = skipped(repo.findings());
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert_eq!(findings[0].severity, Severity::Warning);
+    assert_eq!(findings[0].path, path);
+    assert_eq!(
+        findings[0].message,
+        r#"Set the if condition of job merge to github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion != 'skipped' && contains(fromJSON('["pull_request","push","workflow_dispatch"]'), github.event.workflow_run.event)) so a skipped watched run, such as CI for a draft pull request, starts no runner"#
+    );
+
+    let unconditional = MERGE.replace(
+        &format!("    if: >-\n      github.event_name != 'workflow_run' ||\n{MERGE_CONDITION}\n"),
+        "",
+    );
+    repo.write(path, &unconditional);
+    let findings = skipped(repo.findings());
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert!(findings[0].message.contains(
+        "job merge to github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'skipped' so"
+    ));
+
+    repo.write(
+        path,
+        unconditional.replace(
+            "    permissions: {contents: write}",
+            "    if: github.repository_owner == 'example'\n    permissions: {contents: write}",
+        ),
+    );
+    let findings = skipped(repo.findings());
+    assert!(findings[0].message.contains(
+        "(github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'skipped') && (github.repository_owner == 'example')"
+    ));
+
+    // A job that needs a guarded job is skipped with it, unless a status function runs it anyway.
+    let follower = |condition: &str| {
+        format!(
+            "{MERGE}  report:\n    needs: merge\n{condition}    permissions: {{}}\n    runs-on: ubuntu-24.04\n    steps: [{{run: 'true'}}]\n"
+        )
+    };
+    repo.write(path, follower(""));
+    assert!(skipped(repo.findings()).is_empty());
+    repo.write(path, follower("    if: always()\n"));
+    let findings = skipped(repo.findings());
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    assert!(findings[0].message.contains("job report to"));
+
+    repo.write(path, MERGE);
+    assert!(repo.findings().is_empty());
+}
 
 #[test]
 fn r_check_requires_verification_the_robot_can_dispatch_after_deploy() {
