@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod document;
+pub mod expression;
 pub mod ingredients;
 mod pin;
+pub mod proof;
 mod recipe;
 pub mod sha256;
 pub use recipe::Recipe;

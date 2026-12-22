@@ -32,8 +32,9 @@ access() {
       *) printf '::warning::Akros ignores unknown cache %s\n' "${token//[^A-Za-z0-9._-]/?}" ;;
     esac
   done
-  # Only jobs defined in the repository's own ci.yml use the caches; a reusable workflow
-  # called from it is not ci.yml. Trusted runs of main code save; validation only restores.
+  # Cache access is independent of the merge robot's choice of main proof. Only jobs
+  # defined in the repository's own ci.yml use these caches; trusted runs save and
+  # validation only restores.
   # GitHub does not document job.workflow_ref for composite actions, and GitHub Enterprise
   # Server lacks it, so an empty value falls back to github.workflow_ref.
   local source=job.workflow_ref workflow=${AKROS_JOB_WORKFLOW_REF:-}

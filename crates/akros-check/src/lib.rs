@@ -3,7 +3,6 @@
 pub mod delivery_refs;
 mod dependency_paths;
 mod documentation;
-mod expression;
 mod inspection;
 mod mise_pypi;
 mod source;
@@ -180,11 +179,11 @@ pub fn explain(id: &str) -> Option<&'static str> {
         ),
         (
             Rule::Structure,
-            "Keep the stack's CI, publication or delivery, and merge workflows with their required triggers.",
+            "Keep the stack's required workflows. Keep push in ci.yml for main proof, or configure delivery and run setup, build and the full test task in deploy.yml on every push to main before publication or deployment. In that case, watch Deploy by name alongside ci in merge.yml.",
         ),
         (
             Rule::Runners,
-            "Use an allowed hosted runner or explicitly opt in to an installed Blacksmith runner.",
+            "Use an allowed hosted runner or opt in with [check] blacksmith = true. Blacksmith allows blacksmith-4vcpu-ubuntu-2204, blacksmith-2vcpu-ubuntu-2404 and blacksmith-4vcpu-ubuntu-2404. Append ;scheduling=flex to a 2404 label only when all workflow triggers are schedule or workflow_dispatch: jobs may start up to 24 hours late. With actionlint, list the exact labels under self-hosted-runner.labels in .github/actionlint.yaml.",
         ),
         (
             Rule::Dependabot,
@@ -192,7 +191,7 @@ pub fn explain(id: &str) -> Option<&'static str> {
         ),
         (
             Rule::Dispatch,
-            "Declare the string workflow_dispatch inputs used by the merge robot.",
+            "Declare a string source input in the workflows dispatched for final-source validation and delivery. With merge.validate_stale, ci.yml still needs string source, pr and head inputs for proposed merge validation.",
         ),
         (Rule::Parse, "Correct the workflow YAML syntax."),
         (

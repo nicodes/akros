@@ -1924,6 +1924,222 @@ jobs:
       - run: mise run test
 "#;
 
+#[test]
+fn r_check_deploy_can_replace_push_ci_only_with_a_required_full_test_job() {
+    let repo = Repository::new();
+    let ci_path = ".github/workflows/ci.yml";
+    let deploy_path = ".github/workflows/deploy.yml";
+    let ci = CI.replace("  push: {branches: [main]}\n", "");
+    repo.write(ci_path, &ci);
+    let config = "version = 1\nstack = 'godot-game'\ndelivery = 'komizo'\n";
+    assert!(repo.findings().iter().any(|finding| {
+        finding.path == ci_path && finding.message.contains("Configure delivery")
+    }));
+    repo.write("akros.toml", config);
+    assert!(repo.findings().iter().any(|finding| {
+        finding.path == ci_path && finding.message.contains("readable deploy.yml")
+    }));
+    let pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let deploy = format!(
+        r#"name: Deploy example
+on:
+  push: {{branches: [main]}}
+  workflow_dispatch:
+    inputs: {{source: {{type: string}}}}
+permissions: {{}}
+jobs:
+  build-test:
+    if: github.ref == 'refs/heads/main' && (inputs.source == '' || inputs.source == github.sha)
+    permissions: {{contents: read}}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: {{persist-credentials: false}}
+      - uses: ./.akros
+      - run: mise run setup
+      - run: mise run build
+      - run: mise run test
+  attest:
+    permissions: {{attestations: write}}
+    uses: nicodes/komizo/.github/workflows/attest-packet-private.yml@{pin}
+    with: {{komizo-ref: {pin}}}
+  publish:
+    needs: [build-test, attest]
+    permissions: {{packages: write}}
+    uses: nicodes/komizo/.github/workflows/publish-packet.yml@{pin}
+    with: {{komizo-ref: {pin}}}
+  deploy:
+    needs: publish
+    permissions: {{}}
+    uses: nicodes/komizo/.github/workflows/deploy-packet.yml@{pin}
+    with: {{komizo-ref: {pin}}}
+  notify:
+    needs: deploy
+    if: ${{{{ !cancelled() && github.ref == 'refs/heads/main' }}}}
+    permissions: {{contents: read}}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: {{persist-credentials: false}}
+      - uses: ./.akros
+      - run: echo "Deploy completed"
+"#
+    );
+    repo.write(deploy_path, &deploy);
+    assert!(repo.findings().iter().any(|finding| {
+        finding.path == MERGE_PATH && finding.message.contains("Watch Deploy example")
+    }));
+    let merge = MERGE.replace("[ci]", "[ci, Deploy example]");
+    for bad in [
+        merge.replace("[completed]", "[requested]"),
+        merge.replace(
+            "types: [completed]",
+            "types: [completed]\n    branches: [other]",
+        ),
+    ] {
+        repo.write(MERGE_PATH, bad);
+        assert!(repo.findings().iter().any(|finding| {
+            finding.path == MERGE_PATH && finding.message.contains("Watch Deploy example")
+        }));
+    }
+    repo.write(MERGE_PATH, &merge);
+    let proof_findings = || {
+        repo.findings()
+            .into_iter()
+            .filter(|finding| [ci_path, deploy_path, MERGE_PATH].contains(&finding.path.as_str()))
+            .collect::<Vec<_>>()
+    };
+    assert!(proof_findings().is_empty(), "{:#?}", proof_findings());
+    for (old, new, message) in [
+        ("mise run test", "mise run test:lint", "runs mise run setup"),
+        (
+            "- run: mise run test",
+            "- if: false\n        run: mise run test",
+            "runs mise run setup",
+        ),
+        (
+            "- run: mise run test",
+            "- continue-on-error: true\n        run: mise run test",
+            "runs mise run setup",
+        ),
+        (
+            "  build-test:\n",
+            "  build-test:\n    continue-on-error: true\n",
+            "runs mise run setup",
+        ),
+        (
+            "github.ref == 'refs/heads/main' && (inputs.source == '' || inputs.source == github.sha)",
+            "github.ref == 'refs/heads/main'",
+            "runs mise run setup",
+        ),
+        (
+            "- run: mise run test",
+            "- run: mise run test\n        env: {MISE_TASK_SKIP_DEPENDS: 'true'}",
+            "runs mise run setup",
+        ),
+        (
+            "- run: mise run test",
+            "- run: mise run test\n      - if: ${{ !cancelled() }}\n        run: komizo packet publish",
+            "runs mise run setup",
+        ),
+        (
+            "[build-test, attest]",
+            "[attest]",
+            "jobs: deploy, notify, publish",
+        ),
+        (
+            "    needs: [build-test, attest]\n",
+            "    needs: [build-test, attest]\n    if: always()\n",
+            "jobs: deploy, notify, publish",
+        ),
+        (
+            "    needs: publish\n",
+            "    needs: publish\n    if: ${{ !cancelled() }}\n",
+            "jobs: deploy, notify",
+        ),
+        (
+            "branches: [main]",
+            "branches: [other]",
+            "every push to main",
+        ),
+        (
+            "branches: [main]",
+            "branches: [main], paths: [src/**]",
+            "every push to main",
+        ),
+    ] {
+        repo.write(deploy_path, deploy.replace(old, new));
+        assert!(
+            proof_findings().iter().any(|finding| {
+                finding.severity == Severity::Error && finding.message.contains(message)
+            }),
+            "{old} -> {new}: {:#?}",
+            proof_findings()
+        );
+    }
+    repo.write(ci_path, CI);
+    repo.write(MERGE_PATH, MERGE);
+    repo.write(
+        deploy_path,
+        deploy.replace("mise run test", "mise run test:lint"),
+    );
+    assert!(proof_findings().is_empty(), "{:#?}", proof_findings());
+}
+
+#[test]
+fn r_check_blacksmith_flex_is_only_for_scheduled_or_manual_workflows() {
+    let repo = Repository::new();
+    repo.write(
+        "akros.toml",
+        "version = 1\nstack = 'rust-cli'\n[check]\nblacksmith = true\n",
+    );
+    let nightly = ".github/workflows/nightly.yml";
+    let workflow = |events: &str, runner: &str| {
+        format!(
+            "on: {events}\npermissions: {{}}\njobs:\n  test:\n    permissions: {{}}\n    runs-on: {runner}\n"
+        )
+    };
+    let runner_findings = |path: &str| {
+        repo.findings()
+            .into_iter()
+            .filter(|finding| finding.rule == Rule::Runners && finding.path == path)
+            .map(|finding| finding.message)
+            .collect::<Vec<_>>()
+    };
+    let flex = "blacksmith-2vcpu-ubuntu-2404;scheduling=flex";
+    repo.write(nightly, workflow("[schedule, workflow_dispatch]", flex));
+    assert!(runner_findings(nightly).is_empty());
+    repo.write(
+        nightly,
+        workflow(
+            "workflow_dispatch",
+            "blacksmith-4vcpu-ubuntu-2204;scheduling=flex",
+        ),
+    );
+    assert_eq!(runner_findings(nightly).len(), 1);
+    let ci_path = ".github/workflows/ci.yml";
+    repo.write(
+        ci_path,
+        CI.replace("ubuntu-24.04", "blacksmith-2vcpu-ubuntu-2404"),
+    );
+    assert!(runner_findings(ci_path).is_empty());
+    repo.write(ci_path, CI.replace("ubuntu-24.04", flex));
+    assert!(runner_findings(ci_path)[0].contains("24 hours"));
+
+    let deploy_path = ".github/workflows/deploy.yml";
+    for (path, events) in [
+        (nightly, "[schedule, workflow_dispatch]"),
+        (deploy_path, "[push, workflow_dispatch]"),
+    ] {
+        let matrix = workflow(events, "${{ matrix.runner }}");
+        repo.write(path, format!("{matrix}    strategy:\n      matrix:\n        runner: [ubuntu-24.04]\n        include:\n          - runner: blacksmith-4vcpu-ubuntu-2404;scheduling=flex\n"));
+    }
+    assert!(runner_findings(nightly).is_empty());
+    assert!(runner_findings(deploy_path)[0].contains("24 hours"));
+    repo.write("akros.toml", "version = 1\nstack = 'rust-cli'\n");
+    assert_eq!(runner_findings(nightly).len(), 1);
+}
+
 const RELEASE: &str = r#"name: release
 on: workflow_dispatch
 permissions: {}

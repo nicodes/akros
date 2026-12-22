@@ -1,6 +1,7 @@
 name: merge
 on:
   workflow_run:
+    # When Deploy is main proof, add its workflow name here alongside ci.
     workflows: [ci]
     types: [completed]
   schedule:
