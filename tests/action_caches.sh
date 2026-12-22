@@ -10,11 +10,15 @@ repository=example/app
 ci="$repository/.github/workflows/ci.yml"
 
 # access CACHE EVENT REF WORKFLOW_REF [JOB_WORKFLOW_REF]: print the outputs on one line.
-# HEAD_INPUT sets the dispatch head input.
+# HEAD_INPUT, when set (even to an empty string), is passed as the dispatch head input;
+# when unset, the variable is absent, as when the step sees no head input at all.
 access() {
   : > "$GITHUB_OUTPUT"
-  AKROS_CACHE=$1 AKROS_EVENT=$2 AKROS_REF=$3 AKROS_WORKFLOW_REF=$4 AKROS_JOB_WORKFLOW_REF=${5-$4} \
-    AKROS_DISPATCH_HEAD=${HEAD_INPUT:-} AKROS_REPOSITORY=$repository bash "$caches" access > "$temporary/log"
+  local head_input=()
+  if [[ -n "${HEAD_INPUT+set}" ]]; then head_input=("AKROS_DISPATCH_HEAD=$HEAD_INPUT"); fi
+  env -u AKROS_DISPATCH_HEAD "${head_input[@]}" AKROS_CACHE="$1" AKROS_EVENT="$2" AKROS_REF="$3" \
+    AKROS_WORKFLOW_REF="$4" AKROS_JOB_WORKFLOW_REF="${5-$4}" AKROS_REPOSITORY="$repository" \
+    bash "$caches" access > "$temporary/log"
   paste -sd ' ' "$GITHUB_OUTPUT"
 }
 main="$ci@refs/heads/main"
@@ -36,6 +40,11 @@ head=0123456789abcdef0123456789abcdef01234567
 # A dependency-validation dispatch builds a proposed merge, so it only restores.
 [[ $(HEAD_INPUT=$head access cargo workflow_dispatch refs/heads/main "$main") == 'cargo=true cargo-target=false tools=false mode=read' ]]
 [[ $(HEAD_INPUT=$head access cargo push refs/heads/main "$main") == 'cargo=true cargo-target=false tools=false mode=write' ]]
+# The final-source dispatch sends head as an empty string or omits it; both are trusted.
+[[ $(HEAD_INPUT='' access cargo workflow_dispatch refs/heads/main "$main") == 'cargo=true cargo-target=false tools=false mode=write' ]]
+[[ $(unset HEAD_INPUT; access cargo workflow_dispatch refs/heads/main "$main") == 'cargo=true cargo-target=false tools=false mode=write' ]]
+# Any non-empty head, even whitespace, is a proposed merge.
+[[ $(HEAD_INPUT=' ' access cargo workflow_dispatch refs/heads/main "$main") == 'cargo=true cargo-target=false tools=false mode=read' ]]
 
 # Pushes elsewhere, other workflows such as releases, reusable workflows, other repositories
 # and other events get nothing.

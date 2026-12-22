@@ -9,7 +9,8 @@ inputs:
       Space-separated caches for the app: cargo (Cargo downloads), cargo-target (the Rust target
       directory) and tools (installed app tools). These steps save only in jobs defined in the
       repository's ci.yml on main for a push or a dispatch without a head input, and only restore
-      in its other pull request, merge queue and dispatch runs. GitHub's cache scopes and the job's cache-mode decide what a job may write.
+      in its other pull request, merge queue and dispatch runs. GitHub's cache scopes and the job's
+      cache-mode decide what a job may write.
     default: ""
   subject-path:
     description: Files to attest in attest mode

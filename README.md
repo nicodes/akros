@@ -218,7 +218,7 @@ The action uses these caches only in jobs defined in the repository's own `.gith
 
 Trusted runs of `main` code save: a push to `main`, or a dispatch on `main` with an empty `head` input. Pull request, merge queue and dependency-validation dispatch runs only restore. Other workflows, including releases, get no cache.
 
-The action identifies the workflow from `job.workflow_ref`. GitHub does not document that context for composite actions, and GitHub Enterprise Server lacks it. When it is empty, the action uses `github.workflow_ref` instead, which cannot tell a reusable workflow apart. When any cache is selected, the step logs which reference it used and the resulting mode.
+The action identifies the workflow from `job.workflow_ref`. GitHub does not document that context for composite actions, and GitHub Enterprise Server lacks it. When it is empty, the action uses `github.workflow_ref` instead. This happens on GitHub Enterprise Server, or if composite actions turn out not to see the context. That reference names the caller, so a reusable workflow called from `ci.yml` then gets `write` or `read` like its caller. When any cache is selected, the step logs which reference it used and the resulting mode, so the run shows whether that limit applies.
 
 These rules govern only the action's own steps. GitHub's cache scopes and the workflow's or job's `cache-mode` are the security boundary. Any job on `main` that may write caches can replace what later runs restore. Give only the push to `main` write access, and keep `cache-mode: read` for every other job.
 
