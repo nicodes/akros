@@ -1042,9 +1042,9 @@ fn r_check_points_each_delegation_cause_at_its_line() {
 }
 
 /// The queued preview caller from the Komizo README section "Queued pull request previews",
-/// copied verbatim from the `preview-queue-workflows` branch of nicodes/komizo at
-/// 9065aac338a801199c1594520dcf40dc014b4fd4. The queue check it must satisfy is Komizo's
-/// `actions/scripts/packet_preview.py` on main at c5d01ecdb4c7588f4f6ccdcdca02e986f1a836b2.
+/// copied verbatim from nicodes/komizo main at 588ec39e28774d6b208f32c15dd94ddbd41bf357, the
+/// commit whose `accept-packet-preview.yml` and `actions/scripts/packet_preview.py` the queued
+/// caller rules follow.
 const QUEUED_PREVIEW: &str = r#"concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && format('komizo-preview-pr-{0}', inputs.pr) || format('komizo-preview-run-{0}', github.run_id) }}
   cancel-in-progress: false
