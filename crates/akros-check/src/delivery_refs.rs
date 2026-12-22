@@ -1,29 +1,46 @@
-//! Align the duplicate Komizo commit references in app workflows with the commit that each
-//! workflow pins in `uses:`. Dependabot updates only the `uses:` pin, so the `komizo-ref` input
-//! and any checkout of the Komizo repository fall behind until they are rewritten.
+//! Align the `komizo-ref` input of each delegated job with the commit its workflow pins in `uses`.
+//! Dependabot updates only the `uses` pin, so the duplicated input falls behind until it is
+//! rewritten. The command edits exactly the values that `akros check` compares and nothing else.
 
-use crate::workflow::{is_commit_sha, komizo_provider};
+use crate::workflow::{CallFault, KomizoCall, is_commit_sha, komizo_call, owned_workflow};
 use akros_config::parse_yaml;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::Path;
 
-const ROOT: &str = ".github/workflows";
+pub const ROOT: &str = ".github/workflows";
 const PROVIDER_REPOSITORY: &str = "nicodes/komizo";
 const MAX_BYTES: u64 = 1024 * 1024;
+/// Candidate positions examined per value. More than this is treated as unlocatable.
+const MAX_CANDIDATES: usize = 64;
 
-/// One value that differs from the pinned commit.
+/// One `komizo-ref` value that differs from the pinned commit.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
     pub line: usize,
+    pub job: String,
     pub key: &'static str,
     pub from: String,
     pub to: String,
+    /// The line of the `uses` pin the new value comes from.
+    pub uses_line: usize,
 }
 
-/// A workflow the command will not rewrite, and why.
+/// A value the command leaves alone but the caller may want to review.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub path: String,
+    pub line: usize,
+    pub job: String,
+    pub key: &'static str,
+    pub value: String,
+    pub message: String,
+}
+
+/// A file the command will not rewrite, and why.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub path: String,
@@ -31,182 +48,413 @@ pub struct Refusal {
     pub message: String,
 }
 
+/// A failure that stops the command, naming the file it concerns.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure {
+    pub path: String,
+    pub message: String,
+}
+
 /// Every change the command would make, prepared without writing anything.
 #[derive(Debug, Default)]
 pub struct Plan {
     pub changes: Vec<Change>,
+    pub notices: Vec<Notice>,
     pub refusals: Vec<Refusal>,
-    rewrites: Vec<(String, String)>,
+    /// Path, original text and rewritten text of each file to replace, in path order.
+    rewrites: Vec<(String, String, String)>,
+}
+
+/// What `Plan::apply` did. A file is either fully replaced or untouched.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub replaced: Vec<String>,
+    pub not_replaced: Vec<String>,
+    pub failure: Option<Failure>,
 }
 
 impl Plan {
-    /// Write the prepared files. Refuses to write anything while any workflow was refused.
-    pub fn apply(&self, root: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        if !self.refusals.is_empty() {
-            return Err(
-                "refusing to rewrite delivery references until every refusal is resolved".into(),
-            );
-        }
-        for (path, source) in &self.rewrites {
-            fs::write(root.join(path), source)?;
-        }
-        Ok(())
+    /// The files that would be rewritten.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.rewrites.iter().map(|(path, _, _)| path.as_str())
     }
 
-    pub fn json(&self, check: bool, applied: bool) -> Value {
-        json!({
-            "version": 1,
-            "ok": self.refusals.is_empty() && (!check || self.changes.is_empty()),
-            "check": check,
-            "applied": applied,
-            "changes": self.changes.iter().map(|change| json!({
-                "path": change.path, "line": change.line, "key": change.key,
-                "from": change.from, "to": change.to,
-            })).collect::<Vec<_>>(),
-            "refusals": self.refusals.iter().map(|refusal| json!({
-                "path": refusal.path, "line": refusal.line, "message": refusal.message,
-            })).collect::<Vec<_>>(),
-        })
+    /// Replace each prepared file atomically, stopping at the first failure. Writes nothing
+    /// while any file was refused.
+    pub fn apply(&self, root: &Path) -> Outcome {
+        let mut outcome = Outcome::default();
+        if !self.refusals.is_empty() {
+            outcome.not_replaced = self.paths().map(str::to_owned).collect();
+            return outcome;
+        }
+        for (path, original, rewritten) in &self.rewrites {
+            if outcome.failure.is_some() {
+                outcome.not_replaced.push(path.clone());
+                continue;
+            }
+            match replace(&root.join(path), original, rewritten) {
+                Ok(()) => outcome.replaced.push(path.clone()),
+                Err(error) => {
+                    outcome.not_replaced.push(path.clone());
+                    outcome.failure = Some(Failure {
+                        path: path.clone(),
+                        message: error.to_string(),
+                    });
+                }
+            }
+        }
+        outcome
     }
 }
 
-/// Prepare the rewrite of every workflow directly under `.github/workflows`.
-pub fn plan(root: &Path) -> Result<Plan, Box<dyn std::error::Error>> {
+/// Write `rewritten` to a temporary file beside `target` with the same permissions, then rename
+/// it over `target`. The target holds either its old or its new text, never a partial write.
+fn replace(target: &Path, original: &str, rewritten: &str) -> io::Result<()> {
+    let directory = target.parent().unwrap_or(Path::new("."));
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = directory.join(format!(".{name}.akros-fix-{}.tmp", std::process::id()));
+    let result = (|| {
+        let metadata = fs::symlink_metadata(target)?;
+        if !metadata.is_file() || fs::read(target)? != original.as_bytes() {
+            return Err(io::Error::other(
+                "the file changed after it was read; run the command again",
+            ));
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(rewritten.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::set_permissions(&temporary, metadata.permissions())?;
+        fs::rename(&temporary, target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Prepare the alignment of every workflow directly under `.github/workflows`.
+pub fn plan(root: &Path) -> Result<Plan, Failure> {
     let mut plan = Plan::default();
     let directory = root.join(ROOT);
+    if !directory.is_dir() {
+        return Ok(plan);
+    }
+    let failure = |error: io::Error| Failure {
+        path: ROOT.to_owned(),
+        message: error.to_string(),
+    };
     let mut names = BTreeSet::new();
-    if directory.is_dir() {
-        for entry in fs::read_dir(&directory)? {
-            let name = entry?.file_name();
-            if let Some(name) = name.to_str()
-                && (name.ends_with(".yml") || name.ends_with(".yaml"))
-            {
-                names.insert(name.to_owned());
-            }
+    for entry in fs::read_dir(&directory).map_err(failure)? {
+        let name = entry.map_err(failure)?.file_name();
+        let lossy = name.to_string_lossy().into_owned();
+        if !(lossy.ends_with(".yml") || lossy.ends_with(".yaml")) {
+            continue;
         }
+        if name.to_str().is_none() {
+            plan.refusals.push(Refusal {
+                path: format!("{ROOT}/{lossy}"),
+                line: 1,
+                message: "The workflow file name is not UTF-8. Rename it or align it by hand"
+                    .to_owned(),
+            });
+            continue;
+        }
+        names.insert(lossy);
     }
     for name in names {
         let path = format!("{ROOT}/{name}");
-        let metadata = fs::symlink_metadata(root.join(&path))?;
-        let link = metadata.is_symlink();
-        if !link && !metadata.is_file() {
-            continue;
-        }
-        let refuse = |message: &str| Refusal {
+        let refuse = |message: String| Refusal {
             path: path.clone(),
             line: 1,
-            message: message.to_owned(),
+            message,
         };
-        if fs::metadata(root.join(&path))?.len() > MAX_BYTES {
-            plan.refusals
-                .push(refuse("Expected a workflow file no larger than 1 MiB"));
+        let file = directory.join(&name);
+        let link = match fs::symlink_metadata(&file) {
+            Ok(metadata) if metadata.is_dir() => continue,
+            Ok(metadata) => metadata.is_symlink(),
+            Err(error) => {
+                plan.refusals
+                    .push(refuse(format!("Could not inspect the workflow: {error}")));
+                continue;
+            }
+        };
+        let metadata = match fs::metadata(&file) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                plan.refusals.push(refuse(if link {
+                    format!("The workflow is a symbolic link to a missing file: {error}")
+                } else {
+                    format!("Could not inspect the workflow: {error}")
+                }));
+                continue;
+            }
+        };
+        if metadata.is_dir() {
             continue;
         }
-        let source = fs::read_to_string(root.join(&path))?;
-        match plan_source(&path, &source) {
-            Ok(Some(_)) if link => plan.refusals.push(refuse(
-                "This workflow is a symbolic link. Align its references in the linked file by hand",
-            )),
-            Ok(Some((rewritten, changes))) => {
-                plan.changes.extend(changes);
-                plan.rewrites.push((path, rewritten));
+        if !metadata.is_file() {
+            plan.refusals
+                .push(refuse("The workflow is not a regular file".to_owned()));
+            continue;
+        }
+        if metadata.len() > MAX_BYTES {
+            plan.refusals
+                .push(refuse("The workflow is larger than 1 MiB".to_owned()));
+            continue;
+        }
+        let bytes = match fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                plan.refusals
+                    .push(refuse(format!("Could not read the workflow: {error}")));
+                continue;
             }
-            Ok(None) => {}
-            Err(refusals) => plan.refusals.extend(refusals),
+        };
+        let Ok(source) = String::from_utf8(bytes) else {
+            plan.refusals
+                .push(refuse("The workflow is not UTF-8 text".to_owned()));
+            continue;
+        };
+        let file_plan = plan_source(&path, &source);
+        plan.notices.extend(file_plan.notices);
+        if !file_plan.refusals.is_empty() {
+            plan.refusals.extend(file_plan.refusals);
+            continue;
+        }
+        if let Some(rewritten) = file_plan.rewritten {
+            if link {
+                plan.refusals.push(refuse(
+                    "The workflow is a symbolic link. Align komizo-ref in the linked file by hand"
+                        .to_owned(),
+                ));
+                continue;
+            }
+            plan.changes.extend(file_plan.changes);
+            plan.rewrites.push((path, source, rewritten));
         }
     }
     Ok(plan)
 }
 
-struct Target {
-    key: &'static str,
-    from: String,
-    /// JSON pointer to the value in the parsed workflow.
-    pointer: String,
+/// Whether `akros fix delivery-refs` would align this workflow without refusing.
+pub(crate) fn aligns(path: &str, source: &str) -> bool {
+    let plan = plan_source(path, source);
+    plan.refusals.is_empty() && plan.rewritten.is_some()
 }
 
-/// Return the rewritten source and its changes, nothing when it is already aligned, or why the
-/// workflow cannot be rewritten mechanically.
-fn plan_source(path: &str, source: &str) -> Result<Option<(String, Vec<Change>)>, Vec<Refusal>> {
-    if !source.contains(PROVIDER_REPOSITORY) {
-        return Ok(None);
+#[derive(Debug, Default)]
+struct FilePlan {
+    changes: Vec<Change>,
+    notices: Vec<Notice>,
+    refusals: Vec<Refusal>,
+    rewritten: Option<String>,
+}
+
+struct Target {
+    job: String,
+    from: String,
+    pointer: String,
+    uses_line: usize,
+}
+
+fn plan_source(path: &str, source: &str) -> FilePlan {
+    let mut plan = FilePlan::default();
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if !owned_workflow(name) {
+        return plan;
     }
-    let refuse = |line: usize, message: String| Refusal {
+    let refusal = |line: usize, message: String| Refusal {
         path: path.to_owned(),
         line,
         message,
     };
-    let document = parse_yaml(path, source).map_err(|error| {
-        vec![refuse(
-            error.line().unwrap_or(1),
-            format!("Correct the workflow YAML first: {error}"),
-        )]
-    })?;
-    let Some(jobs) = document["jobs"].as_object() else {
-        return Ok(None);
-    };
-    let mut refusals = Vec::new();
-    let mut pins = BTreeSet::new();
-    let mut targets = Vec::new();
-    let mut callers = Vec::new();
-    for (name, job) in jobs {
-        let Some((provider, pin)) = job["uses"].as_str().and_then(|uses| uses.rsplit_once('@'))
-        else {
-            continue;
-        };
-        if komizo_provider(provider).is_none() {
-            continue;
-        }
-        if !is_commit_sha(pin) {
-            refusals.push(refuse(
-                key_line(source, name, "uses"),
-                format!("Pin {provider} in job {name} to a full commit SHA, not {pin}, before aligning its references"),
+    let document = match parse_yaml(path, source) {
+        Ok(document) => document,
+        Err(error) => {
+            plan.refusals.push(refusal(
+                error.line().unwrap_or(1),
+                format!("Correct the workflow YAML first: {error}"),
             ));
-            continue;
+            return plan;
         }
-        pins.insert(pin.to_owned());
-        callers.push(name);
+    };
+    let Some(jobs) = document["jobs"].as_object() else {
+        return plan;
+    };
+    let mut pins = BTreeSet::new();
+    let mut compared = Vec::new();
+    for (job_name, job) in jobs {
+        match komizo_call(name, job_name, job) {
+            KomizoCall::None
+            | KomizoCall::Invalid {
+                fault: CallFault::Route,
+                ..
+            } => {}
+            KomizoCall::Invalid { key, message, .. } => plan
+                .refusals
+                .push(refusal(key_line(source, job_name, key), message)),
+            KomizoCall::Compared { pin, .. } => {
+                pins.insert(pin.to_owned());
+                compared.push((job_name, pin.to_owned()));
+            }
+        }
     }
     if pins.len() > 1 {
-        refusals.push(refuse(
+        let jobs: Vec<_> = compared
+            .iter()
+            .map(|(job, pin)| format!("{job} at {pin}"))
+            .collect();
+        plan.refusals.push(refusal(
             1,
             format!(
                 "This workflow pins more than one Komizo commit ({}). Choose one commit by hand",
-                pins.iter().cloned().collect::<Vec<_>>().join(", ")
+                jobs.join(", ")
             ),
         ));
     }
-    let Some(pin) = pins.first().filter(|_| refusals.is_empty()).cloned() else {
-        return if refusals.is_empty() {
-            Ok(None)
-        } else {
-            Err(refusals)
-        };
+    if !plan.refusals.is_empty() {
+        return plan;
+    }
+    let Some(pin) = pins.into_iter().next() else {
+        return plan;
     };
-    for name in callers {
-        let pointer = format!("/jobs/{}/with/komizo-ref", escape(name));
+    let mut targets = Vec::new();
+    for (job_name, _) in &compared {
+        let pointer = format!("/jobs/{}/with/komizo-ref", escape(job_name));
+        let uses_pointer = format!("/jobs/{}/uses", escape(job_name));
+        let uses_line = document
+            .pointer(&uses_pointer)
+            .and_then(Value::as_str)
+            .and_then(|uses| {
+                let probe = format!("{uses}-");
+                match spans(path, source, &document, &uses_pointer, uses, &probe)[..] {
+                    [(start, _)] => Some(line_of(source, start)),
+                    _ => None,
+                }
+            })
+            .unwrap_or_else(|| key_line(source, job_name, "uses"));
         match document.pointer(&pointer) {
-            None => refusals.push(refuse(
-                key_line(source, name, "uses"),
-                format!("Add with: komizo-ref: {pin} to job {name} by hand"),
-            )),
-            Some(Value::String(value)) if value.contains("${{") => refusals.push(refuse(
-                key_line(source, name, "komizo-ref"),
-                format!("komizo-ref in job {name} is an expression. Replace it with {pin} by hand"),
-            )),
             Some(Value::String(value)) if *value == pin => {}
+            Some(Value::String(value)) if value.contains("${{") => plan.refusals.push(refusal(
+                key_line(source, job_name, "komizo-ref"),
+                format!(
+                    "komizo-ref in job {job_name} is an expression. Replace it by hand with {pin}"
+                ),
+            )),
             Some(Value::String(value)) => targets.push(Target {
-                key: "komizo-ref",
+                job: (*job_name).clone(),
                 from: value.clone(),
                 pointer,
+                uses_line,
             }),
-            Some(_) => refusals.push(refuse(
-                key_line(source, name, "komizo-ref"),
-                format!("komizo-ref in job {name} is not a string. Set it to {pin} by hand"),
+            None => plan.refusals.push(refusal(
+                key_line(source, job_name, "uses"),
+                format!("Job {job_name} passes no komizo-ref. Add with: komizo-ref: {pin} by hand"),
+            )),
+            Some(value) => plan.refusals.push(refusal(
+                key_line(source, job_name, "komizo-ref"),
+                format!(
+                    "komizo-ref in job {job_name} is {value}, not a string. Set it to {pin} by hand"
+                ),
             )),
         }
     }
-    for (name, job) in jobs {
+    notices(&mut plan, path, source, &document, jobs, &pin);
+    if !plan.refusals.is_empty() || targets.is_empty() {
+        return plan;
+    }
+    // Locate each value in the text. A span qualifies only if replacing it alone changes
+    // exactly that parsed value, which excludes comments, other keys and aliases.
+    let mut located = Vec::new();
+    for target in &targets {
+        match spans(path, source, &document, &target.pointer, &target.from, &pin)[..] {
+            [span] => located.push((span, target)),
+            ref found => plan.refusals.push(refusal(
+                key_line(source, &target.job, "komizo-ref"),
+                if found.is_empty() {
+                    format!(
+                        "Could not locate the value of komizo-ref in job {} in the file's text. Set it to {pin} by hand",
+                        target.job
+                    )
+                } else {
+                    format!(
+                        "Found komizo-ref of job {} at {} places in the file's text. Set it to {pin} by hand",
+                        target.job,
+                        found.len()
+                    )
+                },
+            )),
+        }
+    }
+    if !plan.refusals.is_empty() {
+        return plan;
+    }
+    located.sort_by_key(|((start, _), _)| *start);
+    if located.windows(2).any(|pair| pair[0].0.1 > pair[1].0.0) {
+        plan.refusals.push(refusal(
+            1,
+            format!("Two komizo-ref values share text. Set them to {pin} by hand"),
+        ));
+        return plan;
+    }
+    let mut rewritten = String::with_capacity(source.len());
+    let mut cursor = 0;
+    for ((start, end), target) in &located {
+        rewritten.push_str(&source[cursor..*start]);
+        rewritten.push_str(&pin);
+        cursor = *end;
+        plan.changes.push(Change {
+            path: path.to_owned(),
+            line: line_of(source, *start),
+            job: target.job.clone(),
+            key: "komizo-ref",
+            from: target.from.clone(),
+            to: pin.clone(),
+            uses_line: target.uses_line,
+        });
+    }
+    rewritten.push_str(&source[cursor..]);
+    let mut expected = document.clone();
+    for target in &targets {
+        if let Some(value) = expected.pointer_mut(&target.pointer) {
+            *value = Value::String(pin.clone());
+        }
+    }
+    let spans: Vec<_> = located.iter().map(|(span, _)| *span).collect();
+    if parse_yaml(path, &rewritten).ok().as_ref() != Some(&expected)
+        || !same_outside(source, &rewritten, &spans, pin.len())
+    {
+        plan.changes.clear();
+        plan.refusals.push(refusal(
+            1,
+            format!(
+                "Could not rewrite komizo-ref without changing other text. Set it to {pin} by hand"
+            ),
+        ));
+        return plan;
+    }
+    plan.rewritten = Some(rewritten);
+    plan
+}
+
+/// List checkouts of the Komizo repository at another commit. They are never edited, because
+/// `akros check` does not compare them with the pin.
+fn notices(
+    plan: &mut FilePlan,
+    path: &str,
+    source: &str,
+    document: &Value,
+    jobs: &serde_json::Map<String, Value>,
+    pin: &str,
+) {
+    for (job_name, job) in jobs {
         for (index, step) in job["steps"].as_array().into_iter().flatten().enumerate() {
             let checkout = step["uses"]
                 .as_str()
@@ -217,94 +465,91 @@ fn plan_source(path: &str, source: &str) -> Result<Option<(String, Vec<Change>)>
                 .is_some_and(|repository| {
                     repository.trim().eq_ignore_ascii_case(PROVIDER_REPOSITORY)
                 });
-            if !checkout || !provider {
+            let Some(reference) = step.pointer("/with/ref").and_then(Value::as_str) else {
+                continue;
+            };
+            if !checkout || !provider || !is_commit_sha(reference) || reference == pin {
                 continue;
             }
-            let pointer = format!("/jobs/{}/steps/{index}/with/ref", escape(name));
-            match document.pointer(&pointer) {
-                Some(Value::String(value)) if value.contains("${{") || *value == pin => {}
-                Some(Value::String(value)) if is_commit_sha(value) => targets.push(Target {
-                    key: "ref",
-                    from: value.clone(),
-                    pointer,
-                }),
-                None => {}
-                Some(value) => refusals.push(refuse(
-                    key_line(source, name, "ref"),
-                    format!(
-                        "Job {name} checks out {PROVIDER_REPOSITORY} at {}, which is not a commit. Set it to {pin} by hand",
-                        value.as_str().map_or_else(|| value.to_string(), str::to_owned)
-                    ),
-                )),
-            }
+            let pointer = format!("/jobs/{}/steps/{index}/with/ref", escape(job_name));
+            let probe = format!("{reference}-");
+            let line = match spans(path, source, document, &pointer, reference, &probe)[..] {
+                [(start, _)] => line_of(source, start),
+                _ => key_line(source, job_name, "ref"),
+            };
+            plan.notices.push(Notice {
+                path: path.to_owned(),
+                line,
+                job: job_name.clone(),
+                key: "ref",
+                value: reference.to_owned(),
+                message: format!(
+                    "Not changed; line {line} still references {reference}, a checkout of {PROVIDER_REPOSITORY} in job {job_name}, while the workflow pins {pin}"
+                ),
+            });
         }
     }
-    if !refusals.is_empty() {
-        return Err(refusals);
-    }
-    if targets.is_empty() {
-        return Ok(None);
+}
+
+/// The byte ranges of `from` in `source` that, replaced alone by `to`, change exactly the value
+/// at `pointer` in the parsed document and nothing else.
+fn spans(
+    path: &str,
+    source: &str,
+    document: &Value,
+    pointer: &str,
+    from: &str,
+    to: &str,
+) -> Vec<(usize, usize)> {
+    if from.is_empty() {
+        return Vec::new();
     }
     let mut expected = document.clone();
-    for target in &targets {
-        *expected
-            .pointer_mut(&target.pointer)
-            .expect("target exists") = Value::String(pin.clone());
-    }
-    let mut rewritten = source.to_owned();
-    let mut changes = Vec::new();
-    let replacements: BTreeSet<_> = targets
-        .iter()
-        .map(|target| (target.key, target.from.as_str()))
+    let Some(value) = expected.pointer_mut(pointer) else {
+        return Vec::new();
+    };
+    *value = Value::String(to.to_owned());
+    let word = |character: Option<char>| character.is_some_and(char::is_alphanumeric);
+    let candidates: Vec<_> = source
+        .match_indices(from)
+        .map(|(start, _)| (start, start + from.len()))
+        .filter(|&(start, end)| {
+            !word(source[..start].chars().next_back()) && !word(source[end..].chars().next())
+        })
         .collect();
-    for (key, from) in replacements {
-        let (next, lines) = replace_values(&rewritten, key, from, &pin);
-        rewritten = next;
-        changes.extend(lines.into_iter().map(|line| Change {
-            path: path.to_owned(),
-            line,
-            key,
-            from: from.to_owned(),
-            to: pin.clone(),
-        }));
+    if candidates.len() > MAX_CANDIDATES {
+        return Vec::new();
     }
-    changes.sort_by_key(|change| change.line);
-    if parse_yaml(path, &rewritten).ok().as_ref() != Some(&expected) {
-        return Err(vec![refuse(
-            changes.first().map_or(1, |change| change.line),
-            format!(
-                "The same value also appears outside the Komizo references. Set them to {pin} by hand"
-            ),
-        )]);
+    candidates
+        .into_iter()
+        .filter(|&(start, end)| {
+            let text = format!("{}{to}{}", &source[..start], &source[end..]);
+            parse_yaml(path, &text).ok().as_ref() == Some(&expected)
+        })
+        .collect()
+}
+
+/// Whether `rewritten` equals `source` everywhere outside the replaced spans.
+fn same_outside(source: &str, rewritten: &str, spans: &[(usize, usize)], width: usize) -> bool {
+    let mut original = 0;
+    let mut shifted = 0;
+    for &(start, end) in spans {
+        let gap = start - original;
+        if source.get(original..start) != rewritten.get(shifted..shifted + gap) {
+            return false;
+        }
+        original = end;
+        shifted += gap + width;
     }
-    Ok(Some((rewritten, changes)))
+    source.get(original..) == rewritten.get(shifted..)
+}
+
+fn line_of(source: &str, offset: usize) -> usize {
+    source[..offset].matches('\n').count() + 1
 }
 
 fn escape(token: &str) -> String {
     token.replace('~', "~0").replace('/', "~1")
-}
-
-/// Replace each `key: from` scalar outside comments with `to`, keeping its quoting and every other
-/// byte. Returns the new source and the one-based line of every replacement.
-fn replace_values(source: &str, key: &str, from: &str, to: &str) -> (String, Vec<usize>) {
-    let mut output = String::with_capacity(source.len());
-    let mut lines = Vec::new();
-    for (number, line) in source.split_inclusive('\n').enumerate() {
-        let code = &line[..comment_start(line)];
-        let mut cursor = 0;
-        let mut replaced = false;
-        while let Some((start, end)) = find_value(code, cursor, key, from) {
-            output.push_str(&line[cursor..start]);
-            output.push_str(to);
-            cursor = end;
-            replaced = true;
-        }
-        output.push_str(&line[cursor..]);
-        if replaced {
-            lines.push(number + 1);
-        }
-    }
-    (output, lines)
 }
 
 /// Find the next `key:` at or after `cursor`, returning the byte offset just past its colon.
@@ -312,7 +557,14 @@ fn find_key(code: &str, mut cursor: usize, key: &str) -> Option<usize> {
     while let Some(offset) = code[cursor..].find(key) {
         let start = cursor + offset;
         cursor = start + key.len();
-        let boundary = code[..start]
+        let before = code[..start].chars().next_back();
+        let quoted = matches!(before, Some('"' | '\''))
+            && code[cursor..].starts_with(before.unwrap_or_default());
+        if quoted {
+            cursor += 1;
+        }
+        let boundary_at = if quoted { start - 1 } else { start };
+        let boundary = code[..boundary_at]
             .chars()
             .next_back()
             .is_none_or(|before| before.is_whitespace() || matches!(before, '{' | ','));
@@ -327,50 +579,29 @@ fn find_key(code: &str, mut cursor: usize, key: &str) -> Option<usize> {
     None
 }
 
-/// Find the next `key: from` in `code`, returning the byte range of `from`.
-fn find_value(code: &str, mut cursor: usize, key: &str, from: &str) -> Option<(usize, usize)> {
-    while let Some(colon) = find_key(code, cursor, key) {
-        cursor = colon;
-        let after_colon = &code[colon..];
-        let value = after_colon.trim_start_matches([' ', '\t']);
-        if value.len() == after_colon.len() && !value.is_empty() {
-            continue;
-        }
-        let (quote, body) = match value.chars().next() {
-            Some(quote @ ('\'' | '"')) => (Some(quote), &value[1..]),
-            _ => (None, value),
-        };
-        if !body.starts_with(from) {
-            continue;
-        }
-        let content_start = code.len() - body.len();
-        let after = &body[from.len()..];
-        let closed = match quote {
-            Some(quote) => after.starts_with(quote),
-            None => after
-                .chars()
-                .next()
-                .is_none_or(|next| next.is_whitespace() || matches!(next, ',' | '}')),
-        };
-        if closed {
-            return Some((content_start, content_start + from.len()));
-        }
-    }
-    None
-}
-
-/// The byte offset where a line's comment begins, or its length when it has none.
-fn comment_start(line: &str) -> usize {
+/// The byte offset where a line's comment begins, or its length when it has none. A quote opens
+/// a quoted scalar only where a value starts, so a quote inside a plain scalar such as
+/// `echo "x # note` does not hide the comment that follows it.
+pub(crate) fn comment_start(line: &str) -> usize {
     let mut quote = None;
+    let mut value_start = true;
     let mut previous: Option<char> = None;
     for (index, character) in line.char_indices() {
-        let opens = previous
-            .is_none_or(|before| before.is_whitespace() || matches!(before, ':' | '{' | '[' | ','));
-        match (quote, character) {
-            (None, '\'' | '"') if opens => quote = Some(character),
-            (Some(open), _) if open == character => quote = None,
-            (None, '#') if previous.is_none_or(char::is_whitespace) => return index,
-            _ => {}
+        match quote {
+            Some(open) => {
+                if character == open {
+                    quote = None;
+                    value_start = false;
+                }
+            }
+            None => match character {
+                '#' if previous.is_none_or(char::is_whitespace) => return index,
+                '\'' | '"' if value_start => quote = Some(character),
+                ':' | ',' | '[' | '{' => value_start = true,
+                '-' if value_start => {}
+                _ if character.is_whitespace() => {}
+                _ => value_start = false,
+            },
         }
         previous = Some(character);
     }
@@ -442,73 +673,197 @@ mod tests {
 
     const OLD: &str = "13d3902afee594cac69f8a7a5a61980a6e2894a3";
     const NEW: &str = "f9aaa401b16055648cd2c92c620af7376b91e190";
+    const PATH: &str = ".github/workflows/deploy.yml";
 
     fn workflow(uses: &str, input: &str, checkout: &str) -> String {
         format!(
             "# Deploy the app\non:\n  push:\npermissions: {{}}\njobs:\n  publish:\n    permissions: {{packages: write}}\n    \
              uses: nicodes/komizo/.github/workflows/publish-packet.yml@{uses}  # pinned\n    \
-             with:\n      komizo-ref: '{input}' # keep in step\n  tools:\n    runs-on: ubuntu-24.04\n    \
+             with:\n      komizo-ref: '{input}' # keep in step with {input}\n  tools:\n    runs-on: ubuntu-24.04\n    \
              steps:\n      - uses: actions/checkout@v7\n        with:\n          repository: nicodes/komizo\n          \
              ref: \"{checkout}\"\n          path: _komizo\n"
         )
     }
 
-    #[test]
-    fn rewrites_only_the_duplicate_values() {
-        let source = workflow(NEW, OLD, OLD);
-        let (rewritten, changes) = plan_source("deploy.yml", &source).unwrap().unwrap();
-        assert_eq!(rewritten, workflow(NEW, NEW, NEW));
-        assert_eq!(
-            changes
-                .iter()
-                .map(|change| (change.line, change.key))
-                .collect::<Vec<_>>(),
-            [(10, "komizo-ref"), (17, "ref")]
-        );
-        assert!(plan_source("deploy.yml", &rewritten).unwrap().is_none());
+    fn call(job: &str, pin: &str, with: &str) -> String {
+        format!(
+            "  {job}:\n    uses: nicodes/komizo/.github/workflows/deploy-packet.yml@{pin}\n{with}"
+        )
+    }
+
+    fn rewritten(source: &str) -> String {
+        let plan = plan_source(PATH, source);
+        assert!(plan.refusals.is_empty(), "{:?}", plan.refusals);
+        plan.rewritten.expect("a rewrite")
+    }
+
+    fn refusal(source: &str) -> String {
+        let plan = plan_source(PATH, source);
+        assert!(plan.rewritten.is_none());
+        plan.refusals.first().expect("a refusal").message.clone()
     }
 
     #[test]
-    fn rewrites_flow_mappings_and_leaves_expressions() {
-        let source = format!(
-            "jobs:\n  publish:\n    uses: nicodes/komizo/.github/workflows/deploy-packet.yml@{NEW}\n    \
-             with: {{komizo-ref: {OLD}, other: {OLD}x}}\n  build:\n    steps:\n      - uses: actions/checkout@v7\n        \
-             with: {{repository: nicodes/komizo, ref: '${{{{ inputs.komizo-ref }}}}'}}\n"
+    fn rewrites_only_the_compared_input_and_lists_stale_checkouts() {
+        let source = workflow(NEW, OLD, OLD);
+        let plan = plan_source(PATH, &source);
+        // The comment that repeats the old commit and the checkout are left as they were.
+        let expected = source.replacen(
+            &format!("komizo-ref: '{OLD}'"),
+            &format!("komizo-ref: '{NEW}'"),
+            1,
         );
-        let (rewritten, _) = plan_source("deploy.yml", &source).unwrap().unwrap();
+        assert_eq!(plan.rewritten.as_deref(), Some(expected.as_str()));
         assert_eq!(
-            rewritten,
-            source.replacen(
-                &format!("komizo-ref: {OLD}"),
-                &format!("komizo-ref: {NEW}"),
-                1
+            plan.changes,
+            [Change {
+                path: PATH.to_owned(),
+                line: 10,
+                job: "publish".to_owned(),
+                key: "komizo-ref",
+                from: OLD.to_owned(),
+                to: NEW.to_owned(),
+                uses_line: 8,
+            }]
+        );
+        assert_eq!(plan.notices.len(), 1);
+        assert_eq!(plan.notices[0].line, 17);
+        assert!(
+            plan.notices[0]
+                .message
+                .starts_with("Not changed; line 17 still references")
+        );
+        let again = plan_source(PATH, &expected);
+        assert!(again.rewritten.is_none() && again.refusals.is_empty());
+        assert_eq!(again.notices.len(), 1);
+    }
+
+    #[test]
+    fn checkouts_never_refuse_or_change() {
+        for checkout in ["main", "v1", NEW] {
+            let plan = plan_source(PATH, &workflow(NEW, NEW, checkout));
+            assert!(
+                plan.refusals.is_empty() && plan.rewritten.is_none() && plan.notices.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn never_edits_a_comment_after_an_unbalanced_quote() {
+        let source = format!(
+            "jobs:\n{}    with: {{komizo-ref: {OLD}}}\n  notes:\n    runs-on: ubuntu-24.04\n    steps:\n      \
+             - run: echo \"unbalanced # komizo-ref: {OLD}\n",
+            call("publish", NEW, "")
+        );
+        assert_eq!(
+            comment_start("      - run: echo \"unbalanced # komizo-ref: x"),
+            30
+        );
+        let plan = plan_source(PATH, &source);
+        assert_eq!(plan.changes.len(), 1, "{plan:?}");
+        assert_eq!(
+            plan.rewritten.as_deref(),
+            Some(
+                source
+                    .replacen(
+                        &format!("komizo-ref: {OLD}}}"),
+                        &format!("komizo-ref: {NEW}}}"),
+                        1
+                    )
+                    .as_str()
             )
         );
     }
 
     #[test]
-    fn refuses_ambiguous_workflows() {
-        let two_pins = format!(
-            "jobs:\n  a:\n    uses: nicodes/komizo/.github/workflows/publish-packet.yml@{NEW}\n    with: {{komizo-ref: {NEW}}}\n  \
-             b:\n    uses: nicodes/komizo/.github/workflows/deploy-packet.yml@{OLD}\n    with: {{komizo-ref: {OLD}}}\n"
-        );
-        let shared = format!(
-            "jobs:\n  a:\n    uses: nicodes/komizo/.github/workflows/publish-packet.yml@{NEW}\n    with: {{komizo-ref: {OLD}}}\n  \
-             b:\n    uses: ./.github/workflows/local.yml\n    with: {{komizo-ref: {OLD}}}\n"
-        );
-        let missing = format!(
-            "jobs:\n  a:\n    uses: nicodes/komizo/.github/workflows/publish-packet.yml@{NEW}\n"
-        );
-        let branch = workflow(NEW, NEW, "main");
-        for (source, message) in [
-            (two_pins, "more than one Komizo commit"),
-            (shared, "outside the Komizo references"),
-            (missing, "Add with: komizo-ref"),
-            (branch, "not a commit"),
+    fn locates_quoted_keys_and_values_on_the_next_line() {
+        for with in [
+            format!("    with:\n      \"komizo-ref\": {OLD}\n"),
+            format!("    with:\n      komizo-ref:\n        {OLD}\n"),
+            format!("    with: {{'komizo-ref': \"{OLD}\", other: {OLD}x}}\n"),
         ] {
-            let refusals = plan_source("deploy.yml", &source).unwrap_err();
-            assert!(refusals[0].message.contains(message), "{refusals:?}");
+            let source = format!("jobs:\n{}", call("publish", NEW, &with));
+            assert_eq!(
+                rewritten(&source),
+                source
+                    .replacen(&format!("{OLD}\n"), &format!("{NEW}\n"), 1)
+                    .replacen(&format!("{OLD}\""), &format!("{NEW}\""), 1)
+            );
         }
+    }
+
+    #[test]
+    fn refuses_an_alias_with_an_accurate_reason() {
+        let source = format!(
+            "x-pin: &pin {OLD}\njobs:\n{}",
+            call("publish", NEW, "    with:\n      komizo-ref: *pin\n")
+        );
+        assert!(
+            refusal(&source).starts_with("Could not locate the value of komizo-ref in job publish"),
+            "{}",
+            refusal(&source)
+        );
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_align() {
+        let with = |value: &str| format!("    with: {{komizo-ref: {value}}}\n");
+        for (source, message) in [
+            (
+                format!(
+                    "jobs:\n{}{}",
+                    call("a", NEW, &with(NEW)),
+                    call("b", OLD, &with(OLD))
+                ),
+                "more than one Komizo commit",
+            ),
+            (
+                format!("jobs:\n{}", call("a", NEW, "")),
+                "passes no komizo-ref",
+            ),
+            (
+                format!("jobs:\n{}", call("a", NEW, &with("'${{ inputs.ref }}'"))),
+                "is an expression",
+            ),
+            (
+                format!("jobs:\n{}", call("a", NEW, &with("12345"))),
+                "not a string",
+            ),
+            (
+                format!("jobs:\n{}", call("a", NEW, &with("null"))),
+                "not a string",
+            ),
+            (
+                format!("jobs:\n{}", call("a", "main", &with(OLD))),
+                "to a full commit SHA",
+            ),
+            (
+                format!(
+                    "jobs:\n{}",
+                    call("a", NEW, &with(OLD)).replace("nicodes/komizo", "Nicodes/Komizo")
+                ),
+                "Akros matches the provider path exactly",
+            ),
+        ] {
+            assert!(
+                refusal(&source).contains(message),
+                "{message}: {}",
+                refusal(&source)
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_files_and_jobs_the_check_does_not_compare() {
+        let source = format!(
+            "jobs:\n{}",
+            call("a", NEW, &format!("    with: {{komizo-ref: {OLD}}}\n"))
+        );
+        let other = plan_source(".github/workflows/extra.yml", &source);
+        assert!(other.rewritten.is_none() && other.refusals.is_empty());
+        let misplaced = source.replace("deploy-packet.yml", "operations-packet.yml");
+        let plan = plan_source(PATH, &misplaced);
+        assert!(plan.rewritten.is_none() && plan.refusals.is_empty());
     }
 
     #[test]
@@ -518,5 +873,13 @@ mod tests {
         assert_eq!(key_line(&source, "publish", "uses"), 8);
         assert_eq!(key_line(&source, "tools", "ref"), 17);
         assert_eq!(key_line(&source, "missing", "uses"), 1);
+        assert_eq!(
+            key_line(
+                "jobs:\n  a:\n    with:\n      \"komizo-ref\": x\n",
+                "a",
+                "komizo-ref"
+            ),
+            4
+        );
     }
 }

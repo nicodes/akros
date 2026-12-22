@@ -6,6 +6,20 @@ use std::process::{Command, Output};
 const OLDER_AKROS: &str = "0123456789abcdef0123456789abcdef01234567";
 const PINNED: &str = "f9aaa401b16055648cd2c92c620af7376b91e190";
 const STALE: &str = "13d3902afee594cac69f8a7a5a61980a6e2894a3";
+const DEPLOY: &str = ".github/workflows/deploy.yml";
+const OPS: &str = ".github/workflows/ops.yml";
+const KEYS: &[&str] = &[
+    "applied",
+    "changes",
+    "check",
+    "error",
+    "not_replaced",
+    "notices",
+    "ok",
+    "refusals",
+    "replaced",
+    "version",
+];
 
 fn deploy(komizo_ref: &str, checkout_ref: &str) -> String {
     format!(
@@ -30,6 +44,14 @@ jobs:
     )
 }
 
+fn ops(komizo_ref: &str, padding: usize) -> String {
+    format!(
+        "{}on: {{schedule: [{{cron: '0 0 * * *'}}]}}\npermissions: {{}}\njobs:\n  operate:\n    \
+         uses: nicodes/komizo/.github/workflows/operations-packet.yml@{PINNED}\n    with: {{komizo-ref: {komizo_ref}}}\n",
+        "# padding\n".repeat(padding)
+    )
+}
+
 fn app() -> tempfile::TempDir {
     let app = tempfile::tempdir().unwrap();
     let root = app.path();
@@ -46,17 +68,21 @@ fn app() -> tempfile::TempDir {
     app
 }
 
-fn fix(root: &Path, arguments: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_akros"))
+fn command(root: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_akros"));
+    command
         .arg("fix")
         .args(arguments)
         .current_dir(root)
         .env("AKROS_CACHE", root.join("cache"))
         .env_remove("AKROS_ALLOW_DOWNLOAD")
         .env_remove("AKROS_DELEGATED")
-        .env_remove("AKROS_DEV")
-        .output()
-        .unwrap();
+        .env_remove("AKROS_DEV");
+    command
+}
+
+fn fix(root: &Path, arguments: &[&str]) -> Output {
+    let output = command(root, arguments).output().unwrap();
     // The fix runs in the installed binary and never fetches the app's pinned Akros.
     assert!(!root.join("cache").exists());
     output
@@ -66,66 +92,81 @@ fn stdout(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).unwrap()
 }
 
+fn report(output: &Output) -> serde_json::Value {
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let keys: Vec<_> = report.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(keys, KEYS, "{report}");
+    assert_eq!(report["version"], 1);
+    report
+}
+
+fn read(root: &Path, path: &str) -> String {
+    fs::read_to_string(root.join(path)).unwrap()
+}
+
+fn leftovers(root: &Path) -> Vec<String> {
+    fs::read_dir(root.join(".github/workflows"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("akros-fix"))
+        .collect()
+}
+
 #[test]
-fn fix_delivery_refs_rewrites_stale_references_and_is_idempotent() {
+fn fix_delivery_refs_rewrites_the_input_and_is_idempotent() {
     let app = app();
     let root = app.path();
-    let path = root.join(".github/workflows/deploy.yml");
-    fs::write(&path, deploy(STALE, STALE)).unwrap();
+    fs::write(root.join(DEPLOY), deploy(STALE, STALE)).unwrap();
+    // The checkout is never edited; it is reported as a notice.
+    let fixed = deploy(PINNED, STALE);
 
     let output = fix(root, &["delivery-refs", "--check"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(fs::read_to_string(&path).unwrap(), deploy(STALE, STALE));
-    assert!(stdout(&output).contains("would update .github/workflows/deploy.yml:11: komizo-ref"));
+    assert_eq!(read(root, DEPLOY), deploy(STALE, STALE));
+    assert!(stdout(&output).contains(&format!(
+        "would update {DEPLOY}:11: komizo-ref in job publish {STALE} -> {PINNED} (the commit pinned by uses at line 9)"
+    )));
 
     let output = fix(root, &["delivery-refs"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    assert_eq!(fs::read_to_string(&path).unwrap(), deploy(PINNED, PINNED));
+    assert_eq!(read(root, DEPLOY), fixed);
     assert_eq!(
         stdout(&output),
         format!(
-            "updated .github/workflows/deploy.yml:11: komizo-ref {STALE} -> {PINNED}\n\
-             updated .github/workflows/deploy.yml:17: ref {STALE} -> {PINNED}\n"
+            "updated {DEPLOY}:11: komizo-ref in job publish {STALE} -> {PINNED} (the commit pinned by uses at line 9)\n\
+             notice {DEPLOY}:17: Not changed; line 17 still references {STALE}, a checkout of nicodes/komizo in job smoke, while the workflow pins {PINNED}\n"
         )
     );
 
-    for arguments in [
-        &["delivery-refs"][..],
-        &["delivery-refs", "--check", "--format", "json"][..],
-    ] {
-        let output = fix(root, arguments);
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), deploy(PINNED, PINNED));
-        if arguments.len() > 1 {
-            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(report["version"], 1);
-            assert_eq!(report["ok"], true);
-            assert_eq!(report["changes"], serde_json::json!([]));
-        } else {
-            assert!(stdout(&output).contains("already match"));
-        }
-    }
+    let output = fix(root, &["delivery-refs"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(read(root, DEPLOY), fixed);
+    assert!(stdout(&output).contains("matches the pinned Komizo workflow commit"));
+
+    let output = fix(root, &["delivery-refs", "--check", "--format", "json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report = report(&output);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["error"], serde_json::Value::Null);
+    assert_eq!(report["changes"], serde_json::json!([]));
+    assert_eq!(report["notices"][0]["line"], 17);
+    assert_eq!(report["notices"][0]["value"], STALE);
 }
 
 #[test]
 fn fix_delivery_refs_reports_json_changes() {
     let app = app();
     let root = app.path();
-    fs::write(
-        root.join(".github/workflows/deploy.yml"),
-        deploy(STALE, PINNED),
-    )
-    .unwrap();
+    fs::write(root.join(DEPLOY), deploy(STALE, PINNED)).unwrap();
     let output = fix(root, &["delivery-refs", "--format", "json"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
-        report,
+        report(&output),
         serde_json::json!({
-            "version": 1, "ok": true, "check": false, "applied": true,
-            "changes": [{"path": ".github/workflows/deploy.yml", "line": 11,
-                         "key": "komizo-ref", "from": STALE, "to": PINNED}],
-            "refusals": [],
+            "version": 1, "ok": true, "check": false, "applied": true, "error": null,
+            "changes": [{"path": DEPLOY, "line": 11, "job": "publish", "key": "komizo-ref",
+                         "from": STALE, "to": PINNED, "uses_line": 9}],
+            "notices": [], "refusals": [], "replaced": [DEPLOY], "not_replaced": [],
         })
     );
 }
@@ -134,25 +175,193 @@ fn fix_delivery_refs_reports_json_changes() {
 fn fix_delivery_refs_refuses_ambiguous_workflows_without_writing() {
     let app = app();
     let root = app.path();
-    let stale = root.join(".github/workflows/deploy.yml");
-    fs::write(&stale, deploy(STALE, STALE)).unwrap();
-    let ambiguous = root.join(".github/workflows/ops.yml");
+    fs::write(root.join(DEPLOY), deploy(STALE, STALE)).unwrap();
     let source = format!(
         "on: {{schedule: [{{cron: '0 0 * * *'}}]}}\npermissions: {{}}\njobs:\n  \
          a:\n    uses: nicodes/komizo/.github/workflows/operations-packet.yml@{PINNED}\n    with: {{komizo-ref: {PINNED}}}\n  \
          b:\n    uses: nicodes/komizo/.github/workflows/operations-packet.yml@{STALE}\n    with: {{komizo-ref: {STALE}}}\n"
     );
-    fs::write(&ambiguous, &source).unwrap();
+    fs::write(root.join(OPS), &source).unwrap();
 
     let output = fix(root, &["delivery-refs"]);
     assert_eq!(output.status.code(), Some(65), "{output:?}");
     let text = stdout(&output);
-    assert!(text.contains(
-        "refused .github/workflows/ops.yml:1: This workflow pins more than one Komizo commit"
-    ));
+    assert!(text.contains(&format!(
+        "refused {OPS}:1: This workflow pins more than one Komizo commit"
+    )));
     assert!(text.contains("No workflow was changed"));
-    assert_eq!(fs::read_to_string(&stale).unwrap(), deploy(STALE, STALE));
-    assert_eq!(fs::read_to_string(&ambiguous).unwrap(), source);
+    assert_eq!(read(root, DEPLOY), deploy(STALE, STALE));
+    assert_eq!(read(root, OPS), source);
+
+    let report = report(&fix(root, &["delivery-refs", "--format=json"]));
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["refusals"][0]["path"], OPS);
+    assert_eq!(report["replaced"], serde_json::json!([]));
+    assert_eq!(report["not_replaced"], serde_json::json!([DEPLOY]));
+}
+
+/// A workflow file name, how to prepare it, and the refusal it must produce.
+#[cfg(unix)]
+type Case = (&'static str, fn(&Path), &'static str);
+
+#[cfg(unix)]
+#[test]
+fn fix_delivery_refs_names_unreadable_linked_and_oversized_files() {
+    use std::os::unix::fs::symlink;
+    let cases: [Case; 4] = [
+        (
+            "linked.yml",
+            |root| {
+                fs::write(root.join("target.yml"), deploy(STALE, PINNED)).unwrap();
+                fs::remove_file(root.join(DEPLOY)).unwrap();
+                symlink(root.join("target.yml"), root.join(DEPLOY)).unwrap();
+            },
+            "symbolic link. Align komizo-ref in the linked file by hand",
+        ),
+        (
+            "dangling.yml",
+            |root| {
+                symlink(
+                    root.join("missing.yml"),
+                    root.join(".github/workflows/dangling.yml"),
+                )
+                .unwrap()
+            },
+            "symbolic link to a missing file",
+        ),
+        (
+            "large.yml",
+            |root| {
+                fs::write(
+                    root.join(".github/workflows/large.yml"),
+                    "#".repeat(1024 * 1024 + 1),
+                )
+                .unwrap()
+            },
+            "larger than 1 MiB",
+        ),
+        (
+            "binary.yml",
+            |root| {
+                fs::write(
+                    root.join(".github/workflows/binary.yml"),
+                    [0xff, 0xfe, b'\n'],
+                )
+                .unwrap()
+            },
+            "not UTF-8 text",
+        ),
+    ];
+    for (name, prepare, message) in cases {
+        let app = app();
+        let root = app.path();
+        fs::write(root.join(DEPLOY), deploy(STALE, PINNED)).unwrap();
+        prepare(root);
+        let output = fix(root, &["delivery-refs", "--format", "json"]);
+        assert_eq!(output.status.code(), Some(65), "{name}: {output:?}");
+        let report = report(&output);
+        let refusal = &report["refusals"][0];
+        let expected = if name == "linked.yml" {
+            DEPLOY.to_owned()
+        } else {
+            format!(".github/workflows/{name}")
+        };
+        assert_eq!(refusal["path"], expected.as_str(), "{report}");
+        assert!(
+            refusal["message"].as_str().unwrap().contains(message),
+            "{report}"
+        );
+        assert_eq!(report["replaced"], serde_json::json!([]));
+    }
+}
+
+/// Run the fix under a small file-size limit, with the limit signal ignored so the write
+/// fails with an error, as on a full disk.
+#[cfg(unix)]
+fn limited(root: &Path, arguments: &str) -> Output {
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -f 8; trap '' XFSZ; exec \"$0\" fix {arguments}"
+        ))
+        .arg(env!("CARGO_BIN_EXE_akros"))
+        .current_dir(root)
+        .env("AKROS_CACHE", root.join("cache"))
+        .env_remove("AKROS_ALLOW_DOWNLOAD")
+        .env_remove("AKROS_DELEGATED")
+        .env_remove("AKROS_DEV")
+        .output()
+        .unwrap();
+    assert!(!root.join("cache").exists());
+    output
+}
+
+/// A file-size limit stands in for a full disk: the second, larger file cannot be written.
+#[cfg(unix)]
+#[test]
+fn fix_delivery_refs_never_leaves_a_partial_file() {
+    let app = app();
+    let root = app.path();
+    fs::write(root.join(DEPLOY), deploy(STALE, PINNED)).unwrap();
+    let large = ops(STALE, 8192);
+    fs::write(root.join(OPS), &large).unwrap();
+    assert!(deploy(STALE, PINNED).len() < 2048 && large.len() > 64 * 1024);
+
+    let output = limited(root, "delivery-refs --format json");
+    assert_eq!(output.status.code(), Some(74), "{output:?}");
+    let report = report(&output);
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["applied"], false);
+    assert_eq!(report["error"]["path"], OPS);
+    assert_eq!(report["replaced"], serde_json::json!([DEPLOY]));
+    assert_eq!(report["not_replaced"], serde_json::json!([OPS]));
+    assert_eq!(read(root, DEPLOY), deploy(PINNED, PINNED));
+    assert_eq!(read(root, OPS), large);
+    assert_eq!(leftovers(root), Vec::<String>::new());
+
+    let output = limited(root, "delivery-refs");
+    assert_eq!(output.status.code(), Some(74), "{output:?}");
+    let text = stdout(&output);
+    assert!(text.contains(&format!("not updated {OPS}:")), "{text}");
+    assert!(
+        text.contains(&format!("error {OPS}: could not replace the file")),
+        "{text}"
+    );
+    assert!(text.contains(&format!("not replaced {OPS}")), "{text}");
+
+    // Without the limit, the remaining file is still reported and then aligned.
+    assert_eq!(
+        fix(root, &["delivery-refs", "--check"]).status.code(),
+        Some(1)
+    );
+    assert_eq!(fix(root, &["delivery-refs"]).status.code(), Some(0));
+    assert_eq!(read(root, OPS), ops(PINNED, 8192));
+    assert_eq!(leftovers(root), Vec::<String>::new());
+}
+
+#[test]
+fn fix_reports_every_exit_path_with_the_same_json_keys() {
+    let outside = tempfile::tempdir().unwrap();
+    let output = fix(outside.path(), &["delivery-refs", "--format", "json"]);
+    assert_eq!(output.status.code(), Some(78), "{output:?}");
+    let missing = report(&output);
+    assert_eq!(missing["error"]["path"], "akros.toml");
+    assert_eq!(missing["check"], false);
+
+    let app = app();
+    let output = fix(
+        app.path(),
+        &["delivery-refs", "--check", "--format", "json", "--write"],
+    );
+    assert_eq!(output.status.code(), Some(64), "{output:?}");
+    let report = report(&output);
+    assert_eq!(report["check"], true);
+    assert!(
+        report["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Usage:")
+    );
 }
 
 #[test]
@@ -163,5 +372,9 @@ fn fix_rejects_unknown_subjects_and_flags() {
     }
     let output = fix(app.path(), &["--help"]);
     assert!(output.status.success());
-    assert!(stdout(&output).starts_with("Usage: akros fix delivery-refs"));
+    let help = stdout(&output);
+    assert!(help.starts_with("Usage: akros fix delivery-refs"));
+    for code in ["  0 ", "  1 ", "  64 ", "  65 ", "  74 ", "  78 "] {
+        assert!(help.contains(code), "{code}");
+    }
 }
