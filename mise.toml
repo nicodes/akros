@@ -44,7 +44,7 @@ run = [
 
 [tasks."test:unit"]
 description = "Run isolated behavior tests"
-run = ["bash tests/cli.sh", "bash tests/prepare_merge.sh", "bash tests/cargo_artifacts.sh test", "bash tests/release_assets.sh"]
+run = ["bash tests/cli.sh", "bash tests/prepare_merge.sh", "bash tests/cargo_artifacts.sh test", "bash tests/release_assets.sh", "bash tests/action_caches.sh"]
 
 [tasks."test:security"]
 description = "Run applicable security checks"

@@ -74,9 +74,59 @@ fn validation_and_publication_have_separate_cache_access() {
 
     let composite: serde_json::Value =
         serde_saphyr::from_str(include_str!("../../../actions/app/action.yml")).unwrap();
-    let cache_steps: Vec<_> = composite["runs"]["steps"]
-        .as_array()
-        .unwrap()
+    let steps = composite["runs"]["steps"].as_array().unwrap();
+    let step = |id: &str| steps.iter().find(|step| step["id"] == id).unwrap();
+    let access = step("cache");
+    assert_eq!(access["if"], "inputs.task == 'setup'");
+    assert_eq!(
+        access["run"],
+        "bash \"$GITHUB_ACTION_PATH/caches.sh\" access"
+    );
+    for (name, value) in [
+        ("AKROS_CACHE", "${{ inputs.cache }}"),
+        ("AKROS_EVENT", "${{ github.event_name }}"),
+        ("AKROS_REF", "${{ github.ref }}"),
+        ("AKROS_WORKFLOW_REF", "${{ github.workflow_ref }}"),
+        ("AKROS_JOB_WORKFLOW_REF", "${{ job.workflow_ref }}"),
+        ("AKROS_DISPATCH_HEAD", "${{ github.event.inputs.head }}"),
+        ("AKROS_REPOSITORY", "${{ github.repository }}"),
+        ("BASH_ENV", ""),
+    ] {
+        assert_eq!(access["env"][name], value);
+    }
+    let target = step("target");
+    assert_eq!(
+        target["if"],
+        "steps.cache.outputs.cargo-target == 'true' && steps.cache.outputs.mode != 'none'"
+    );
+    assert_eq!(
+        target["run"],
+        "bash \"$GITHUB_ACTION_PATH/caches.sh\" target"
+    );
+    assert_eq!(target["env"]["BASH_ENV"], "");
+
+    let tools = steps
+        .iter()
+        .find(|step| {
+            step["uses"]
+                .as_str()
+                .is_some_and(|action| action.starts_with("jdx/mise-action@"))
+        })
+        .unwrap();
+    assert_eq!(tools["if"], "inputs.task == 'setup'");
+    assert_eq!(
+        tools["with"]["cache"],
+        "${{ steps.cache.outputs.tools == 'true' && steps.cache.outputs.mode != 'none' }}"
+    );
+    assert_eq!(
+        tools["with"]["cache_save"],
+        "${{ steps.cache.outputs.tools == 'true' && steps.cache.outputs.mode == 'write' }}"
+    );
+    assert_eq!(tools["with"]["cache_key_prefix"], "akros-ci-mise-v1");
+    assert!(tools["with"]["cache_key"].is_null());
+    assert!(tools["with"]["cache_save_post"].is_null());
+
+    let cache_steps: Vec<_> = steps
         .iter()
         .filter(|step| {
             step["uses"]
@@ -84,21 +134,50 @@ fn validation_and_publication_have_separate_cache_access() {
                 .is_some_and(|action| action.starts_with("actions/cache"))
         })
         .collect();
-    let [save, restore] = cache_steps.as_slice() else {
-        panic!("expected separate cache save and restore steps");
+    // A step that can save must restore only its exact key, or a trusted save could
+    // re-publish an older entry under the new key.
+    for step in &cache_steps {
+        if step["uses"] != "actions/cache/restore@v6" {
+            assert_eq!(step["uses"], "actions/cache@v6");
+            assert!(step["with"]["restore-keys"].is_null(), "{step}");
+        }
+    }
+    let [downloads, downloads_restore, outputs, outputs_restore] = cache_steps.as_slice() else {
+        panic!("expected separate save and restore steps for each Cargo cache");
     };
-    assert_eq!(save["uses"], "actions/cache@v6");
-    assert_eq!(restore["uses"], "actions/cache/restore@v6");
-    let save_condition = save["if"].as_str().unwrap();
-    assert!(save_condition.contains("github.event_name == 'push'"));
-    assert!(save_condition.contains("github.ref == 'refs/heads/main'"));
-    assert!(save_condition.contains("/.github/workflows/ci.yml@refs/heads/main"));
-    assert!(!save_condition.contains("||"));
-    let restore_condition = restore["if"].as_str().unwrap();
-    assert!(restore_condition.contains("github.event_name"));
-    assert!(restore_condition.contains("/.github/workflows/ci.yml@"));
-    assert!(!restore_condition.contains("||"));
-    assert_eq!(restore["with"]["key"], save["with"]["key"]);
+    let lock = "${{ hashFiles('mise.lock', '**/Cargo.lock') }}";
+    for (save, restore, selection, prefix) in [
+        (
+            downloads,
+            downloads_restore,
+            "cargo",
+            "akros-ci-cargo-v2-${{ runner.os }}-${{ runner.arch }}-",
+        ),
+        (
+            outputs,
+            outputs_restore,
+            "cargo-target",
+            "akros-ci-cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-\
+             ${{ steps.target.outputs.image }}-${{ steps.target.outputs.toolchain }}-",
+        ),
+    ] {
+        assert_eq!(save["uses"], "actions/cache@v6");
+        assert_eq!(restore["uses"], "actions/cache/restore@v6");
+        let selected = format!("steps.cache.outputs.{selection} == 'true' && ");
+        assert_eq!(
+            save["if"],
+            format!("{selected}steps.cache.outputs.mode == 'write'")
+        );
+        assert_eq!(
+            restore["if"],
+            format!("{selected}steps.cache.outputs.mode == 'read'")
+        );
+        assert_eq!(save["with"]["key"], format!("{prefix}{lock}"));
+        assert_eq!(restore["with"]["key"], save["with"]["key"]);
+        assert_eq!(restore["with"]["restore-keys"], prefix);
+        assert_eq!(restore["with"]["path"], save["with"]["path"]);
+    }
+    assert_eq!(outputs["with"]["path"], "${{ steps.target.outputs.path }}");
 }
 
 #[test]
