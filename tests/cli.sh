@@ -30,6 +30,8 @@ status=0
 [[ $("$binary" check --help) == *'--explain <RULE>'* ]]
 [[ $("$binary" init --help) == *'--with-komizo'* ]]
 [[ $("$binary" merge --help) == *'--pr <NUMBER>'* ]]
+[[ $("$binary" fix --help) == 'Usage: akros fix delivery-refs'* ]]
+[[ "$help_output" == *'fix       Align duplicate references'* ]]
 
 status=0
 "$binary" init --stack rust-cli --with-komizo >/dev/null 2>&1 || status=$?

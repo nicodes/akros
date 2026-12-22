@@ -1,6 +1,6 @@
 use crate::expression::{self, Token};
 use crate::trusted::{self, TRUSTED};
-use crate::{Check, Rule, Scope};
+use crate::{Check, DeliveryCause, Rule, Scope};
 use akros_config::{accepts_dispatch_inputs, read_yaml};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -77,10 +77,7 @@ fn check_workflow(check: &mut Check<'_>, path: &str, name: &str) {
             return;
         }
     };
-    let owned = matches!(
-        name,
-        "ci.yml" | "release.yml" | "deploy.yml" | "ops.yml" | "merge.yml" | "preview.yml"
-    );
+    let owned = owned_workflow(name);
     let triggers = triggers(document.get("on"));
     if triggers.contains("pull_request_target") {
         check.report(
@@ -580,8 +577,59 @@ fn check_job(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    if owned
-        && !delegates_delivery(workflow, job, triggers)
+    let delegation = if owned {
+        delivery_delegation(workflow, name, job, triggers)
+    } else {
+        Delegation::Other
+    };
+    if let Delegation::Rejected(rejection) = delegation {
+        // This replaces the checkout and structure findings an ordinary job without steps
+        // would get. It falls back to the checkout rule where structure is exempted, so an
+        // exemption never turns a failing repository into a passing one.
+        let rule = if check.allows(Rule::Structure, path, None) {
+            Rule::Checkout
+        } else {
+            Rule::Structure
+        };
+        let line = check.job_line(path, name, rejection.key);
+        let mut message = rejection.message;
+        let mut fix = None;
+        if let Some(pin) = rejection.stale {
+            // Name the fix command only when it would align this file and refuse nothing
+            // anywhere. The plan is computed once per run and only within a small budget; the
+            // verdict never depends on it.
+            match check.delivery_plan() {
+                Some(plan)
+                    if plan.refusals.is_empty()
+                        && plan.changes.iter().any(|change| change.path == path) =>
+                {
+                    message.push_str(". Run akros fix delivery-refs");
+                    fix = Some(FIX_DELIVERY_REFS);
+                }
+                Some(plan)
+                    if !plan.refusals.is_empty()
+                        && plan.changes.iter().any(|change| change.path == path)
+                        && plan.refusals.iter().all(|refusal| refusal.path != path) =>
+                {
+                    let blockers: BTreeSet<_> = plan
+                        .refusals
+                        .iter()
+                        .map(|refusal| refusal.path.as_str())
+                        .collect();
+                    message.push_str(&format!(
+                        ". Set it to {pin} by hand, or resolve the refusal in {} and run akros fix delivery-refs",
+                        blockers.into_iter().collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                Some(_) => message.push_str(&format!(
+                    ". Set it to {pin} by hand, because akros fix delivery-refs cannot align this workflow"
+                )),
+                None => message.push_str(&format!(". Set it to {pin} by hand")),
+            }
+        }
+        check.report_with_fix(rule, path, line, message, fix, Some(rejection.cause));
+    } else if owned
+        && delegation == Delegation::Other
         && !delegates_ci(workflow, job)
         && !aggregates_ci(workflow, job, steps)
     {
@@ -679,38 +727,276 @@ fn check_job(
     }
 }
 
-fn delegates_delivery(workflow: &str, job: &Value, triggers: &BTreeSet<&str>) -> bool {
-    let Some((provider, pin)) = job["uses"]
+/// Komizo delivery workflows that each app workflow may call, and the events it may run on.
+const DELIVERY_ROUTES: &[(&str, &[&str], &[&str])] = &[
+    (
+        "deploy.yml",
+        &[
+            "attest-packet-private.yml",
+            "publish-packet.yml",
+            "deploy-packet.yml",
+        ],
+        &["push", "workflow_dispatch"],
+    ),
+    (
+        "preview.yml",
+        &[
+            "attest-packet-private.yml",
+            "publish-preview-packet.yml",
+            "preview-packet-effects.yml",
+            "dispatch-packet-preview.yml",
+        ],
+        &["issue_comment", "workflow_dispatch", "workflow_run"],
+    ),
+    (
+        "ops.yml",
+        &["operations-packet.yml"],
+        &["schedule", "workflow_dispatch"],
+    ),
+];
+
+const KOMIZO_WORKFLOWS: &str = "nicodes/komizo/.github/workflows/";
+
+const FIX_DELIVERY_REFS: &str = "Run akros fix delivery-refs to set komizo-ref to the commit pinned in uses, then review the diff.";
+
+/// Workflows whose jobs the check holds to the app workflow contract, including delegation.
+pub(crate) const OWNED_WORKFLOWS: &[&str] = &[
+    "ci.yml",
+    "release.yml",
+    "deploy.yml",
+    "ops.yml",
+    "merge.yml",
+    "preview.yml",
+];
+
+pub(crate) fn owned_workflow(name: &str) -> bool {
+    OWNED_WORKFLOWS.contains(&name)
+}
+
+/// Why a Komizo call is rejected before its reference input is compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallFault {
+    /// The provider path differs from the exact form only in letter case.
+    Case,
+    /// The provider workflow is not a delivery route for this app workflow.
+    Route,
+    /// The `uses` pin is not a full commit SHA.
+    Pin,
+}
+
+/// How a job's `uses` relates to the delegation contract, up to its reference input. Both
+/// `akros check` and `akros fix delivery-refs` use this, so they agree on what a Komizo call is.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KomizoCall<'a> {
+    /// Not a call to a Komizo provider workflow, so the ordinary job rules apply.
+    None,
+    /// A Komizo call that the check rejects before it compares `komizo-ref`.
+    Invalid {
+        fault: CallFault,
+        key: &'static str,
+        message: String,
+    },
+    /// A call whose `komizo-ref` the check compares with `pin`.
+    Compared {
+        provider: &'a str,
+        pin: &'a str,
+        events: &'static [&'static str],
+    },
+}
+
+pub(crate) fn komizo_call<'a>(workflow: &str, name: &str, job: &'a Value) -> KomizoCall<'a> {
+    let Some((action, pin)) = job["uses"]
         .as_str()
         .and_then(|action| action.rsplit_once('@'))
     else {
-        return false;
+        return KomizoCall::None;
     };
-    let Some(provider) = komizo_provider(provider) else {
-        return false;
+    let Some(prefix) = action
+        .get(..KOMIZO_WORKFLOWS.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(KOMIZO_WORKFLOWS))
+    else {
+        return KomizoCall::None;
     };
-    let events: &[&str] = match (workflow, provider) {
-        (
-            "deploy.yml",
-            "attest-packet-private.yml" | "publish-packet.yml" | "deploy-packet.yml",
-        ) => &["push", "workflow_dispatch"],
-        (
-            "preview.yml",
-            "attest-packet-private.yml"
-            | "publish-preview-packet.yml"
-            | "preview-packet-effects.yml",
-        ) => &["issue_comment", "workflow_dispatch", "workflow_run"],
-        ("preview.yml", "dispatch-packet-preview.yml") => {
-            &["issue_comment", "workflow_dispatch", "workflow_run"]
+    // A job with steps is not a workflow call at all, so its ordinary job findings stand.
+    if job.get("steps").is_some() {
+        return KomizoCall::None;
+    }
+    let provider = &action[KOMIZO_WORKFLOWS.len()..];
+    let invalid = |fault, key, message| KomizoCall::Invalid {
+        fault,
+        key,
+        message,
+    };
+    if prefix != KOMIZO_WORKFLOWS {
+        return invalid(
+            CallFault::Case,
+            "uses",
+            format!(
+                "Write uses in job {name} as {KOMIZO_WORKFLOWS}{provider}@{pin}. Akros matches the provider path exactly"
+            ),
+        );
+    }
+    let route = DELIVERY_ROUTES
+        .iter()
+        .find(|(file, providers, _)| *file == workflow && providers.contains(&provider));
+    let Some((_, _, events)) = route else {
+        let known: Vec<_> = DELIVERY_ROUTES
+            .iter()
+            .filter(|(_, providers, _)| providers.contains(&provider))
+            .map(|(file, _, _)| *file)
+            .collect();
+        let message = if known.is_empty() {
+            let allowed = DELIVERY_ROUTES
+                .iter()
+                .find(|(file, _, _)| *file == workflow)
+                .map_or_else(
+                    || {
+                        "none, because only deploy.yml, preview.yml and ops.yml delegate delivery"
+                            .to_owned()
+                    },
+                    |(_, providers, _)| providers.join(", "),
+                );
+            format!(
+                "Job {name} calls unknown Komizo provider workflow {provider}. {workflow} may call: {allowed}"
+            )
+        } else {
+            format!(
+                "Job {name} calls Komizo provider workflow {provider}, which belongs in {}, not {workflow}",
+                known.join(" or ")
+            )
+        };
+        return invalid(CallFault::Route, "uses", message);
+    };
+    if !is_commit_sha(pin) {
+        return invalid(
+            CallFault::Pin,
+            "uses",
+            format!(
+                "Pin {action} in job {name} to a full commit SHA, not {pin}, and pass the same SHA as komizo-ref"
+            ),
+        );
+    }
+    KomizoCall::Compared {
+        provider,
+        pin,
+        events,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Delegation {
+    /// The job hands delivery to a pinned Komizo workflow.
+    Delegates,
+    /// The job does not call a Komizo workflow, so the ordinary job rules apply.
+    Other,
+    /// The job calls a Komizo workflow but breaks the delegation contract.
+    Rejected(Rejection),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Rejection {
+    message: String,
+    /// The job key whose line the finding points to.
+    key: &'static str,
+    /// The pinned commit, when the only fault is a literal `komizo-ref` with another value.
+    /// The finding then names the fix command if that command can align the file.
+    stale: Option<String>,
+    cause: DeliveryCause,
+}
+
+fn rejected(cause: DeliveryCause, key: &'static str, message: String) -> Delegation {
+    Delegation::Rejected(Rejection {
+        message,
+        key,
+        stale: None,
+        cause,
+    })
+}
+
+fn delivery_delegation(
+    workflow: &str,
+    name: &str,
+    job: &Value,
+    triggers: &BTreeSet<&str>,
+) -> Delegation {
+    let (provider, pin, events) = match komizo_call(workflow, name, job) {
+        KomizoCall::None => return Delegation::Other,
+        KomizoCall::Invalid {
+            fault,
+            key,
+            message,
+        } => {
+            let cause = match fault {
+                CallFault::Case => DeliveryCause::Case,
+                CallFault::Route => DeliveryCause::Route,
+                CallFault::Pin => DeliveryCause::Pin,
+            };
+            return rejected(cause, key, message);
         }
-        ("ops.yml", "operations-packet.yml") => &["schedule", "workflow_dispatch"],
-        _ => return false,
+        KomizoCall::Compared {
+            provider,
+            pin,
+            events,
+        } => (provider, pin, events),
     };
-    is_commit_sha(pin)
-        && job.pointer("/with/komizo-ref").and_then(Value::as_str) == Some(pin)
-        && job.get("steps").is_none()
-        && job.get("runs-on").is_none()
-        && triggers.iter().all(|event| events.contains(event))
+    match job.pointer("/with/komizo-ref") {
+        None => {
+            return rejected(
+                DeliveryCause::MissingRef,
+                "uses",
+                format!(
+                    "Job {name} must pass with: komizo-ref: {pin}, the workflow commit pinned in uses. Add it by hand"
+                ),
+            );
+        }
+        Some(Value::String(reference)) if reference == pin => {}
+        Some(Value::String(reference)) if reference.contains("${{") => {
+            return rejected(
+                DeliveryCause::NonLiteralRef,
+                "komizo-ref",
+                format!(
+                    "komizo-ref in job {name} is an expression. Replace it by hand with the pinned workflow commit {pin}"
+                ),
+            );
+        }
+        Some(Value::String(reference)) => {
+            return Delegation::Rejected(Rejection {
+                message: format!(
+                    "komizo-ref {reference} in job {name} must equal the pinned workflow commit {pin}"
+                ),
+                key: "komizo-ref",
+                stale: Some(pin.to_owned()),
+                cause: DeliveryCause::StaleRef,
+            });
+        }
+        Some(reference) => {
+            return rejected(
+                DeliveryCause::NonLiteralRef,
+                "komizo-ref",
+                format!(
+                    "komizo-ref in job {name} must be the string {pin}, the pinned workflow commit, not {reference}. Set it by hand"
+                ),
+            );
+        }
+    }
+    if job.get("runs-on").is_some() {
+        return rejected(
+            DeliveryCause::RunsOn,
+            "runs-on",
+            format!("Remove runs-on from job {name}. The Komizo workflow chooses its runner"),
+        );
+    }
+    if let Some(event) = triggers.iter().find(|event| !events.contains(event)) {
+        return rejected(
+            DeliveryCause::Trigger,
+            "uses",
+            format!(
+                "Remove the {event} trigger from {workflow}. Job {name} delegates to {provider}, which runs only on {}",
+                events.join(", ")
+            ),
+        );
+    }
+    Delegation::Delegates
 }
 
 fn delegates_ci(workflow: &str, job: &Value) -> bool {
@@ -802,7 +1088,7 @@ fn check_use(check: &mut Check<'_>, path: &str, reference: &str) {
     }
 }
 
-fn is_commit_sha(pin: &str) -> bool {
+pub(crate) fn is_commit_sha(pin: &str) -> bool {
     pin.len() == 40
         && pin
             .bytes()
@@ -977,17 +1263,43 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const PIN: &str = "f9aaa401b16055648cd2c92c620af7376b91e190";
+    const STALE: &str = "13d3902afee594cac69f8a7a5a61980a6e2894a3";
+
+    fn delegates(workflow: &str, job: &Value, triggers: &BTreeSet<&str>) -> bool {
+        delivery_delegation(workflow, "publish", job, triggers) == Delegation::Delegates
+    }
+
+    fn rejection(workflow: &str, job: &Value, triggers: &[&str]) -> Rejection {
+        match delivery_delegation(
+            workflow,
+            "publish",
+            job,
+            &triggers.iter().copied().collect(),
+        ) {
+            Delegation::Rejected(rejection) => rejection,
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+    }
+
+    fn call(provider: &str, with: Value) -> Value {
+        json!({
+            "uses": format!("nicodes/komizo/.github/workflows/{provider}@{PIN}"),
+            "with": with,
+        })
+    }
+
     #[test]
     fn preview_packet_routes_admit_only_pinned_providers_and_read_only_pr_scope() {
-        let pin = "f9aaa401b16055648cd2c92c620af7376b91e190";
+        let pin = PIN;
         let events = BTreeSet::from(["issue_comment", "workflow_dispatch"]);
         let declaration = json!({
             "uses": format!("nicodes/komizo/.github/workflows/publish-preview-packet.yml@{pin}"),
             "with": {"komizo-ref": pin},
         });
-        assert!(delegates_delivery("preview.yml", &declaration, &events));
-        assert!(!delegates_delivery("deploy.yml", &declaration, &events));
-        assert!(!delegates_delivery(
+        assert!(delegates("preview.yml", &declaration, &events));
+        assert!(!delegates("deploy.yml", &declaration, &events));
+        assert!(!delegates(
             "preview.yml",
             &declaration,
             &BTreeSet::from(["pull_request_target"]),
@@ -1004,5 +1316,126 @@ mod tests {
             write.as_object().unwrap(),
             &events
         ));
+    }
+
+    #[test]
+    fn mismatched_komizo_ref_names_both_commits_and_the_fix_command() {
+        let job = call("deploy-packet.yml", json!({"komizo-ref": STALE}));
+        let rejection = rejection("deploy.yml", &job, &["push"]);
+        assert_eq!(
+            rejection.message,
+            format!(
+                "komizo-ref {STALE} in job publish must equal the pinned workflow commit {PIN}"
+            )
+        );
+        assert_eq!(rejection.key, "komizo-ref");
+        assert_eq!(rejection.stale.as_deref(), Some(PIN));
+    }
+
+    #[test]
+    fn non_literal_komizo_refs_ask_for_a_manual_change() {
+        for (value, message) in [
+            (
+                json!("${{ inputs.ref }}"),
+                "is an expression. Replace it by hand",
+            ),
+            (json!(null), "must be the string"),
+            (json!(12345), "must be the string"),
+        ] {
+            let job = call("deploy-packet.yml", json!({"komizo-ref": value}));
+            let rejection = rejection("deploy.yml", &job, &["push"]);
+            assert!(rejection.message.contains(message), "{rejection:?}");
+            assert!(rejection.stale.is_none());
+        }
+    }
+
+    #[test]
+    fn provider_path_case_is_one_definition_for_check_and_fix() {
+        let job = json!({
+            "uses": format!("Nicodes/Komizo/.github/workflows/deploy-packet.yml@{PIN}"),
+            "with": {"komizo-ref": PIN},
+        });
+        let rejection = rejection("deploy.yml", &job, &["push"]);
+        assert!(
+            rejection
+                .message
+                .contains("matches the provider path exactly")
+        );
+        assert!(matches!(
+            komizo_call("deploy.yml", "publish", &job),
+            KomizoCall::Invalid {
+                fault: CallFault::Case,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn missing_komizo_ref_names_the_value_to_pass() {
+        let rejection = rejection(
+            "deploy.yml",
+            &call("publish-packet.yml", json!({})),
+            &["push"],
+        );
+        assert_eq!(
+            rejection.message,
+            format!(
+                "Job publish must pass with: komizo-ref: {PIN}, the workflow commit pinned in uses. Add it by hand"
+            )
+        );
+        assert_eq!(rejection.key, "uses");
+    }
+
+    #[test]
+    fn unknown_or_misplaced_provider_workflows_are_named() {
+        let with = json!({"komizo-ref": PIN});
+        let unknown = rejection(
+            "deploy.yml",
+            &call("deploy-packets.yml", with.clone()),
+            &["push"],
+        );
+        assert_eq!(
+            unknown.message,
+            "Job publish calls unknown Komizo provider workflow deploy-packets.yml. deploy.yml may call: attest-packet-private.yml, publish-packet.yml, deploy-packet.yml"
+        );
+        assert!(unknown.stale.is_none());
+        let misplaced = rejection(
+            "deploy.yml",
+            &call("operations-packet.yml", with.clone()),
+            &["push"],
+        );
+        assert!(
+            misplaced
+                .message
+                .contains("belongs in ops.yml, not deploy.yml"),
+            "{misplaced:?}"
+        );
+        let trigger = rejection(
+            "deploy.yml",
+            &call("deploy-packet.yml", with),
+            &["push", "pull_request"],
+        );
+        assert!(
+            trigger
+                .message
+                .starts_with("Remove the pull_request trigger"),
+            "{trigger:?}"
+        );
+    }
+
+    #[test]
+    fn jobs_with_steps_and_other_calls_keep_the_ordinary_rules() {
+        let mut job = call("deploy-packet.yml", json!({"komizo-ref": STALE}));
+        job["steps"] = json!([]);
+        let triggers = BTreeSet::from(["push"]);
+        assert_eq!(
+            delivery_delegation("deploy.yml", "publish", &job, &triggers),
+            Delegation::Other
+        );
+        let local = json!({"uses": "./.github/workflows/ci.yml"});
+        assert_eq!(
+            delivery_delegation("deploy.yml", "publish", &local, &triggers),
+            Delegation::Other
+        );
     }
 }

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod delivery_refs;
 mod dependency_paths;
 mod documentation;
 mod expression;
@@ -24,6 +25,32 @@ pub struct Finding {
     pub path: String,
     pub line: usize,
     pub message: String,
+    /// A concrete next step for this finding, in place of the rule's general fix.
+    hint: Option<&'static str>,
+    /// Why a job that calls a Komizo workflow breaks the delegation contract.
+    delivery: Option<DeliveryCause>,
+}
+
+/// The cause of a finding about a job that calls a Komizo delivery workflow. Only
+/// [`DeliveryCause::StaleRef`] is something `akros fix delivery-refs` can change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryCause {
+    /// `komizo-ref` is a literal other than the pinned commit.
+    StaleRef,
+    /// `komizo-ref` is missing.
+    MissingRef,
+    /// `komizo-ref` is an expression or not a string.
+    NonLiteralRef,
+    /// The `uses` pin is not a full commit SHA.
+    Pin,
+    /// The provider path differs from the exact form only in letter case.
+    Case,
+    /// The provider workflow is unknown or belongs in another app workflow.
+    Route,
+    /// The delegated job sets `runs-on`.
+    RunsOn,
+    /// The app workflow has a trigger that the delivery route does not allow.
+    Trigger,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,8 +91,14 @@ impl Finding {
         })
     }
 
+    /// The delegation cause, when this finding is about a job that calls a Komizo workflow.
+    pub fn delivery_cause(&self) -> Option<DeliveryCause> {
+        self.delivery
+    }
+
     pub fn fix(&self) -> &'static str {
-        explain(self.rule.id()).expect("every check rule has a fix")
+        self.hint
+            .unwrap_or_else(|| explain(self.rule.id()).expect("every check rule has a fix"))
     }
 
     pub fn annotation(&self) -> String {
@@ -228,6 +261,8 @@ fn check_loaded(
         root,
         config,
         findings: Vec::new(),
+        delivery_plan: None,
+        job_lines: None,
     };
 
     check.pin();
@@ -247,6 +282,11 @@ struct Check<'a> {
     root: &'a Path,
     config: &'a Config,
     findings: Vec<Finding>,
+    /// What `akros fix delivery-refs` would do, planned at most once per check run and only
+    /// when a finding needs it. `Some(None)` means the workflows exceed the hint budget.
+    delivery_plan: Option<Option<delivery_refs::Plan>>,
+    /// The job line index of the last workflow that needed one, so each file is scanned once.
+    job_lines: Option<(String, delivery_refs::JobIndex)>,
 }
 
 enum Scope<'a> {
@@ -271,19 +311,71 @@ impl Check<'_> {
         scope: Option<Scope<'_>>,
         message: impl Into<String>,
     ) {
-        if self.config.check.allow.iter().any(|entry| {
+        if !self.allows(rule, path, scope.as_ref()) {
+            self.report_required(rule, path, line, message);
+        }
+    }
+
+    /// Whether the repository exempts this rule at this path and scope.
+    fn allows(&self, rule: Rule, path: &str, scope: Option<&Scope<'_>>) -> bool {
+        self.config.check.allow.iter().any(|entry| {
             entry.rule == rule
                 && entry.path == path
-                && match (&scope, &entry.job, &entry.task) {
+                && match (scope, &entry.job, &entry.task) {
                     (_, None, None) => true,
                     (Some(Scope::Job(name)), Some(job), None) => name == job,
                     (Some(Scope::Task(name)), None, Some(task)) => name == task,
                     _ => false,
                 }
-        }) {
-            return;
+        })
+    }
+
+    /// Report an unscoped finding at a line, with a concrete next step when one is known.
+    fn report_with_fix(
+        &mut self,
+        rule: Rule,
+        path: &str,
+        line: usize,
+        message: impl Into<String>,
+        fix: Option<&'static str>,
+        delivery: Option<DeliveryCause>,
+    ) {
+        if !self.allows(rule, path, None) {
+            self.report_required(rule, path, line, message);
+            if let Some(finding) = self.findings.last_mut() {
+                finding.hint = fix;
+                finding.delivery = delivery;
+            }
         }
-        self.report_required(rule, path, line, message);
+    }
+
+    /// The fix command's plan for every workflow it may edit, computed once per run. `None`
+    /// when the workflows exceed the budget for a hint, so a large pull request cannot make
+    /// the check slow.
+    fn delivery_plan(&mut self) -> Option<&delivery_refs::Plan> {
+        if self.delivery_plan.is_none() {
+            self.delivery_plan = Some(delivery_refs::plan_within(
+                self.root,
+                delivery_refs::HINT_BUDGET_BYTES,
+            ));
+        }
+        self.delivery_plan.as_ref().and_then(Option::as_ref)
+    }
+
+    /// The one-based line of `key` in `job` of a workflow, else the job's line, else 1. The
+    /// file is read and indexed once however many of its jobs are reported.
+    fn job_line(&mut self, path: &str, job: &str, key: &str) -> usize {
+        if self
+            .job_lines
+            .as_ref()
+            .is_none_or(|(indexed, _)| indexed != path)
+        {
+            let source = delivery_refs::read_capped(&self.root.join(path)).unwrap_or_default();
+            self.job_lines = Some((path.to_owned(), delivery_refs::JobIndex::new(&source)));
+        }
+        self.job_lines
+            .as_ref()
+            .map_or(1, |(_, index)| index.key_line(job, key))
     }
 
     fn report_required(&mut self, rule: Rule, path: &str, line: usize, message: impl Into<String>) {
@@ -302,6 +394,8 @@ impl Check<'_> {
             path: path.to_owned(),
             line,
             message: message.into(),
+            hint: None,
+            delivery: None,
         });
     }
 
