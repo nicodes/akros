@@ -83,6 +83,15 @@ fn repository_references_and_commit_identities_meet_the_public_policy() {
         format!("{base}..HEAD")
     };
     let head = String::from_utf8(git(&root, &["rev-parse", "HEAD"])).unwrap();
+    let event_name = env::var("GITHUB_EVENT_NAME").ok();
+    let event = env::var_os("GITHUB_EVENT_PATH")
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let checkout = Checkout {
+        head: head.trim(),
+        event_name: event_name.as_deref(),
+        event: event.as_ref(),
+    };
     for revision in String::from_utf8(git(&root, &["rev-list", &range]))
         .unwrap()
         .lines()
@@ -93,11 +102,12 @@ fn repository_references_and_commit_identities_meet_the_public_policy() {
         let mut fields = identity.lines();
         let author = fields.next().unwrap();
         let committer = fields.next().unwrap();
-        let parents = fields
+        let parent_list: Vec<_> = fields
             .next()
             .unwrap_or_default()
             .split_ascii_whitespace()
-            .count();
+            .collect();
+        let parents = parent_list.len();
         let location = format!("{revision} message");
         let mut lines = message.splitn(2, |byte| *byte == b'\n');
         let prose = if let (Some(header), Some(body)) = (lines.next(), lines.next())
@@ -135,13 +145,21 @@ fn repository_references_and_commit_identities_meet_the_public_policy() {
             &mut violations,
         );
         if revision != HISTORICAL_EXCEPTION {
-            let synthetic_pull_merge = head.trim() == revision
+            let synthetic_pull_merge = checkout.head == revision
                 && parents == 2
-                && env::var("GITHUB_EVENT_NAME").as_deref() == Ok("pull_request")
+                && checkout.event_name == Some("pull_request")
                 && author == GITHUB_EMAIL
                 && committer == GITHUB_EMAIL;
             if !synthetic_pull_merge
                 && !verified_dependabot
+                && !dependabot_pull_merge(
+                    revision,
+                    author,
+                    committer,
+                    &parent_list,
+                    &checkout,
+                    || github_commit(revision),
+                )
                 && (author != OWNER_EMAIL || !matches!(committer, OWNER_EMAIL | GITHUB_EMAIL))
             {
                 violations.push(format!("{revision} must use the approved noreply identity"));
@@ -218,6 +236,52 @@ fn verified_dependabot(
     parents == 1
         && author == DEPENDABOT_EMAIL
         && committer == GITHUB_EMAIL
+        && commit().is_some_and(|response| {
+            response["sha"] == revision
+                && response["author"]["login"] == "dependabot[bot]"
+                && response["committer"]["login"] == "web-flow"
+                && response["commit"]["author"]["email"] == DEPENDABOT_EMAIL
+                && response["commit"]["committer"]["email"] == GITHUB_EMAIL
+                && response["commit"]["verification"]["verified"] == true
+                && response["commit"]["verification"]["reason"] == "valid"
+        })
+}
+
+/// What Actions checked out: the head revision, the event name and the event payload (None when
+/// absent or unreadable).
+struct Checkout<'a> {
+    head: &'a str,
+    event_name: Option<&'a str>,
+    event: Option<&'a Value>,
+}
+
+/// Decides whether a commit is the merge commit GitHub builds to test a pull request Dependabot
+/// opened. GitHub authors that commit with the pull request author's email, so for Dependabot it
+/// carries Dependabot's email and fits neither the owner rule nor `verified_dependabot`.
+///
+/// It qualifies only as the checked-out head of a `pull_request` run, with exactly two parents,
+/// whose second parent is the pull request head in the event payload, on a pull request the
+/// payload says Dependabot opened, and only when the commit API confirms GitHub signed this exact
+/// commit with Dependabot's author email. The lookup runs only once the local facts match, and a
+/// failed lookup or missing field fails closed. Its message gets no allowlist relaxation and its
+/// first-parent diff, the whole pull request, is checked like any other.
+fn dependabot_pull_merge(
+    revision: &str,
+    author: &str,
+    committer: &str,
+    parents: &[&str],
+    checkout: &Checkout,
+    commit: impl FnOnce() -> Option<Value>,
+) -> bool {
+    let ([_, pull_head], Some(event)) = (parents, checkout.event) else {
+        return false;
+    };
+    checkout.head == revision
+        && checkout.event_name == Some("pull_request")
+        && author == DEPENDABOT_EMAIL
+        && committer == GITHUB_EMAIL
+        && event["pull_request"]["user"]["login"] == "dependabot[bot]"
+        && event["pull_request"]["head"]["sha"] == *pull_head
         && commit().is_some_and(|response| {
             response["sha"] == revision
                 && response["author"]["login"] == "dependabot[bot]"
@@ -442,5 +506,175 @@ mod dependabot_identity {
             .unwrap()
             .remove("verification");
         assert!(!decide(DEPENDABOT_EMAIL, GITHUB_EMAIL, 1, Some(response)));
+    }
+}
+
+mod dependabot_pull_merge {
+    use super::*;
+
+    const MERGE: &str = "0000000000000000000000000000000000000004";
+    const BASE: &str = "0000000000000000000000000000000000000005";
+    const PULL_HEAD: &str = "0000000000000000000000000000000000000006";
+    const OTHER: &str = "0000000000000000000000000000000000000007";
+
+    fn signed() -> Value {
+        json!({
+            "sha": MERGE,
+            "author": {"login": "dependabot[bot]"},
+            "committer": {"login": "web-flow"},
+            "commit": {
+                "author": {"email": DEPENDABOT_EMAIL},
+                "committer": {"email": GITHUB_EMAIL},
+                "verification": {"verified": true, "reason": "valid"},
+            },
+        })
+    }
+
+    fn opened() -> Value {
+        json!({
+            "pull_request": {
+                "user": {"login": "dependabot[bot]"},
+                "head": {"sha": PULL_HEAD},
+            },
+        })
+    }
+
+    struct Case {
+        revision: &'static str,
+        head: &'static str,
+        event_name: Option<&'static str>,
+        event: Option<Value>,
+        author: &'static str,
+        committer: &'static str,
+        parents: Vec<&'static str>,
+    }
+
+    type Change = fn(&mut Case);
+
+    fn qualifying() -> Case {
+        Case {
+            revision: MERGE,
+            head: MERGE,
+            event_name: Some("pull_request"),
+            event: Some(opened()),
+            author: DEPENDABOT_EMAIL,
+            committer: GITHUB_EMAIL,
+            parents: vec![BASE, PULL_HEAD],
+        }
+    }
+
+    fn decide(case: &Case, commit: impl FnOnce() -> Option<Value>) -> bool {
+        let checkout = Checkout {
+            head: case.head,
+            event_name: case.event_name,
+            event: case.event.as_ref(),
+        };
+        dependabot_pull_merge(
+            case.revision,
+            case.author,
+            case.committer,
+            &case.parents,
+            &checkout,
+            commit,
+        )
+    }
+
+    #[test]
+    fn signed_merge_of_a_dependabot_pull_request_qualifies() {
+        assert!(decide(&qualifying(), || Some(signed())));
+    }
+
+    #[test]
+    fn local_facts_must_match_before_the_lookup() {
+        let unreachable = || -> Option<Value> { panic!("looked up a commit that cannot qualify") };
+        let cases: [(&str, Change); 17] = [
+            ("not the checked-out head", |case| case.head = OTHER),
+            ("push event", |case| case.event_name = Some("push")),
+            ("merge group event", |case| {
+                case.event_name = Some("merge_group")
+            }),
+            ("target event", |case| {
+                case.event_name = Some("pull_request_target")
+            }),
+            ("no event", |case| case.event_name = None),
+            ("one parent", |case| case.parents = vec![PULL_HEAD]),
+            ("three parents", |case| {
+                case.parents = vec![BASE, PULL_HEAD, OTHER]
+            }),
+            ("no parents", |case| case.parents = vec![]),
+            ("owner author", |case| case.author = OWNER_EMAIL),
+            ("GitHub author", |case| case.author = GITHUB_EMAIL),
+            ("Dependabot committer", |case| {
+                case.committer = DEPENDABOT_EMAIL
+            }),
+            ("swapped", |case| {
+                (case.author, case.committer) = (GITHUB_EMAIL, DEPENDABOT_EMAIL)
+            }),
+            ("no payload", |case| case.event = None),
+            ("opened by someone else", |case| {
+                case.event.as_mut().unwrap()["pull_request"]["user"]["login"] = json!("nicodes")
+            }),
+            ("opener missing", |case| {
+                case.event.as_mut().unwrap()["pull_request"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("user");
+            }),
+            ("second parent is not the pull request head", |case| {
+                case.parents = vec![BASE, OTHER]
+            }),
+            ("first parent is the pull request head", |case| {
+                case.parents = vec![PULL_HEAD, BASE]
+            }),
+        ];
+        for (name, change) in cases {
+            let mut case = qualifying();
+            change(&mut case);
+            assert!(!decide(&case, unreachable), "{name}");
+        }
+    }
+
+    #[test]
+    fn failed_lookup_fails_closed() {
+        assert!(!decide(&qualifying(), || None));
+    }
+
+    #[test]
+    fn every_response_field_is_required() {
+        for (pointer, value) in [
+            ("/sha", json!(OTHER)),
+            ("/author/login", json!("nicodes")),
+            ("/committer/login", json!("nicodes")),
+            ("/commit/author/email", json!(OWNER_EMAIL)),
+            ("/commit/committer/email", json!(OWNER_EMAIL)),
+            ("/commit/verification/verified", json!(false)),
+            ("/commit/verification/verified", json!("true")),
+            ("/commit/verification/reason", json!("unsigned")),
+            ("/commit/verification/reason", json!("unknown_key")),
+        ] {
+            let mut response = signed();
+            *response.pointer_mut(pointer).unwrap() = value;
+            assert!(!decide(&qualifying(), || Some(response)), "{pointer}");
+        }
+        for pointer in [
+            "/sha",
+            "/author",
+            "/committer",
+            "/commit/author",
+            "/commit/committer",
+            "/commit/verification",
+            "/commit/verification/verified",
+            "/commit/verification/reason",
+        ] {
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            let mut response = signed();
+            response
+                .pointer_mut(parent)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            assert!(!decide(&qualifying(), || Some(response)), "{pointer}");
+        }
     }
 }
