@@ -126,7 +126,7 @@ fn signal(pause: &Pause) -> Result<()> {
 pub(super) fn status(arguments: &[OsString]) -> Result<()> {
     let matches = CliCommand::new("akros merge status")
         .about("List failed scheduled workflows, stopped merge robots and old dependency updates")
-        .long_about("List what needs somebody in the repositories of an owner: each workflow whose newest scheduled run failed and, where akros.toml and merge.yml are on the default branch, a merge robot without a scheduled run in the past 48 hours and Dependabot pull requests older than 7 days. Changes nothing, works in any directory and uses the installed Akros. Exit status: 0 nothing needs attention, 1 something does or a request failed, 64 usage error.")
+        .long_about("List what needs somebody in the repositories of an owner: each workflow whose newest scheduled run failed or that failed two or more of its last seven scheduled runs in the past 7 days and, where akros.toml and merge.yml are on the default branch, a merge robot without a scheduled run in the past 48 hours and Dependabot pull requests older than 7 days. Changes nothing, works in any directory and uses the installed Akros. Exit status: 0 nothing needs attention, 1 something does or a request failed, 64 usage error.")
         .arg(
             Arg::new("owner")
                 .long("owner")
