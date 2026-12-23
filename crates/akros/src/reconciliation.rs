@@ -1,5 +1,5 @@
 use akros_config::Config;
-use akros_merge::{Engine, Evaluation, Gh, State};
+use akros_merge::{Engine, Evaluation, Gh, Pause, State};
 use clap::{Arg, ArgAction, Command as CliCommand};
 use std::env;
 use std::ffi::OsString;
@@ -45,10 +45,10 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     };
     if let Some(authority) = &authority
         && !matches!(&event, WorkflowTrigger::Ignore)
-        && !engine.reconcile_main(authority)?
+        && let Some(pause) = engine.reconcile_main(authority)?
     {
-        println!("Akros paused because current main needs successful final-source validation");
-        return write_results(&[], report);
+        write_results(&[], Some(&pause), report)?;
+        return signal(&pause);
     }
     let (priority, sweep) = match (options.number, event) {
         (Some(number), _) => (Some(number), false),
@@ -96,7 +96,16 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
             break;
         }
     }
-    write_results(&results, report)?;
+    let pause = match (&authority, results.last()) {
+        (Some(authority), Some(last)) if last.state == State::Paused => {
+            Some(engine.pause(authority, last.reason.to_owned())?)
+        }
+        _ => None,
+    };
+    write_results(&results, pause.as_ref(), report)?;
+    if let Some(pause) = &pause {
+        signal(pause)?;
+    }
     if results
         .iter()
         .any(|entry| entry.state == State::DeliveryError)
@@ -104,6 +113,68 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
         return Err("The PR merged but its final-source delivery did not complete".into());
     }
     Ok(())
+}
+
+fn signal(pause: &Pause) -> Result<()> {
+    if !pause.fails(&env::var("GITHUB_EVENT_NAME")?) {
+        return Ok(());
+    }
+    println!("::error title=Akros merges are paused::{}", pause.reason);
+    Err("Merges have been paused for more than 24 hours".into())
+}
+
+pub(super) fn status(arguments: &[OsString]) -> Result<()> {
+    let matches = CliCommand::new("akros merge status")
+        .about("List failed scheduled workflows, stopped merge robots and old dependency updates")
+        .long_about("List what needs somebody in the repositories of an owner: each workflow whose newest scheduled run failed and, where akros.toml and merge.yml are on the default branch, a merge robot without a scheduled run in the past 48 hours and Dependabot pull requests older than 7 days. Changes nothing, works in any directory and uses the installed Akros. Exit status: 0 nothing needs attention, 1 something does or a request failed, 64 usage error.")
+        .arg(
+            Arg::new("owner")
+                .long("owner")
+                .value_name("NAME")
+                .action(ArgAction::Append)
+                .required(true)
+                .help("GitHub user or organization; repeat for more"),
+        )
+        .arg(Arg::new("format").long("format").value_parser(["json"]))
+        .try_get_matches_from(
+            std::iter::once(std::ffi::OsStr::new("akros merge status"))
+                .chain(arguments.iter().map(OsString::as_os_str)),
+        )?;
+    let owners: Vec<_> = matches.get_many::<String>("owner").unwrap().collect();
+    let json = matches.contains_id("format");
+    let status = akros_merge::status(&mut Gh, &owners).inspect_err(|error| {
+        if json {
+            let error = error.to_string();
+            println!(
+                "{}",
+                serde_json::json!({"version": 1, "ok": false, "error": error})
+            );
+        }
+    })?;
+    let attention = &status.attention;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"version": 1, "ok": attention.is_empty(),
+                "repositories": status.repositories, "attention": attention})
+        );
+    } else {
+        let width = attention.iter().map(|entry| entry.repository.len()).max();
+        for entry in attention {
+            println!(
+                "{:width$}  {}  {}",
+                entry.repository,
+                entry.reason,
+                entry.url,
+                width = width.unwrap_or(0)
+            );
+        }
+        println!("Checked {} repositories", status.repositories);
+    }
+    if attention.is_empty() {
+        return Ok(());
+    }
+    Err(format!("Items that need attention: {}", attention.len()).into())
 }
 
 enum WorkflowTrigger {
@@ -167,7 +238,8 @@ impl Options {
     fn parse(arguments: &[OsString]) -> Result<Self> {
         let matches = CliCommand::new("akros merge")
             .about("Inspect or reconcile dependency updates")
-            .long_about("Inspect or reconcile dependency updates. Apply requires successful proof on the exact main revision: ci.yml when it has a push trigger, or a configured Deploy workflow that builds and tests before delivery. Pull requests and proposed merge validation still use ci.yml.")
+            .long_about("Inspect or reconcile dependency updates. Apply requires successful proof on the exact main revision: ci.yml when it has a push trigger, or a configured Deploy workflow that builds and tests before delivery. Pull requests and proposed merge validation still use ci.yml. A scheduled run fails when merges have been paused for more than 24 hours.")
+            .after_help("To list what needs somebody in many repositories, see akros merge status --help.")
             .arg(Arg::new("apply").long("apply").action(ArgAction::SetTrue))
             .arg(
                 Arg::new("pr")
@@ -228,7 +300,11 @@ fn open_report(path: &Path) -> Result<File> {
     Ok(options.open(path)?)
 }
 
-fn write_results(results: &[Evaluation], output: Option<File>) -> Result<()> {
+fn write_results(
+    results: &[Evaluation],
+    pause: Option<&Pause>,
+    output: Option<File>,
+) -> Result<()> {
     let report = serde_json::to_string_pretty(results)?;
     if let Some(mut file) = output {
         writeln!(file, "{report}")?;
@@ -236,6 +312,9 @@ fn write_results(results: &[Evaluation], output: Option<File>) -> Result<()> {
     if let Some(path) = env::var_os("GITHUB_STEP_SUMMARY") {
         let mut summary = OpenOptions::new().append(true).open(path)?;
         writeln!(summary, "## Akros dependency reconciliation\n")?;
+        if let Some(pause) = pause {
+            writeln!(summary, "Merges are paused: {}\n", pause.reason)?;
+        }
         for result in results {
             writeln!(
                 summary,
@@ -243,6 +322,9 @@ fn write_results(results: &[Evaluation], output: Option<File>) -> Result<()> {
                 result.number, result.state, result.reason
             )?;
         }
+    }
+    if let Some(pause) = pause {
+        println!("Akros paused: {}", pause.reason);
     }
     println!("{report}");
     Ok(())

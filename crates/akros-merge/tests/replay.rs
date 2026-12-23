@@ -17,6 +17,9 @@ struct Replay {
     skipped: bool,
     running_check: bool,
     main_failure: bool,
+    main_ci: Option<&'static str>,
+    main_hours: i64,
+    issue_hours: i64,
     behind: bool,
     rebase_comment_hours: Option<i64>,
     proposed_validation: Option<&'static str>,
@@ -71,6 +74,8 @@ impl GitHub for Replay {
         let endpoint = path
             .strip_prefix("repos/owner/app")
             .ok_or("unexpected repository")?;
+        // GitHub leaves completed runs out of lists that it filters by status.
+        assert!(!endpoint.contains("status="), "{endpoint}");
         let route = endpoint.split('?').next().unwrap();
         if method != "GET" {
             let body = body.ok_or("expected JSON body")?.clone();
@@ -155,7 +160,8 @@ impl GitHub for Replay {
                 json!([{"filename": "Cargo.lock", "status": "modified", "additions": 2, "deletions": 2}])
             }
             "/actions/workflows/ci.yml" => {
-                json!({"id": 17, "state": "active", "path": ".github/workflows/ci.yml"})
+                let state = if self.main_ci == Some("inactive") { "disabled_manually" } else { "active" };
+                json!({"id": 17, "state": state, "path": ".github/workflows/ci.yml"})
             }
             "/actions/workflows/deploy.yml" => {
                 json!({"id": 18, "state": "active", "path": ".github/workflows/deploy.yml"})
@@ -210,6 +216,22 @@ impl GitHub for Replay {
                     "event": if pr { "pull_request" } else { "push" }, "path": ".github/workflows/ci.yml",
                     "head_sha": if pr { HEAD } else { BASE }, "head_repository": repository, "repository": repository,
                     "status": "completed", "conclusion": if self.main_failure && !pr { "failure" } else { "success" }})];
+                match self.main_ci {
+                    Some("absent") if !pr => runs.clear(),
+                    Some("running") if !pr => {
+                        runs[0]["status"] = json!("in_progress");
+                        runs[0]["conclusion"] = Value::Null;
+                    }
+                    Some("cancelled") if !pr => runs[0]["conclusion"] = json!("cancelled"),
+                    Some("newer-failure") if !pr => {
+                        let mut run = runs[0].clone();
+                        run["id"] = json!(34);
+                        run["head_sha"] = json!(HEAD);
+                        run["conclusion"] = json!("failure");
+                        runs.push(run);
+                    }
+                    _ => {}
+                }
                 if !pr && let Some(proof) = self.proposed_validation {
                     let base = if proof == "wrong-base" { HEAD } else { BASE };
                     runs.push(json!({"id": 34, "workflow_id": 17, "run_attempt": 1,
@@ -289,7 +311,8 @@ impl GitHub for Replay {
             }]}),
             "/issues" if self.pause_open => json!([{
                 "number": 8, "title": "akros: main is red — merges paused",
-                "body": "<!-- akros:main-paused -->", "user": {"login": "github-actions[bot]"}
+                "body": "<!-- akros:main-paused -->", "user": {"login": "github-actions[bot]"},
+                "created_at": hours_ago(self.issue_hours)
             }]),
             "/issues" | "/issues/8/comments" => json!([]),
             "/issues/7/comments" => json!(self.rebase_comment_hours.map(|hours| json!({
@@ -323,6 +346,9 @@ impl GitHub for Replay {
             path if path == format!("/compare/{BASE}...{HEAD}") => {
                 json!({"behind_by": u8::from(self.behind), "merge_base_commit": {"sha": BASE}})
             }
+            path if path == format!("/git/commits/{BASE}") => {
+                json!({"committer": {"date": hours_ago(self.main_hours)}})
+            }
             path if path == format!("/git/commits/{HEAD}") => json!({"tree": {"sha": TREE}}),
             path if path == format!("/git/commits/{MERGE}") => {
                 json!({"parents": [{"sha": if self.wrong_parent { TREE } else { BASE }}, {"sha": HEAD}], "tree": {"sha": if self.wrong_tree { HEAD } else { TREE }}})
@@ -331,6 +357,12 @@ impl GitHub for Replay {
         };
         Ok(value)
     }
+}
+
+fn hours_ago(hours: i64) -> String {
+    (OffsetDateTime::now_utc() - time::Duration::hours(hours))
+        .format(&Rfc3339)
+        .unwrap()
 }
 
 #[test]
@@ -477,7 +509,7 @@ fn r_merge_stale_proof_requires_an_exact_successful_bot_dispatch() {
             ..Replay::default()
         };
         let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
-        assert!(engine.reconcile_main(BASE).unwrap());
+        assert!(engine.reconcile_main(BASE).unwrap().is_none());
         assert_eq!(engine.apply(7, BASE).unwrap().state, expected);
         assert_eq!(replay.writes.len(), writes);
     }
@@ -491,15 +523,102 @@ fn r_merge_pause_uses_latest_main_result_and_opens_one_issue() {
         ..Replay::default()
     };
     let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
-    assert!(!engine.reconcile_main(BASE).unwrap());
+    assert!(engine.reconcile_main(BASE).unwrap().is_some());
     assert_eq!(replay.writes.len(), 1);
     assert_eq!(replay.writes[0].0, "/issues");
     assert!(replay.writes[0].1["body"].as_str().unwrap().contains(BASE));
 
     let mut replay = Replay::default();
     let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
-    assert!(engine.reconcile_main(BASE).unwrap());
+    assert!(engine.reconcile_main(BASE).unwrap().is_none());
     assert!(replay.writes.is_empty());
+}
+
+#[test]
+fn r_merge_each_pause_has_a_reason() {
+    let policy = MergePolicy::default();
+    let runs = format!("https://github.com/{REPO}/actions/runs");
+    for (main_ci, reason, writes) in [
+        ("absent", format!("CI has no run on main for {BASE}"), 0),
+        (
+            "running",
+            format!("CI has not finished on main for {BASE}: {runs}/33"),
+            0,
+        ),
+        (
+            "cancelled",
+            format!("CI cancelled on main for {BASE}: {runs}/33"),
+            0,
+        ),
+        (
+            "newer-failure",
+            format!("CI failed on main for {HEAD}: {runs}/34"),
+            1,
+        ),
+        ("inactive", "ci.yml is not active".to_owned(), 0),
+    ] {
+        let mut replay = Replay {
+            main_ci: Some(main_ci),
+            ..Replay::default()
+        };
+        let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+        let pause = engine.reconcile_main(BASE).unwrap().unwrap();
+        assert_eq!(pause.reason, reason);
+        assert!(!pause.fails("schedule"), "{main_ci}");
+        assert_eq!(replay.writes.len(), writes, "{main_ci}");
+    }
+    let mut replay = Replay::default();
+    let pause = Engine::new(&mut replay, REPO, &policy)
+        .unwrap()
+        .reconcile_main(MERGE)
+        .unwrap()
+        .unwrap();
+    assert!(
+        pause.reason.starts_with("main moved from "),
+        "{}",
+        pause.reason
+    );
+}
+
+#[test]
+fn r_merge_pause_is_as_old_as_the_main_commit_or_the_open_issue() {
+    let policy = MergePolicy::default();
+    for (main_hours, issue, overdue) in [
+        (23, None, false),
+        (25, None, true),
+        (1, Some(23), false),
+        (1, Some(25), true),
+    ] {
+        let mut replay = Replay {
+            main_ci: Some("absent"),
+            main_hours,
+            pause_open: issue.is_some(),
+            issue_hours: issue.unwrap_or_default(),
+            ..Replay::default()
+        };
+        let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+        let pause = engine.reconcile_main(BASE).unwrap().unwrap();
+        assert_eq!(pause.fails("schedule"), overdue, "{main_hours} {issue:?}");
+        assert!(!pause.fails("workflow_run"));
+        assert!(replay.writes.is_empty());
+    }
+}
+
+#[test]
+fn r_merge_recovery_closes_the_pause_issue() {
+    let policy = MergePolicy::default();
+    let mut replay = Replay {
+        pause_open: true,
+        ..Replay::default()
+    };
+    let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
+    assert!(engine.reconcile_main(BASE).unwrap().is_none());
+    let [(comments, _), (issue, state)] = replay.writes.as_slice() else {
+        panic!("expected a comment and a closed issue");
+    };
+    assert_eq!(comments, "/issues/8/comments");
+    assert_eq!(issue, "/issues/8");
+    assert_eq!(state["state"], "closed");
 }
 
 #[test]
@@ -525,7 +644,7 @@ fn r_merge_requires_the_latest_exact_main_deploy_and_its_successful_test_job() {
             ..Replay::default()
         };
         let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
-        assert!(!engine.reconcile_main(BASE).unwrap(), "{result}");
+        assert!(engine.reconcile_main(BASE).unwrap().is_some(), "{result}");
         assert_eq!(
             engine.apply(7, BASE).unwrap().state,
             State::Paused,
@@ -559,7 +678,7 @@ fn r_merge_deploy_proof_resumes_and_dispatches_deploy_then_verification() {
         ..Replay::default()
     };
     let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
-    assert!(engine.reconcile_main(BASE).unwrap());
+    assert!(engine.reconcile_main(BASE).unwrap().is_none());
     assert_eq!(engine.apply(7, BASE).unwrap().state, State::Merged);
     assert_eq!(
         replay
@@ -826,7 +945,7 @@ fn r_merge_leaves_main_alone_while_a_release_runs() {
             ..Replay::default()
         };
         let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
-        assert!(engine.reconcile_main(BASE).unwrap());
+        assert!(engine.reconcile_main(BASE).unwrap().is_none());
         let report = engine.apply(7, BASE).unwrap();
         assert_eq!(report.state, state, "{release:?}");
         assert_eq!(report.reason, reason, "{release:?}");
@@ -851,7 +970,7 @@ fn r_merge_release_check_errors_fail_the_run_without_merging() {
         ..Replay::default()
     };
     let mut engine = Engine::new(&mut replay, REPO, &policy).unwrap();
-    assert!(engine.reconcile_main(BASE).unwrap());
+    assert!(engine.reconcile_main(BASE).unwrap().is_none());
     let error = engine.apply(7, BASE).unwrap_err().to_string();
     assert!(
         error.starts_with("Could not check for a running release: "),

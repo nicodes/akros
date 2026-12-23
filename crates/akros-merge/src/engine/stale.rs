@@ -140,13 +140,7 @@ impl<G: GitHub> Engine<'_, G> {
     }
 
     fn validation_workflow(&mut self) -> Result<Workflow> {
-        let workflow: Workflow = get(
-            self.github,
-            &format!("repos/{}/actions/workflows/ci.yml", self.repository),
-        )?;
-        if workflow.path != ".github/workflows/ci.yml" || workflow.state != "active" {
-            return Err("The proposed merge requires the active ci.yml workflow".into());
-        }
-        Ok(workflow)
+        self.active_workflow("ci.yml")?
+            .ok_or_else(|| "The proposed merge requires the active ci.yml workflow".into())
     }
 }

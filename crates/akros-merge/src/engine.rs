@@ -23,6 +23,8 @@ const PAUSE_MARKER: &str = "<!-- akros:main-paused -->";
 const RELEASE_WORKFLOW: &str = ".github/workflows/release.yml";
 /// GitHub cancels any workflow run that reaches 35 days, waiting and approval included.
 const RELEASE_RUN_DAYS: i64 = 35;
+/// Shorter pauses are normal, for example while CI runs.
+const PAUSE_LIMIT: time::Duration = time::Duration::hours(24);
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -69,6 +71,20 @@ pub struct Evaluation {
     pub merge_commit: Option<String>,
     #[serde(skip)]
     validated_tree: Option<String>,
+}
+
+/// Why main has no final-source proof, so that nothing merges.
+#[derive(Debug)]
+pub struct Pause {
+    pub reason: String,
+    since: OffsetDateTime,
+}
+
+impl Pause {
+    /// A failed scheduled run is the one signal of a long pause. Runs from other events stay green.
+    pub fn fails(&self, event: &str) -> bool {
+        event == "schedule" && OffsetDateTime::now_utc() - self.since > PAUSE_LIMIT
+    }
 }
 
 pub struct Engine<'a, G> {
@@ -148,79 +164,148 @@ impl<'a, G: GitHub> Engine<'a, G> {
             .collect())
     }
 
-    pub fn reconcile_main(&mut self, authority: &str) -> Result<bool> {
-        if self.main()? != authority {
-            return Ok(false);
+    /// Reports the state of main in the pause issue, and returns why merges are paused.
+    /// Do not use GitHub's `status` filter: it leaves out some completed runs.
+    pub fn reconcile_main(&mut self, authority: &str) -> Result<Option<Pause>> {
+        let main = self.main()?;
+        if main != authority {
+            let reason = format!("main moved from {authority} to {main} after this run started");
+            return self.pause(&main, reason).map(Some);
         }
-        if let Some(job) = self.deploy_proof(authority)? {
-            let run = self.final_source_run(authority, "deploy.yml")?;
-            let passed = self.proof_passed(run.as_ref(), Some(&job))?;
-            if let Some(run) = run.filter(|run| run.status == "completed")
-                && (passed || run.conclusion.as_deref() == Some("failure"))
-            {
-                self.pause_issue(&run, !passed, "Deploy")?;
+        let job = self.deploy_proof(authority)?;
+        let (name, proof) = match job {
+            Some(_) => ("deploy.yml", "Deploy"),
+            None => ("ci.yml", "CI"),
+        };
+        let Some(workflow) = self.active_workflow(name)? else {
+            return self
+                .pause(authority, format!("{name} is not active"))
+                .map(Some);
+        };
+        let run = if job.is_some() {
+            self.final_source_run(authority, &workflow)?
+        } else {
+            self.latest_ci_run(authority, &workflow)?
+        };
+        let passed = self.proof_passed(run.as_ref(), job.as_deref())?;
+        let reason = match &run {
+            None => format!("{proof} has no run on main for {authority}"),
+            Some(run) => {
+                let result = match run.conclusion.as_deref() {
+                    _ if run.status != "completed" => "has not finished",
+                    Some("success") => "passed without a successful build-and-test job",
+                    Some("failure") => "failed",
+                    Some(other) => other,
+                    None => "ended without a result",
+                };
+                format!(
+                    "{proof} {result} on main for {}: {}",
+                    run.head_sha,
+                    self.run_url(run)
+                )
             }
-            return Ok(passed);
+        };
+        if let Some(run) = run.filter(|run| run.status == "completed")
+            && (passed || run.conclusion.as_deref() == Some("failure"))
+        {
+            self.report_main(&run, !passed, proof)?;
         }
-        let workflow: Workflow = get(
-            self.github,
-            &format!("repos/{}/actions/workflows/ci.yml", self.repository),
-        )?;
-        if workflow.path != ".github/workflows/ci.yml" || workflow.state != "active" {
-            return Ok(false);
+        if passed {
+            return Ok(None);
         }
+        self.pause(authority, reason).map(Some)
+    }
+
+    /// A newer failure on main counts even when it belongs to an older commit.
+    fn latest_ci_run(&mut self, authority: &str, workflow: &Workflow) -> Result<Option<Run>> {
         let result: RunList = get(
             self.github,
             &format!(
-                "repos/{}/actions/workflows/{}/runs?branch=main&status=completed&per_page=100",
+                "repos/{}/actions/workflows/{}/runs?branch=main&per_page=100",
                 self.repository, workflow.id
             ),
         )?;
-        let Some(run) = result
+        let mut runs: Vec<_> = result
             .workflow_runs
-            .iter()
+            .into_iter()
             .filter(|run| {
-                run.status == "completed"
-                    && !run.validation_dispatch()
+                !run.validation_dispatch()
                     && matches!(run.event.as_str(), "push" | "workflow_dispatch")
-                    && matches!(run.conclusion.as_deref(), Some("success" | "failure"))
                     && run.workflow_id == workflow.id
                     && run.path == workflow.path
                     && valid_sha(&run.head_sha)
                     && run.repository.matches(self.repository)
             })
-            .max_by_key(|run| (run.id, run.run_attempt))
-        else {
-            return Ok(false);
-        };
-        let failure = run.conclusion.as_deref() == Some("failure");
-        if failure || run.head_sha == authority {
-            self.pause_issue(run, failure, "CI")?;
-        }
-        Ok(!failure && run.head_sha == authority)
+            .collect();
+        runs.sort_by_key(|run| std::cmp::Reverse((run.id, run.run_attempt)));
+        let decisive = runs.iter().position(|run| {
+            run.status == "completed"
+                && matches!(run.conclusion.as_deref(), Some("success" | "failure"))
+        });
+        let index = decisive
+            .filter(|&index| {
+                runs[index].head_sha == authority
+                    || runs[index].conclusion.as_deref() == Some("failure")
+            })
+            .or_else(|| runs.iter().position(|run| run.head_sha == authority));
+        Ok(index.map(|index| runs.swap_remove(index)))
     }
 
-    fn pause_issue(&mut self, run: &Run, failure: bool, proof: &str) -> Result<()> {
-        let issues_path = format!("repos/{}/issues", self.repository);
+    /// The pause is as old as the commit on main or the open pause issue, whichever is older.
+    pub fn pause(&mut self, main: &str, reason: String) -> Result<Pause> {
+        let commit: Value = get(
+            self.github,
+            &format!("repos/{}/git/commits/{main}", self.repository),
+        )?;
+        let mut since = timestamp(&commit["committer"]["date"])?;
+        if let Some(issue) = self.pause_issue()? {
+            since = since.min(timestamp(&issue["created_at"])?);
+        }
+        Ok(Pause { reason, since })
+    }
+
+    fn run_url(&self, run: &Run) -> String {
+        format!(
+            "https://github.com/{}/actions/runs/{}",
+            self.repository, run.id
+        )
+    }
+
+    fn active_workflow(&mut self, name: &str) -> Result<Option<Workflow>> {
+        let workflow: Workflow = get(
+            self.github,
+            &format!("repos/{}/actions/workflows/{name}", self.repository),
+        )?;
+        let active =
+            workflow.state == "active" && workflow.path == format!(".github/workflows/{name}");
+        Ok(active.then_some(workflow))
+    }
+
+    fn pause_issue(&mut self) -> Result<Option<Value>> {
         let issues: Vec<Value> = pages(
             self.github,
-            &format!("{issues_path}?state=open&creator=github-actions%5Bbot%5D"),
+            &format!(
+                "repos/{}/issues?state=open&creator=github-actions%5Bbot%5D",
+                self.repository
+            ),
             None,
         )?;
-        let issue = issues.iter().find(|issue| {
+        Ok(issues.into_iter().find(|issue| {
             issue["pull_request"].is_null()
                 && issue["title"].as_str() == Some(PAUSE_TITLE)
                 && issue["user"]["login"].as_str() == Some("github-actions[bot]")
                 && issue["body"]
                     .as_str()
                     .is_some_and(|body| body.contains(PAUSE_MARKER))
-        });
-        let run_url = format!(
-            "https://github.com/{}/actions/runs/{}",
-            self.repository, run.id
-        );
+        }))
+    }
+
+    fn report_main(&mut self, run: &Run, failure: bool, proof: &str) -> Result<()> {
+        let issues_path = format!("repos/{}/issues", self.repository);
+        let issue = self.pause_issue()?;
+        let run_url = self.run_url(run);
         let run_marker = format!("<!-- akros:main-run:{}:{} -->", run.id, run.run_attempt);
-        match (failure, issue) {
+        match (failure, &issue) {
             (true, None) => {
                 self.github.request("POST", &issues_path, Some(&json!({
                     "title": PAUSE_TITLE,
@@ -371,12 +456,15 @@ impl<'a, G: GitHub> Engine<'a, G> {
             return Ok(evaluation);
         }
         let job = self.deploy_proof(&evaluation.base)?;
-        let workflow = if job.is_some() {
+        let name = if job.is_some() {
             "deploy.yml"
         } else {
             "ci.yml"
         };
-        let run = self.final_source_run(&evaluation.base, workflow)?;
+        let run = match self.active_workflow(name)? {
+            Some(workflow) => self.final_source_run(&evaluation.base, &workflow)?,
+            None => None,
+        };
         if !self.proof_passed(run.as_ref(), job.as_deref())? {
             evaluation.state = State::Paused;
             evaluation.reason = "Current main has no successful final-source validation";
@@ -450,15 +538,8 @@ impl<'a, G: GitHub> Engine<'a, G> {
         Ok(Some(proof::deploy_job(&deploy)?.to_owned()))
     }
 
-    fn final_source_run(&mut self, base: &str, name: &str) -> Result<Option<Run>> {
-        let deploy = name == "deploy.yml";
-        let workflow: Workflow = get(
-            self.github,
-            &format!("repos/{}/actions/workflows/{name}", self.repository),
-        )?;
-        if workflow.path != format!(".github/workflows/{name}") || workflow.state != "active" {
-            return Ok(None);
-        }
+    fn final_source_run(&mut self, base: &str, workflow: &Workflow) -> Result<Option<Run>> {
+        let deploy = workflow.path == proof::DEPLOY;
         let runs: Vec<Run> = pages(
             self.github,
             &format!(
@@ -580,15 +661,11 @@ impl<'a, G: GitHub> Engine<'a, G> {
         }
         let mut workflows = Vec::new();
         for name in destinations {
-            let workflow: Workflow = get(
-                self.github,
-                &format!("repos/{repository}/actions/workflows/{name}"),
-            )?;
-            if workflow.state != "active" || workflow.path != format!(".github/workflows/{name}") {
+            let Some(workflow) = self.active_workflow(name)? else {
                 evaluation.state = State::Blocked;
                 evaluation.reason = "A required final-source workflow is inactive or mismatched";
                 return Ok(());
-            }
+            };
             if !self.workflow_accepts(&workflow, &evaluation.base, FINAL_SOURCE_INPUTS)? {
                 evaluation.state = State::Blocked;
                 evaluation.reason = if name == "ci.yml" {
@@ -830,16 +907,12 @@ impl<'a, G: GitHub> Engine<'a, G> {
     }
 
     fn validation(&mut self, head: &str) -> Result<Option<(State, &'static str)>> {
-        let workflow: Workflow = get(
-            self.github,
-            &format!("repos/{}/actions/workflows/ci.yml", self.repository),
-        )?;
-        if workflow.path != ".github/workflows/ci.yml" || workflow.state != "active" {
+        let Some(workflow) = self.active_workflow("ci.yml")? else {
             return Ok(Some((
                 State::Blocked,
                 "Required ci.yml workflow is inactive or mismatched",
             )));
-        }
+        };
         let runs: Vec<Run> = pages(
             self.github,
             &format!(
@@ -990,6 +1063,11 @@ fn valid_sha(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn timestamp(value: &Value) -> Result<OffsetDateTime> {
+    let text = value.as_str().ok_or("GitHub sent no date")?;
+    Ok(OffsetDateTime::parse(text, &Rfc3339)?)
 }
 
 fn commit_tree(commit: &Value) -> Result<&str> {
