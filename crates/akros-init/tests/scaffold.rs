@@ -36,6 +36,8 @@ version = "2.83.0"
 version = "1.94.0"
 [[tools."aqua:rustsec/rustsec/cargo-audit"]]
 version = "0.23.0"
+[[tools.gitleaks]]
+version = "8.30.1"
 "#,
     )
     .unwrap();
@@ -446,7 +448,7 @@ fn composed_recipes_share_workflows_and_tools_and_pass_repository_checks() {
     assert_eq!(build.len(), recipes.len());
     assert_eq!(build[2]["task"].as_str(), Some("recipe:packages.ui:build"));
     let scoped = &mise["tasks"]["recipe:packages.ui:test"]["run"];
-    assert_eq!(scoped.as_array().unwrap().len(), 3);
+    assert_eq!(scoped.as_array().unwrap().len(), 2);
     assert_eq!(
         scoped[1]["task"].as_str(),
         Some("recipe:packages.ui:test:unit")
@@ -456,6 +458,12 @@ fn composed_recipes_share_workflows_and_tools_and_pass_repository_checks() {
         Some("frontend")
     );
     assert_eq!(mise["tools"]["bun"].as_str(), Some("1.4.1"));
+    assert_eq!(
+        mise["tasks"]["test:security"]["run"].as_str(),
+        Some(
+            "akros recipe security --all-sizes --cargo 'backend' --bun 'frontend' --bun 'packages/ui'"
+        )
+    );
     let addon_build = mise["tasks"]["recipe:games.demo.addons.sample:build"]["run"]
         .as_str()
         .unwrap();

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod audit;
 mod clean;
 mod enrollment;
 mod fix;
