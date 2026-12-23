@@ -16,6 +16,7 @@ mod regular_file;
 mod runtime;
 mod runtime_inputs;
 mod security;
+mod source_scan;
 
 use std::env;
 use std::ffi::{OsStr, OsString};

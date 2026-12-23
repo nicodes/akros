@@ -33,4 +33,4 @@ run = "bash tests/actions.sh"
 
 [tasks."test:security"]
 description = "Scan authored source for credentials"
-run = "gitleaks dir --redact ."
+run = "akros recipe security --all-sizes"

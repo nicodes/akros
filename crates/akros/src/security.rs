@@ -1,7 +1,12 @@
-use crate::audit::{self, DENY, LEVELS, Policy, Tool};
+use crate::{
+    audit::{self, DENY, LEVELS, Policy, Tool},
+    source_scan,
+};
 use clap::{Arg, ArgAction, Command};
+use serde::Deserialize;
 use serde_json::json;
 use std::{
+    error::Error,
     ffi::OsString,
     path::Path,
     process::{ExitCode, Stdio},
@@ -19,11 +24,50 @@ fn scanner(config: bool, unlimited: bool) -> Vec<String> {
     scan.into_iter().map(str::to_owned).collect()
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Finding {
+    #[serde(rename = "RuleID")]
+    rule: String,
+    file: String,
+    #[serde(rename = "StartLine")]
+    line: u64,
+}
+
+fn scan(root: &Path, step: &[String], structured: bool) -> Result<bool, Box<dyn Error>> {
+    let folder = source_scan::copy(root)?;
+    let report = folder.path().join("report.json");
+    let mut scan = std::process::Command::new(source_scan::program(root, &step[0])?);
+    scan.current_dir(folder.path().join(source_scan::FILES))
+        .args(&step[1..])
+        .arg("--report-format=json")
+        .arg("--report-path")
+        .arg(&report);
+    if structured {
+        scan.stdout(Stdio::from(std::io::stderr()));
+    }
+    if scan.status()?.success() {
+        return Ok(true);
+    }
+    // The scanner can also print findings, but with parts of other secrets from the same line.
+    if let Ok(report) = std::fs::read(report) {
+        for finding in serde_json::from_slice::<Vec<Finding>>(&report)? {
+            let Finding { rule, file, line } = finding;
+            eprintln!("error: {rule} in {}:{line}", file.escape_debug());
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn run(args: &[OsString]) -> ExitCode {
     let mut command = Command::new("akros recipe security")
         .about("Run the pinned source scanner and selected dependency audits")
         .after_help(
-            "An audit fails only for a finding that the base does not have, and shows the others as \
+            "The source scan reads each file that Git tracks and each new file that Git does not \
+             ignore, also in submodules. It starts the scanner in a temporary folder that has only \
+             these files, with the same paths, so .gitleaks.toml needs no list of build folders. It \
+             does not follow symbolic links. It fails if Git cannot list the files.\n\n\
+             An audit fails only for a finding that the base does not have, and shows the others as \
              warnings. The base is the first parent of HEAD in GitHub Actions, and the merge base \
              with origin/main elsewhere. A finding is new if its advisory is new for the package, or \
              if the package has more vulnerable versions than in the base.\n\n\
@@ -144,13 +188,13 @@ pub(super) fn run(args: &[OsString]) -> ExitCode {
     let mut mode = None;
     let mut audits = Vec::new();
     if !preview {
-        let mut scan = std::process::Command::new(&steps[0][0]);
-        scan.current_dir(&root).args(&steps[0][1..]);
-        if structured {
-            scan.stdout(Stdio::from(std::io::stderr()));
-        }
-        if !scan.status().is_ok_and(|status| status.success()) {
-            failed = Some(&steps[0]);
+        match scan(&root, &steps[0], structured) {
+            Ok(true) => {}
+            Ok(false) => failed = Some(&steps[0]),
+            Err(error) => {
+                eprintln!("error: {error}");
+                failed = Some(&steps[0]);
+            }
         }
         if !locks.is_empty() {
             let base = audit::base(&root, policy.strict);
