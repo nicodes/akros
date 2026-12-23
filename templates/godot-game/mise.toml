@@ -30,7 +30,7 @@ run = ["akros check", "actionlint"]
 
 [tasks."test:security"]
 description = "Scan authored source for credentials"
-run = "gitleaks dir --redact ."
+run = "akros recipe security --all-sizes"
 
 [tasks."test:godot"]
 description = "Run authored headless Godot cases"
