@@ -84,9 +84,16 @@ fn validation_and_publication_have_separate_cache_access() {
         assert_eq!(main["if"], trusted);
         assert_eq!(main["name"], "Main - Test");
         let test = &jobs["test"];
-        assert!(test["if"].as_str().unwrap().starts_with(&format!(
-            "${{{{ !({trusted}) && github.event.pull_request.draft != true"
-        )));
+        // Every event of a ready pull request runs the full test, and a label starts no run.
+        assert_eq!(
+            test["if"],
+            format!("${{{{ !({trusted}) && github.event.pull_request.draft != true }}}}")
+        );
+        assert_eq!(
+            workflow["on"]["pull_request"]["types"],
+            serde_json::json!(["opened", "synchronize", "reopened", "ready_for_review"])
+        );
+        assert_eq!(jobs.len(), 2);
         for key in ["runs-on", "timeout-minutes", "steps"] {
             assert_eq!(main[key], test[key], "{key}");
         }
@@ -233,6 +240,7 @@ fn recipe_validation_prepares_dependency_merges_through_the_pinned_action() {
         "${{ steps.merge.outputs.tree }}"
     );
     for (name, command) in [
+        ("Check", "akros check"),
         ("Setup", "mise run setup"),
         ("Build", "mise run build"),
         ("Test", "mise run test"),
@@ -505,4 +513,44 @@ depends = ["test:lint", "test:unit", "test:security"]
     assert!(mise.contains(source));
     assert!(mise.contains("recipe:github-actions:build"));
     assert!(akros_init::initialize_recipes(root, &recipes, None, &pin, false).is_err());
+}
+
+#[test]
+fn every_recipe_generates_accepted_ci() {
+    for name in [
+        "rust-backend",
+        "rust-cli",
+        "rust-package",
+        "typescript-frontend",
+        "typescript-website",
+        "typescript-package",
+        "react-native-app",
+        "react-native-package",
+        "godot-app",
+        "godot-addon",
+        "github-actions",
+    ] {
+        let fixture = tempdir().unwrap();
+        let root = fixture.path();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let recipes = [akros_init::parse_recipe_spec(name).unwrap()];
+        if let Some(manifest) = recipes[0].manifest() {
+            let contents = if manifest == "package.json" { "{}" } else { "" };
+            fs::write(root.join(manifest), contents).unwrap();
+        }
+        akros_init::initialize_recipes(root, &recipes, None, &pin(), false).unwrap();
+        let findings: Vec<_> = akros_check::check(root)
+            .unwrap()
+            .into_iter()
+            .filter(|finding| finding.path == ".github/workflows/ci.yml")
+            .collect();
+        assert!(findings.is_empty(), "{name}: {findings:#?}");
+    }
 }

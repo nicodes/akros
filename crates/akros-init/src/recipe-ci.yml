@@ -3,7 +3,7 @@ run-name: >-
   ${{ inputs.head != '' && format('validate #{0} {1} {2}', inputs.pr, inputs.head, inputs.source) || 'ci' }}
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   merge_group:
@@ -27,35 +27,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  source:
-    name: ${{ github.event.pull_request.draft == true && 'Draft - Source' || 'Source' }}
-    if: github.event_name == 'pull_request' && github.event.pull_request.draft != true
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: ./.akros
-        with:
-          task: binary-only
-      - run: akros check
-
   test:
     name: >-
-      ${{ github.event.pull_request.draft == true && 'Draft - Test' ||
-          inputs.head != '' && 'Validate dependency merge' ||
-          (github.event_name != 'pull_request' || github.event.action == 'ready_for_review' ||
-           github.event.action == 'labeled' && github.event.label.name == 'full-validation') && 'Test' ||
-          'Awaiting full validation' }}
+      ${{ github.event.pull_request.draft == true && 'Draft - Test' || inputs.head != '' && 'Validate dependency merge' || 'Test' }}
     if: >-
       ${{ !(github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.head == '')) &&
-      github.event.pull_request.draft != true &&
-      (github.event_name != 'pull_request' || github.event.action == 'ready_for_review' ||
-      github.event.action == 'labeled' && github.event.label.name == 'full-validation') }}
+      github.event.pull_request.draft != true }}
     runs-on: &runs-on ubuntu-24.04
     timeout-minutes: &timeout-minutes 45
     permissions:
@@ -68,9 +46,8 @@ jobs:
       - name: Confirm pull request source
         if: github.event_name == 'pull_request'
         env:
-          AKROS_PR_BASE: ${{ github.event.pull_request.base.sha }}
           AKROS_PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: test "$(git show -s --format=%P HEAD)" = "$AKROS_PR_BASE $AKROS_PR_HEAD"
+        run: test "$(git rev-parse HEAD^2)" = "$AKROS_PR_HEAD"
       - name: Confirm dispatched source
         if: github.event_name == 'workflow_dispatch' && inputs.source != ''
         env:
@@ -86,7 +63,9 @@ jobs:
         with:
           task: prepare-merge
       - uses: ./.akros
-@CARGO_CACHE@      - name: Setup
+@CARGO_CACHE@      - name: Check
+        run: akros check
+      - name: Setup
         run: mise run setup
       - name: Build
         run: mise run build
