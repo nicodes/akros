@@ -1,11 +1,12 @@
 use crate::{Check, Rule, Scope};
-use akros_config::{Error, read_toml};
+use akros_config::{Error, PIN_PATH, Pin, read_toml};
 use std::collections::BTreeSet;
 use std::path::Path;
 use toml::{Table, Value};
 
 pub(super) const MISE_PATH: &str = "mise.toml";
 const LOCK_PATH: &str = "mise.lock";
+const AKROS: &str = "github:nicodes/akros";
 const REQUIRED: &[&str] = &[
     "help",
     "setup",
@@ -317,18 +318,22 @@ fn check_tools(check: &mut Check<'_>, mise: &Value, lock: &Result<Value, Error>)
         check.report(Rule::Mise, MISE_PATH, "Declare the app's pinned tools");
         return;
     };
-    for name in ["github:nicodes/akros", "gh"] {
-        if !tools.contains_key(name) {
-            check.report(
-                Rule::Mise,
-                MISE_PATH,
-                format!("Declare {name} as a pinned tool"),
-            );
-        }
+    if !tools.contains_key("gh") {
+        check.report(Rule::Mise, MISE_PATH, "Declare gh as a pinned tool");
+    }
+    if let Some(spec) = tools.get(AKROS) {
+        check_second_akros(check, MISE_PATH, spec);
+    }
+    if let Some(spec) = lock
+        .as_ref()
+        .ok()
+        .and_then(|lock| table_path(lock, &["tools", AKROS]))
+    {
+        check_second_akros(check, LOCK_PATH, spec);
     }
     match lock {
         Ok(lock) => {
-            for (name, spec) in tools {
+            for (name, spec) in tools.iter().filter(|(name, _)| *name != AKROS) {
                 if let Some(locked) = table_path(lock, &["tools", name]) {
                     for version in versions(spec) {
                         if version.starts_with("ref:") || version.starts_with("path:") {
@@ -355,6 +360,21 @@ fn check_tools(check: &mut Check<'_>, mise: &Value, lock: &Result<Value, Error>)
         }
         Err(error) => check.report(Rule::Mise, LOCK_PATH, format!("Run mise lock ({error})")),
     }
+}
+
+/// Dependabot updates only the action, so a second version of Akros becomes a different one.
+fn check_second_akros(check: &mut Check<'_>, path: &str, spec: &Value) {
+    let second = versions(spec).join(", ");
+    let pin = Pin::load(check.root)
+        .map(|pin| format!(" {}", pin.tag().as_str().trim_start_matches('v')))
+        .unwrap_or_default();
+    check.report(
+        Rule::MiseVersion,
+        path,
+        format!(
+            "Delete the entry {AKROS} {second}. Only {PIN_PATH} selects the version of Akros, now{pin}"
+        ),
+    );
 }
 
 pub(super) fn versions(value: &Value) -> Vec<&str> {

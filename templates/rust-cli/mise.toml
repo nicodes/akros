@@ -1,5 +1,4 @@
 [tools]
-"github:nicodes/akros" = "@AKROS_VERSION@"
 gh = "2.83.0"
 rust = { version = "1.94.0", profile = "minimal", components = ["clippy", "rustfmt"] }
 "aqua:rustsec/rustsec/cargo-audit" = "0.23.0"
@@ -14,7 +13,12 @@ run = "printf '%s\\n' 'mise run setup  Prepare pinned tools and dependencies' 'm
 
 [tasks.setup]
 description = "Prepare pinned tools and dependencies"
-run = ["mise install", "mise exec -- cargo fetch --locked", "mise exec -- akros --fetch"]
+run = [
+  "command -v akros >/dev/null || { echo 'Install Akros on this computer: mise use --global github:nicodes/akros' >&2; exit 1; }",
+  "mise install",
+  "mise exec -- cargo fetch --locked",
+  "mise exec -- akros --fetch",
+]
 
 [tasks.fmt]
 description = "Apply formatting"

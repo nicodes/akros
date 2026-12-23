@@ -1,5 +1,4 @@
 [tools]
-"github:nicodes/akros" = "@AKROS_VERSION@"
 gh = "2.83.0"
 actionlint = "1.7.12"
 gitleaks = "8.30.1"
@@ -13,7 +12,11 @@ run = "printf '%s\\n' 'mise run setup' 'mise run build' 'mise run test'"
 
 [tasks.setup]
 description = "Install the pinned tools and fetch the exact Akros binary"
-run = ["mise install", "mise exec -- akros --fetch"]
+run = [
+  "command -v akros >/dev/null || { echo 'Install Akros on this computer: mise use --global github:nicodes/akros' >&2; exit 1; }",
+  "mise install",
+  "mise exec -- akros --fetch",
+]
 
 [tasks.build]
 description = "Validate the workflow and action source"

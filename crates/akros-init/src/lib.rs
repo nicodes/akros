@@ -120,11 +120,7 @@ pub fn template(stack: Stack, delivery: Option<Delivery>, path: &str, pin: &Pin)
     }
     Ok(rendered
         .replace("@AKROS_SHA@", pin.sha())
-        .replace("@AKROS_TAG@", pin.tag().as_str())
-        .replace(
-            "@AKROS_VERSION@",
-            pin.tag().as_str().trim_start_matches('v'),
-        ))
+        .replace("@AKROS_TAG@", pin.tag().as_str()))
 }
 
 pub fn managed_template(

@@ -1,5 +1,4 @@
 [tools]
-"github:nicodes/akros" = "@AKROS_VERSION@"
 gh = "2.83.0"
 "github:godotengine/godot" = { version = "4.7.2-stable", asset_pattern = "Godot_v4.7.2-stable_linux.x86_64.zip", rename_exe = "godot" }
 actionlint = "1.7.12"
@@ -14,7 +13,11 @@ run = "printf '%s\\n' 'mise run setup' 'mise run build' 'mise run test' 'mise ru
 
 [tasks.setup]
 description = "Install the pinned tools and fetch the exact Akros binary"
-run = ["mise install", "mise exec -- akros --fetch"]
+run = [
+  "command -v akros >/dev/null || { echo 'Install Akros on this computer: mise use --global github:nicodes/akros' >&2; exit 1; }",
+  "mise install",
+  "mise exec -- akros --fetch",
+]
 
 [tasks.build]
 description = "Import the Godot project"

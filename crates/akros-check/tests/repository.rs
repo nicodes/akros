@@ -2472,6 +2472,7 @@ fn r_check_requires_real_tasks_pin_inputs_tools_and_workflows() {
     repo.write(
         "mise.toml",
         MISE.replace("description = \"Check code\"", "")
+            .replace("gh = \"2.83.0\"\n", "")
             .replace("run = \"akros check\"", "run = \"true\""),
     );
     repo.write(
@@ -2495,6 +2496,38 @@ fn r_check_requires_real_tasks_pin_inputs_tools_and_workflows() {
     }
 }
 
+#[test]
+fn a_second_version_of_akros_is_a_warning_that_names_both() {
+    for second in ["0.0.1", "0.8.0"] {
+        let repo = Repository::new();
+        assert!(repo.findings().is_empty());
+        let entry = format!("[tools]\n\"github:nicodes/akros\" = \"{second}\"\n");
+        repo.write("mise.toml", MISE.replace("[tools]\n", &entry));
+        // The entry needs no lock, so its half removal is not a new error.
+        let locked = format!("{LOCK}[[tools.\"github:nicodes/akros\"]]\nversion = \"{second}\"\n");
+        for (lock, paths) in [
+            (LOCK, &["mise.toml"][..]),
+            (&locked, &["mise.toml", "mise.lock"]),
+        ] {
+            repo.write("mise.lock", lock);
+            let findings = repo.findings();
+            let found: Vec<_> = findings.iter().map(|finding| &finding.path).collect();
+            assert_eq!(found, paths, "{findings:#?}");
+            for finding in findings {
+                assert_eq!(finding.rule, Rule::MiseVersion);
+                assert_eq!(finding.severity, Severity::Warning);
+                assert_eq!(
+                    finding.message,
+                    format!(
+                        "Delete the entry github:nicodes/akros {second}. Only .akros/action.yml \
+                         selects the version of Akros, now 0.0.1"
+                    )
+                );
+            }
+        }
+    }
+}
+
 const PIN: &str = r#"name: example
 inputs:
   task: {}
@@ -2511,7 +2544,6 @@ runs:
 "#;
 
 const MISE: &str = r#"[tools]
-"github:nicodes/akros" = "0.0.1"
 gh = "2.83.0"
 [settings]
 task.run_auto_install = false
@@ -2538,9 +2570,7 @@ description = "Run applicable security checks"
 run = "cargo audit"
 "#;
 
-const LOCK: &str = r#"[[tools."github:nicodes/akros"]]
-version = "0.0.1"
-[[tools.gh]]
+const LOCK: &str = r#"[[tools.gh]]
 version = "2.83.0"
 "#;
 

@@ -28,9 +28,7 @@ fn r_stack_rust_cli_scaffold_matches_the_checker() {
     assert_eq!(written.len(), 8);
     fs::write(
         root.join("mise.lock"),
-        r#"[[tools."github:nicodes/akros"]]
-version = "0.0.1"
-[[tools.gh]]
+        r#"[[tools.gh]]
 version = "2.83.0"
 [[tools.rust]]
 version = "1.94.0"
@@ -380,10 +378,11 @@ output = "prefix"
         "./build.sh",
         "output = \"prefix\"",
         "run_auto_install = false",
-        "0.0.1",
     ] {
         assert!(mise.contains(snippet), "missing {snippet} in {mise}");
     }
+    // Only .akros/action.yml has the version of Akros.
+    assert!(!mise.contains("github:nicodes/akros\" ="), "{mise}");
 }
 
 #[test]
