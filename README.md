@@ -88,7 +88,9 @@ Use `--recipe ID` for an explicit selection or repeat `--changed PATH` for repos
 
 Use `akros plan test --since HEAD --format json` to include staged, unstaged and untracked paths. Supply a local base revision instead of HEAD to include committed changes. A rename considers both paths. Run `akros test --since HEAD` for the selected local test. Check `scope`, `changed_paths`, `next_command` and `full_validation_required` in the plan.
 
-Use `akros recipe security --plan --format json` to preview a redacted Gitleaks scan. Omit `--plan` to run it. Use `--config` to require the root configuration, `--all-sizes` to remove the default 4 MB cutoff, and `--cargo` or `--npm` for root dependency audits. Install these tools through the project's setup task.
+Use `akros recipe security --plan --format json` to preview a redacted Gitleaks scan. Omit `--plan` to run it. Use `--config` to require the root configuration and `--all-sizes` to remove the default 4 MB cutoff. Install these tools through the project's setup task.
+
+Add `--cargo`, `--npm` or `--bun`, each with an optional path, to audit dependencies. An audit fails only for a finding that the base does not have, and shows the others as warnings. So a new advisory does not block an unrelated pull request. On the `schedule` event every finding fails, so run `mise run test:security` in a daily workflow to see new advisories. The Akros action fetches the commit that the audit compares with. `akros recipe security --help` has the exact rules.
 
 Run `akros check` to validate configuration, Mise tasks, workflows and the action pin. Use `--format json` for a versioned result with an `ok` flag, findings and fixes, or `--format github` for annotations. Use `akros recipe plan --format json` to see the managed test sequence without running it.
 

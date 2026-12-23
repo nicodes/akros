@@ -35,4 +35,4 @@ run = "cd app && bun run test"
 
 [tasks."test:security"]
 description = "Scan source and application dependencies"
-run = ["gitleaks dir --redact .", "cd app && bun audit"]
+run = "akros recipe security --all-sizes --bun app"

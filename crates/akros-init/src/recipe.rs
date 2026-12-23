@@ -197,7 +197,7 @@ impl Mise {
     fn component_tests(&mut self, recipe: &Recipe) {
         let prefix = format!("recipe:{}:test", recipe.id());
         let mut steps = Array::new();
-        for group in ["lint", "unit", "security"] {
+        for group in ["lint", "unit"] {
             let task = format!("{prefix}:{group}");
             if self.document["tasks"].get(&task).is_some() {
                 let mut invocation = InlineTable::new();
@@ -255,10 +255,19 @@ fn mise(recipes: &[Recipe], delivery: Option<Delivery>, pin: &Pin) -> Result<Str
     };
     mise.root_task("test:lint", "Check repository policy and source", lint);
     mise.root_task("test:unit", "Run the authored tests", &[]);
+    let mut security = "akros recipe security --all-sizes".to_owned();
+    for recipe in recipes {
+        let audit = match recipe.manifest() {
+            Some("Cargo.toml") => "cargo",
+            Some("package.json") => "bun",
+            _ => continue,
+        };
+        security.push_str(&format!(" --{audit} '{}'", recipe.path));
+    }
     mise.root_task(
         "test:security",
         "Scan source and audit dependencies",
-        &["akros recipe security --all-sizes"],
+        &[&security],
     );
     let mut help = "printf '%s\\n' 'mise run setup' 'mise run build' 'mise run test'".to_owned();
     if mise.components.contains_key("fmt") {
@@ -314,11 +323,6 @@ done"#
             "cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings",
         ),
         ("test:unit", "Run Cargo tests", "cargo test --locked"),
-        (
-            "test:security",
-            "Audit the Cargo workspace lock",
-            "manifest=$(cargo locate-project --workspace --message-format plain) || exit\ncargo audit --file \"${manifest%/*}/Cargo.lock\"",
-        ),
     ] {
         mise.component_task(
             recipe,
@@ -358,7 +362,6 @@ exit 1"#
         ("build", "Build and verify JavaScript outputs", build),
         ("test:lint", "Run the package lint script", "bun run lint"),
         ("test:unit", "Run the package test script", "bun run test"),
-        ("test:security", "Audit the Bun lock", "bun audit"),
     ] {
         mise.component_task(
             recipe,

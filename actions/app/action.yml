@@ -38,6 +38,12 @@ runs:
       if: inputs.task == 'prepare-merge'
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/prepare-merge.sh"
+    - name: Fetch the parent commit for dependency audits
+      if: inputs.task == 'setup'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_ACTION_PATH/fetch-parent.sh"
     - name: Install the pinned Akros binary
       if: inputs.task != 'prepare-merge'
       shell: bash
