@@ -146,9 +146,88 @@ fn status_shows_the_reason_of_each_failed_scheduled_workflow() {
         ]),
         ..Fake::default()
     };
-    let reason = "audit.yml failed: Audit: One advisory".to_owned();
+    let reason = "audit.yml failed 1 of the last 2 runs: Audit: One advisory".to_owned();
     assert_eq!(
         found(&mut fake),
+        [("failed-run", reason, "run-4".to_owned())]
+    );
+}
+
+/// One audit run each day, the newest first: `x` failed, `.` passed and `-` was cancelled.
+fn daily(history: &str) -> Vec<Value> {
+    let audits = history.chars().enumerate().map(|(day, mark)| {
+        let conclusion = match mark {
+            'x' => "failure",
+            '-' => "cancelled",
+            _ => "success",
+        };
+        run("audit", 4 + 24 * day as i64, conclusion)
+    });
+    std::iter::once(run("merge", 1, "success"))
+        .chain(audits)
+        .collect()
+}
+
+#[test]
+fn status_shows_a_workflow_that_fails_often_after_a_good_run() {
+    for (history, expected) in [
+        // The newest run passed, and the link is the newest failure.
+        (
+            ".xx.xx",
+            Some((
+                "frequent-failure",
+                "4 of the last 6 runs, but not the newest",
+                28,
+            )),
+        ),
+        ("xx.....", Some(("failed-run", "2 of the last 7 runs", 4))),
+        // A cancelled run does not count.
+        (
+            "-.x-x",
+            Some((
+                "frequent-failure",
+                "2 of the last 3 runs, but not the newest",
+                52,
+            )),
+        ),
+        // One failure that is over needs nobody, and older failures do not count.
+        (".x.....", None),
+        (".x.....xxx", None),
+        (".......xxx", None),
+    ] {
+        let mut fake = Fake {
+            runs: daily(history),
+            ..Fake::default()
+        };
+        let expected: Vec<_> = expected
+            .map(|(kind, count, hours)| {
+                let reason = format!("audit.yml failed {count}: no annotation");
+                (kind, reason, format!("run-{hours}"))
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(found(&mut fake), expected, "{history}");
+        // Only the reason of a listed failure needs one more request.
+        assert_eq!(fake.requests, 4 + expected.len(), "{history}");
+    }
+}
+
+#[test]
+fn status_ignores_failures_older_than_a_week_in_a_weekly_workflow() {
+    let weekly = |conclusions: [&str; 3]| {
+        let mut runs = vec![run("merge", 1, "success")];
+        for (week, conclusion) in conclusions.into_iter().enumerate() {
+            runs.push(run("audit", 4 + 168 * week as i64, conclusion));
+        }
+        Fake {
+            runs,
+            ..Fake::default()
+        }
+    };
+    assert!(found(&mut weekly(["success", "failure", "failure"])).is_empty());
+    let reason = "audit.yml failed: no annotation".to_owned();
+    assert_eq!(
+        found(&mut weekly(["failure", "failure", "success"])),
         [("failed-run", reason, "run-4".to_owned())]
     );
 }

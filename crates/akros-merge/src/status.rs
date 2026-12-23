@@ -3,7 +3,6 @@
 use crate::{GitHub, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use std::fmt::Write;
 use time::{Duration, OffsetDateTime, serde::rfc3339};
 
@@ -11,6 +10,9 @@ use time::{Duration, OffsetDateTime, serde::rfc3339};
 const ROBOT_LIMIT: Duration = Duration::hours(48);
 const ROBOT: &str = ".github/workflows/merge.yml";
 const PULL_LIMIT: Duration = Duration::days(7);
+/// A workflow that fails on some days needs somebody, also on the day after a good run.
+const RECENT_RUNS: usize = 7;
+const RECENT_LIMIT: Duration = Duration::days(7);
 /// GitHub ends a query after 10 seconds, so ask for a few repositories at a time.
 const BATCH: usize = 10;
 
@@ -60,7 +62,8 @@ pub struct Status {
     pub attention: Vec<Attention>,
 }
 
-/// Lists failed scheduled runs in each repository with workflows. For repositories with a merge
+/// Lists workflows whose newest scheduled run failed, or that failed two or more times recently, in
+/// each repository with workflows. For repositories with a merge
 /// robot, also lists robots that do not run and old Dependabot pull requests. Any request that
 /// fails ends the search, so an empty list means that nothing needs attention.
 pub fn status(github: &mut impl GitHub, owners: &[impl AsRef<str>]) -> Result<Status> {
@@ -138,18 +141,37 @@ fn inspect(
         // is soon without a scheduled run. A workflow that is gone needs nobody.
         runs.retain(|run| run.conclusion.as_deref() != Some("cancelled") && listed.has(&run.path));
 
-        let mut seen = BTreeSet::new();
+        let mut workflows: Vec<(&str, Vec<&Run>)> = Vec::new();
         for run in runs.iter().filter(|run| run.status == "completed") {
-            if seen.insert(&run.path)
-                && !matches!(
-                    run.conclusion.as_deref(),
-                    Some("success" | "skipped" | "neutral")
-                )
-            {
-                let name = run.path.rsplit('/').next().unwrap_or_default();
-                let reason = format!("{name} failed: {}", annotation(github, &run.html_url)?);
-                report("failed-run", reason, run.html_url.clone());
+            match workflows.iter_mut().find(|(path, _)| *path == run.path) {
+                // Leave out old runs, or a weekly workflow stays in the list for weeks.
+                Some((_, recent)) => {
+                    if recent.len() < RECENT_RUNS && now - run.created_at <= RECENT_LIMIT {
+                        recent.push(run);
+                    }
+                }
+                None => workflows.push((&run.path, vec![run])),
             }
+        }
+        for (path, recent) in workflows {
+            let failures: Vec<_> = recent.iter().filter(|run| run.failed()).collect();
+            let newest_failed = recent[0].failed();
+            if !newest_failed && failures.len() < 2 {
+                continue;
+            }
+            let name = path.rsplit('/').next().unwrap_or_default();
+            let count = match recent.len() {
+                1 => String::new(),
+                total => format!(" {} of the last {total} runs", failures.len()),
+            };
+            let (kind, newest) = if newest_failed {
+                ("failed-run", "")
+            } else {
+                ("frequent-failure", ", but not the newest")
+            };
+            let url = &failures[0].html_url;
+            let reason = format!("{name} failed{count}{newest}: {}", annotation(github, url)?);
+            report(kind, reason, url.clone());
         }
         if !listed.robot() {
             continue;
@@ -306,6 +328,16 @@ struct Run {
     html_url: String,
     status: String,
     conclusion: Option<String>,
+}
+
+impl Run {
+    /// Only for a completed run.
+    fn failed(&self) -> bool {
+        !matches!(
+            self.conclusion.as_deref(),
+            Some("success" | "skipped" | "neutral")
+        )
+    }
 }
 
 #[derive(Deserialize)]
