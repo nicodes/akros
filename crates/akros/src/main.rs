@@ -39,7 +39,7 @@ Commands:
   clean     Remove declared generated outputs
   init      Scaffold an app with repeated --recipe NAME[:PATH] [--with-komizo]
   template  Display a current recipe template
-  merge     Check or reconcile dependency updates
+  merge     Check or reconcile dependency updates; merge status lists what needs somebody for --owner NAME
   package   Archive a built application
   release   Plan, verify, or publish an application release
   godot     Validate native Godot tests and select suites for a shard
@@ -62,6 +62,10 @@ fn main() -> ExitCode {
         // Runs in the installed binary, so a repository pinned to an older Akros can repair the
         // references that its pinned check rejects.
         [command, rest @ ..] if command == "fix" => return fix::run(rest),
+        // Looks at many repositories, so the pin of the current one does not matter.
+        [command, action, rest @ ..] if command == "merge" && action == "status" => {
+            return enrollment::finish(reconciliation::status(rest));
+        }
         [command, rest @ ..]
             if matches!(command.to_str(), Some("plan" | "doctor" | "setup"))
                 || (matches!(command.to_str(), Some("setup" | "dev" | "build" | "test"))
