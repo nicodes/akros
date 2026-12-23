@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    path::{Path, PathBuf},
+    io::Write,
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
@@ -80,7 +81,11 @@ struct Finding {
 pub(super) fn locate(root: &Path, tool: Tool, path: &str) -> Result<PathBuf> {
     let path = Path::new(path);
     let path = path.strip_prefix(root).unwrap_or(path);
-    let path: PathBuf = path.components().collect();
+    // Git lists the lock of the root without the `./` that `.` would add.
+    let path: PathBuf = path
+        .components()
+        .filter(|part| *part != Component::CurDir)
+        .collect();
     if path.is_absolute() || path.components().any(|part| part.as_os_str() == "..") {
         return Err(format!("{} is outside the repository", path.display()));
     }
@@ -89,7 +94,7 @@ pub(super) fn locate(root: &Path, tool: Tool, path: &str) -> Result<PathBuf> {
         .skip(usize::from(named))
         .map(|directory| directory.join(tool.lock()))
         .find(|lock| root.join(lock).is_file())
-        .ok_or_else(|| format!("No {} for {}", tool.lock(), path.display()))
+        .ok_or_else(|| format!("No {} for ./{}", tool.lock(), path.display()))
 }
 
 pub(super) fn command(tool: Tool, lock: &Path, policy: &Policy) -> Vec<String> {
@@ -134,7 +139,6 @@ pub(super) fn run(
         eprintln!("The base audit failed, so each finding of this lock fails: {error}");
         Vec::new()
     });
-    let actions = env::var_os("GITHUB_ACTIONS").is_some_and(|value| value == "true");
     let mut passed = true;
     let mut report = Vec::new();
     for finding in &findings {
@@ -155,14 +159,10 @@ pub(super) fn run(
             finding.title
         )
         .replace(['\r', '\n'], " ");
-        if actions && finding.blocking {
-            eprintln!(
-                "::{severity}::{} {}",
-                finding.advisory,
-                text.replace('%', "%25")
-            );
-        } else {
-            eprintln!("{severity}: {} {text}", finding.advisory);
+        let line = format!("{severity}: {} {text}", finding.advisory);
+        eprintln!("{line}");
+        if finding.blocking {
+            summarize(&line)?;
         }
         report.push(
             json!({"advisory": finding.advisory, "package": finding.package,
@@ -170,6 +170,20 @@ pub(super) fn run(
         );
     }
     Ok((passed, json!({"lockfile": lock, "findings": report})))
+}
+
+/// Adds a line to the summary of the GitHub Actions job. An annotation needs a line that starts with
+/// its command, and Mise puts the name of the task there.
+fn summarize(line: &str) -> Result<()> {
+    let Some(path) = env::var_os("GITHUB_STEP_SUMMARY").filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| writeln!(file, "- `{}`", line.replace('`', "'")))
+        .map_err(|error| format!("the job summary: {error}"))
 }
 
 /// The commit to compare with, or why every finding fails.
@@ -182,6 +196,15 @@ pub(super) fn base(root: &Path, strict: bool) -> Result<String> {
         return Err("the event is schedule".into());
     }
     let commit = if env::var_os("GITHUB_ACTIONS").is_some_and(|value| value == "true") {
+        // Only a change on its way into main is compared. A release or a deployment is strict.
+        let workflow = env::var("GITHUB_WORKFLOW_REF").unwrap_or_default();
+        if !["pull_request", "merge_group"].contains(&event.as_str())
+            && !workflow.contains("/.github/workflows/ci.yml@")
+        {
+            return Err(format!(
+                "the event {event:?} in {workflow:?} is no pull request, merge group or ci.yml"
+            ));
+        }
         // A shallow clone hides the parents from revision syntax, but not from the commit itself.
         let head = git(root, &["cat-file", "-p", "HEAD"])?;
         let parents: Vec<_> = head

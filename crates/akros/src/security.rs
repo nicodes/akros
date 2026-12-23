@@ -27,9 +27,11 @@ pub(super) fn run(args: &[OsString]) -> ExitCode {
              warnings. The base is the first parent of HEAD in GitHub Actions, and the merge base \
              with origin/main elsewhere. A finding is new if its advisory is new for the package, or \
              if the package has more vulnerable versions than in the base.\n\n\
-             Every finding fails with --strict, on the schedule event, for a lockfile that the base \
-             does not have, and if the base cannot be read or audited. An audit that cannot run \
-             always fails.",
+             GitHub Actions compares only for the events pull_request and merge_group, and in \
+             ci.yml. Every finding fails in each other workflow, such as a release or a deployment. \
+             Every finding also fails with --strict, on the schedule event, for a lockfile that the \
+             base does not have, and if the base cannot be read or audited. An audit that cannot \
+             run always fails.",
         )
         .arg(Arg::new("format").long("format").value_parser(["json"]));
     for (key, help) in [
