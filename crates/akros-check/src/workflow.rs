@@ -572,6 +572,9 @@ fn check_triggers(
     }
 }
 
+/// The condition of a CI job that runs on every event of a ready pull request.
+const READY: &str = "github.event.pull_request.draft != true";
+
 fn check_job(
     check: &mut Check<'_>,
     path: &str,
@@ -721,27 +724,35 @@ fn check_job(
     }
     if workflow == "ci.yml" {
         let draft_name = job.get("name").and_then(Value::as_str).unwrap_or_default();
+        let aggregate = aggregates_ci(workflow, job, steps);
         // A job excluded from the trusted run keeps its draft guard after the exclusion.
-        let condition = trusted::excluded_rest(job).unwrap_or_else(|| job_condition(job));
+        let excluded = trusted::excluded_rest(job);
+        let condition = excluded.clone().unwrap_or_else(|| job_condition(job));
         let is = |guard: &str| {
             condition == guard
                 || expression::tokenize(guard).map(|tokens| expression::render(&tokens))
                     == expression::tokenize(&condition).map(|tokens| expression::render(&tokens))
         };
-        let draft_guard = is("github.event.pull_request.draft != true")
+        // GitHub shows a skipped job as passed, so a ready pull request must not skip one.
+        let guarded = is(READY)
             || check.config.version == 2
-                && (is(
-                    "github.event_name == 'pull_request' && github.event.pull_request.draft != true",
-                ) || is(
-                    "github.event.pull_request.draft != true && (github.event_name != 'pull_request' || github.event.action == 'ready_for_review' || github.event.action == 'labeled' && github.event.label.name == 'full-validation')",
-                ))
-            || aggregates_ci(workflow, job, steps)
-                && is("always() && github.event.pull_request.draft != true");
+                && is(&format!("github.event_name == 'pull_request' && {READY}"))
+            || aggregate && is(&format!("always() && {READY}"));
         // The trusted run never starts for a pull request, so it allocates no runner for drafts.
-        if !trusted::is_trusted(job)
-            && (!draft_guard || !draft_name.contains("github.event.pull_request.draft"))
-        {
-            check.report(Rule::Structure, path, format!("Skip {name} on drafts before runner allocation and give its draft skip a distinct name"));
+        if !trusted::is_trusted(job) {
+            if !guarded {
+                let condition = if excluded.is_some() {
+                    format!("${{{{ !({}) && {READY} }}}}", trusted::TRUSTED)
+                } else if aggregate {
+                    format!("always() && {READY}")
+                } else {
+                    READY.to_owned()
+                };
+                check.report(Rule::Structure, path, format!("Run {name} on every event of a ready pull request and skip it on drafts. Write if: {condition}"));
+            }
+            if !draft_name.contains("github.event.pull_request.draft") {
+                check.report(Rule::Structure, path, format!("Give the draft skip of {name} a distinct name. Start its name with ${{{{ github.event.pull_request.draft == true && 'Draft - {name}' ||"));
+            }
         }
     }
     for step in steps {

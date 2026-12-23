@@ -33,7 +33,7 @@ akros doctor --format json
 akros plan --format json
 ```
 
-Review the generated tasks against your build outputs and tests. Commit the lock and the generated configuration. The generated CI runs a source check on pull request updates. Request full validation by marking a draft ready or adding the `full-validation` label for the current revision. Require the full Test job before merging. Main runs the full suite. The generated merge workflow starts no job for a CI run that concluded skipped, so draft pull request updates allocate no runner.
+Review the generated tasks against your build outputs and tests. Commit the lock and the generated configuration. The generated CI runs the full Test job on every update of a ready pull request, and a new push cancels the run of the previous one. A draft starts no runner, so keep a pull request in draft to save minutes. Require the Test job before merging. Main runs the full suite. The generated merge workflow starts no job for a CI run that concluded skipped, so draft pull request updates allocate no runner.
 
 For a single component, omit the path in the CLI. Use `path = "."` in `akros.toml`. The following example adds an explicit database ingredient.
 

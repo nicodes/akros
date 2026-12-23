@@ -1771,6 +1771,41 @@ fn r_check_draft_guard_cannot_be_bypassed_by_an_always_true_condition() {
 }
 
 #[test]
+fn r_check_refuses_a_test_job_that_a_ready_pull_request_can_skip() {
+    let ready = "github.event.pull_request.draft != true";
+    let narrow = format!(
+        "{ready} && (github.event_name != 'pull_request' || github.event.action == 'ready_for_review' || github.event.action == 'labeled' && github.event.label.name == 'full-validation')"
+    );
+    let repo = Repository::new();
+    repo.write(
+        "akros.toml",
+        "version = 2\n[[recipes]]\nname = 'github-actions'\npath = '.'\n",
+    );
+    for (ci, repair) in [
+        (CI.to_owned(), ready.to_owned()),
+        (
+            trusted_shape(),
+            format!("${{{{ !({TRUSTED}) && {ready} }}}}"),
+        ),
+    ] {
+        repo.write(".github/workflows/ci.yml", ci.replace(ready, &narrow));
+        let messages: Vec<_> = rule_findings(&repo, Rule::Structure)
+            .into_iter()
+            .map(|finding| finding.message)
+            .collect();
+        assert_eq!(
+            messages,
+            [format!(
+                "Run test on every event of a ready pull request and skip it on drafts. Write if: {repair}"
+            )]
+        );
+        repo.write(".github/workflows/ci.yml", ci);
+        let findings = rule_findings(&repo, Rule::Structure);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+}
+
+#[test]
 fn r_check_accepts_native_markdown_with_a_reviewed_exact_product_inventory() {
     use akros_config::sha256;
 
@@ -2051,7 +2086,7 @@ fn ci_exclusion_requires_an_exact_trusted_twin() {
     assert!(
         structure(&repo)
             .iter()
-            .any(|message| message.starts_with("Skip test on drafts"))
+            .any(|message| message.starts_with("Run test on every event of a ready pull request"))
     );
 }
 
