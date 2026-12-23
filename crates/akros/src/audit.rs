@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -134,7 +135,6 @@ pub(super) fn run(
         eprintln!("The base audit failed, so each finding of this lock fails: {error}");
         Vec::new()
     });
-    let actions = env::var_os("GITHUB_ACTIONS").is_some_and(|value| value == "true");
     let mut passed = true;
     let mut report = Vec::new();
     for finding in &findings {
@@ -155,14 +155,10 @@ pub(super) fn run(
             finding.title
         )
         .replace(['\r', '\n'], " ");
-        if actions && finding.blocking {
-            eprintln!(
-                "::{severity}::{} {}",
-                finding.advisory,
-                text.replace('%', "%25")
-            );
-        } else {
-            eprintln!("{severity}: {} {text}", finding.advisory);
+        let line = format!("{severity}: {} {text}", finding.advisory);
+        eprintln!("{line}");
+        if finding.blocking {
+            summarize(&line)?;
         }
         report.push(
             json!({"advisory": finding.advisory, "package": finding.package,
@@ -170,6 +166,20 @@ pub(super) fn run(
         );
     }
     Ok((passed, json!({"lockfile": lock, "findings": report})))
+}
+
+/// Adds a line to the summary of the GitHub Actions job. An annotation needs a line that starts with
+/// its command, and Mise puts the name of the task there.
+fn summarize(line: &str) -> Result<()> {
+    let Some(path) = env::var_os("GITHUB_STEP_SUMMARY").filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| writeln!(file, "- `{}`", line.replace('`', "'")))
+        .map_err(|error| format!("the job summary: {error}"))
 }
 
 /// The commit to compare with, or why every finding fails.
@@ -180,6 +190,16 @@ pub(super) fn base(root: &Path, strict: bool) -> Result<String> {
     }
     if event == "schedule" {
         return Err("the event is schedule".into());
+    }
+    // Someone who starts the scheduled audit by hand asks for the state of main. The same event in
+    // ci.yml or deploy.yml proves a commit, so an old finding must not fail it.
+    let workflow = env::var("GITHUB_WORKFLOW_REF").unwrap_or_default();
+    if event == "workflow_dispatch"
+        && ["security.yml", "ops.yml"]
+            .iter()
+            .any(|name| workflow.contains(&format!("/.github/workflows/{name}@")))
+    {
+        return Err("this is a manual run of the scheduled audit".into());
     }
     let commit = if env::var_os("GITHUB_ACTIONS").is_some_and(|value| value == "true") {
         // A shallow clone hides the parents from revision syntax, but not from the commit itself.

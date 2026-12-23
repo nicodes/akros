@@ -9,7 +9,7 @@ leaks=$(mise -C "$root" which gitleaks)
 PATH="$(dirname "$scanner"):$(dirname "$leaks"):$PATH"
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
-unset GITHUB_ACTIONS GITHUB_EVENT_NAME
+unset GITHUB_ACTIONS GITHUB_EVENT_NAME GITHUB_STEP_SUMMARY GITHUB_WORKFLOW_REF
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 export GIT_AUTHOR_NAME=Fixture GIT_COMMITTER_NAME=Fixture
 export GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_EMAIL=fixture@example.invalid
@@ -96,18 +96,26 @@ git update-ref refs/remotes/origin/main HEAD
 audit 0 'compared with the base'
 audit 1 'strict, because --strict is set' --strict
 GITHUB_EVENT_NAME=schedule audit 1 'strict, because the event is schedule'
+# A manual run is strict in the scheduled workflow, but not where it proves a commit.
+manual() {
+  GITHUB_EVENT_NAME=workflow_dispatch \
+    GITHUB_WORKFLOW_REF="example/repo/.github/workflows/$1@refs/heads/main" audit "${@:2}"
+}
+manual security.yml 1 'strict, because this is a manual run of the scheduled audit'
+manual ci.yml 0 'compared with the base'
 
 # GitHub Actions compares with the first parent, also when Git hides it in a shallow clone.
 git commit -q --allow-empty -m topic
 export GITHUB_ACTIONS=true
-audit 0 '::warning::RUSTSEC-2099-0001'
+GITHUB_STEP_SUMMARY="$fixture/summary" audit 0 'warning: RUSTSEC-2099-0001'
+[[ $(cat "$fixture/summary") == '- `warning: RUSTSEC-2099-0001 api/Cargo.lock: '*'`' ]]
 GITHUB_EVENT_NAME=pull_request audit 1 'HEAD is not the merge commit of the pull request'
 git clone -q --depth=1 "file://$repo" "$fixture/shallow"
 cd "$fixture/shallow"
 # 6. The base is missing, or the audit cannot run.
 audit 1 'strict, because the base commit'
 git fetch -q --depth=1 origin "$(git cat-file -p HEAD | awk '$1 == "parent" { print $2; exit }')"
-audit 0 '::warning::RUSTSEC-2099-0001'
+audit 0 'warning: RUSTSEC-2099-0001'
 sed -i "s|$advisories|$fixture/missing|" .cargo/audit.toml
 audit 1 'gave no audit result'
 unset GITHUB_ACTIONS
