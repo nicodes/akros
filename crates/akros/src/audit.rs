@@ -195,17 +195,16 @@ pub(super) fn base(root: &Path, strict: bool) -> Result<String> {
     if event == "schedule" {
         return Err("the event is schedule".into());
     }
-    // Someone who starts the scheduled audit by hand asks for the state of main. The same event in
-    // ci.yml or deploy.yml proves a commit, so an old finding must not fail it.
-    let workflow = env::var("GITHUB_WORKFLOW_REF").unwrap_or_default();
-    if event == "workflow_dispatch"
-        && ["security.yml", "ops.yml"]
-            .iter()
-            .any(|name| workflow.contains(&format!("/.github/workflows/{name}@")))
-    {
-        return Err("this is a manual run of the scheduled audit".into());
-    }
     let commit = if env::var_os("GITHUB_ACTIONS").is_some_and(|value| value == "true") {
+        // Only a change on its way into main is compared. A release or a deployment is strict.
+        let workflow = env::var("GITHUB_WORKFLOW_REF").unwrap_or_default();
+        if !["pull_request", "merge_group"].contains(&event.as_str())
+            && !workflow.contains("/.github/workflows/ci.yml@")
+        {
+            return Err(format!(
+                "the event {event:?} in {workflow:?} is no pull request, merge group or ci.yml"
+            ));
+        }
         // A shallow clone hides the parents from revision syntax, but not from the commit itself.
         let head = git(root, &["cat-file", "-p", "HEAD"])?;
         let parents: Vec<_> = head

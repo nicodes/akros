@@ -98,20 +98,30 @@ git update-ref refs/remotes/origin/main HEAD
 audit 0 'compared with the base'
 audit 1 'strict, because --strict is set' --strict
 GITHUB_EVENT_NAME=schedule audit 1 'strict, because the event is schedule'
-# A manual run is strict in the scheduled workflow, but not where it proves a commit.
-manual() {
-  GITHUB_EVENT_NAME=workflow_dispatch \
-    GITHUB_WORKFLOW_REF="example/repo/.github/workflows/$1@refs/heads/main" audit "${@:2}"
-}
-manual security.yml 1 'strict, because this is a manual run of the scheduled audit'
-manual ci.yml 0 'compared with the base'
-
 # GitHub Actions compares with the first parent, also when Git hides it in a shallow clone.
 git commit -q --allow-empty -m topic
-export GITHUB_ACTIONS=true
+export GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push
+workflow() { export GITHUB_WORKFLOW_REF="example/repo/.github/workflows/$1.yml@refs/heads/main"; }
+# Only a pull request, a merge group and ci.yml compare. Each other run is strict.
+audit 1 'strict, because the event "push" in "" is no'
+for name in release deploy security; do
+  workflow "$name"
+  audit 1 'strict, because the event "push"'
+  GITHUB_EVENT_NAME=workflow_dispatch audit 1 'strict, because the event "workflow_dispatch"'
+done
+GITHUB_EVENT_NAME=merge_group audit 0 'compared with the base'
+workflow ci
+GITHUB_EVENT_NAME=workflow_dispatch audit 0 'compared with the base'
+GITHUB_EVENT_NAME=schedule audit 1 'strict, because the event is schedule'
 GITHUB_STEP_SUMMARY="$fixture/summary" audit 0 'warning: RUSTSEC-2099-0001'
 [[ $(cat "$fixture/summary") == '- `warning: RUSTSEC-2099-0001 api/Cargo.lock: '*'`' ]]
 GITHUB_EVENT_NAME=pull_request audit 1 'HEAD is not the merge commit of the pull request'
+workflow other
+git checkout -q --detach
+git merge -q --no-ff -m merge "$(git commit-tree -p HEAD~1 -m change 'HEAD^{tree}')"
+GITHUB_EVENT_NAME=pull_request audit 0 'compared with the base'
+git checkout -q main
+workflow ci
 git clone -q --depth=1 "file://$repo" "$fixture/shallow"
 cd "$fixture/shallow"
 # 6. The base is missing, or the audit cannot run.
@@ -120,7 +130,7 @@ git fetch -q --depth=1 origin "$(git cat-file -p HEAD | awk '$1 == "parent" { pr
 audit 0 'warning: RUSTSEC-2099-0001'
 sed -i "s|$advisories|$fixture/missing|" .cargo/audit.toml
 audit 1 'gave no audit result'
-unset GITHUB_ACTIONS
+unset GITHUB_ACTIONS GITHUB_EVENT_NAME GITHUB_WORKFLOW_REF
 git update-ref -d refs/remotes/origin/main
 audit 1 'strict, because git merge-base'
 
