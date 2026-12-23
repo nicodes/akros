@@ -53,7 +53,7 @@ cd "$repo"
 mkdir -p .cargo api
 printf '[database]\npath = "%s"\nfetch = false\nstale = true\n\n[yanked]\nenabled = false\nupdate_index = false\n' \
   "$advisories" > .cargo/audit.toml
-lock flaw-a@1.0.0 > api/Cargo.lock
+lock flaw-a@1.0.0 | tee Cargo.lock > api/Cargo.lock
 git add -A
 git commit -qm main
 git update-ref refs/remotes/origin/main HEAD
@@ -72,6 +72,8 @@ audit() {
 # 1. The base has the finding, and the change is about something else.
 printf 'change\n' > file.txt
 audit 0 'warning: RUSTSEC-2099-0001 api/Cargo.lock: flaw-a 1.0.0: Example flaw (base)'
+# Without a path, the lock of the root is also compared with the base.
+audit 0 'warning: RUSTSEC-2099-0001 Cargo.lock: flaw-a 1.0.0: Example flaw (base)' --cargo
 # 3. A different vulnerable package is new, and the old finding stays a warning.
 lock flaw-a@1.0.0 flaw-b@1.0.0 > api/Cargo.lock
 audit 1 'error: RUSTSEC-2099-0002'

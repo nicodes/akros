@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
@@ -81,7 +81,11 @@ struct Finding {
 pub(super) fn locate(root: &Path, tool: Tool, path: &str) -> Result<PathBuf> {
     let path = Path::new(path);
     let path = path.strip_prefix(root).unwrap_or(path);
-    let path: PathBuf = path.components().collect();
+    // Git lists the lock of the root without the `./` that `.` would add.
+    let path: PathBuf = path
+        .components()
+        .filter(|part| *part != Component::CurDir)
+        .collect();
     if path.is_absolute() || path.components().any(|part| part.as_os_str() == "..") {
         return Err(format!("{} is outside the repository", path.display()));
     }
@@ -90,7 +94,7 @@ pub(super) fn locate(root: &Path, tool: Tool, path: &str) -> Result<PathBuf> {
         .skip(usize::from(named))
         .map(|directory| directory.join(tool.lock()))
         .find(|lock| root.join(lock).is_file())
-        .ok_or_else(|| format!("No {} for {}", tool.lock(), path.display()))
+        .ok_or_else(|| format!("No {} for ./{}", tool.lock(), path.display()))
 }
 
 pub(super) fn command(tool: Tool, lock: &Path, policy: &Policy) -> Vec<String> {
