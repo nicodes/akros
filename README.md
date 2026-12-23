@@ -10,6 +10,8 @@ Install Akros with Mise or download an archive for your platform. [GitHub Releas
 mise use --global github:nicodes/akros@0.10.1
 ```
 
+Each computer needs this global installation. The installed Akros reads the version in `.akros/action.yml` and runs that version for checks, tests, audits and merges. `.akros/action.yml` is the only place for the version. Do not add `github:nicodes/akros` to the repository's `mise.toml`: `akros check` warns about the entry. In GitHub Actions, the Akros action puts the same version on `PATH`.
+
 ## Development
 
 With [Mise](https://mise.jdx.dev/) installed, run `mise run help` for the available tasks.
@@ -94,7 +96,7 @@ Add `--cargo`, `--npm` or `--bun`, each with an optional path, to audit dependen
 
 Run `akros check` to validate configuration, Mise tasks, workflows and the action pin. Use `--format json` for a versioned result with an `ok` flag, findings and fixes, or `--format github` for annotations. Use `akros recipe plan --format json` to see the managed test sequence without running it.
 
-To migrate a version 1 declaration, pin Akros v0.7.0 or later in the action and Mise lock. Set `version = 2`, replace `stack` with one or more recipes, move `components` to `sdks` and replace `stack_version = 1` with `managed_tests = true`. Update the managed runner to `akros recipe test`. Existing repository-owned tests can omit `managed_tests`. Keep top-level settings above any recipe tables. Run `akros check` and compare test plans before merging.
+To migrate a version 1 declaration, pin Akros v0.7.0 or later in the action. Set `version = 2`, replace `stack` with one or more recipes, move `components` to `sdks` and replace `stack_version = 1` with `managed_tests = true`. Update the managed runner to `akros recipe test`. Existing repository-owned tests can omit `managed_tests`. Keep top-level settings above any recipe tables. Run `akros check` and compare test plans before merging.
 
 Set `[merge] mode = "review"` and `akros = "auto"` to require manual review of dependency updates while allowing isolated Akros pin updates to merge after the robot verifies the published release, its exact tag commit and exact-head CI. If `akros` is omitted, pin updates inherit the repository's merge mode.
 

@@ -208,11 +208,11 @@ pub fn explain(id: &str) -> Option<&'static str> {
         ),
         (
             Rule::Mise,
-            "Declare the Akros binary and GitHub CLI in Mise and lock the configured tools.",
+            "Declare the GitHub CLI in Mise and lock the configured tools.",
         ),
         (
             Rule::MiseVersion,
-            "Update mise.lock for the exact tool versions in mise.toml. The Mise Akros version bootstraps the action pin.",
+            "Update mise.lock for the exact tool versions in mise.toml. Do not name github:nicodes/akros in either file: only .akros/action.yml selects the version of Akros.",
         ),
         (
             Rule::TaskShape,

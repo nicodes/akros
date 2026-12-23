@@ -20,6 +20,9 @@ const FILES: &[&str] = &[
     ".github/workflows/merge.yml",
 ];
 
+/// Mise says only that it cannot find the command, and `mise install` does not install Akros.
+const AKROS_INSTALLED: &str = "command -v akros >/dev/null || { echo 'Install Akros on this computer: mise use --global github:nicodes/akros' >&2; exit 1; }";
+
 const DELIVERY_WORKFLOWS: &[&str] = &[".github/workflows/deploy.yml", ".github/workflows/ops.yml"];
 
 pub fn parse_recipe_spec(spec: &str) -> Result<Recipe> {
@@ -58,7 +61,6 @@ pub fn initialize_recipes(
         .find(|change| change.path == root.join("mise.toml"))
         .expect("recipe scaffold has Mise configuration");
     let mut document = mise.contents.parse::<DocumentMut>()?;
-    document["tools"]["github:nicodes/akros"] = value(pin.tag().as_str().trim_start_matches('v'));
     let test = &mut document["tasks"]["test"];
     if test.get("run").and_then(Item::as_str) == Some("akros stack test") {
         test["run"] = value("akros recipe test");
@@ -240,7 +242,11 @@ fn mise(recipes: &[Recipe], delivery: Option<Delivery>, pin: &Pin) -> Result<Str
     mise.root_task(
         "setup",
         "Install pinned tools and fetch locked dependencies",
-        &["mise install", "mise exec -- akros --fetch"],
+        &[
+            AKROS_INSTALLED,
+            "mise install",
+            "mise exec -- akros --fetch",
+        ],
     );
     mise.root_task("build", "Build and verify the recipe outputs", &[]);
     mise.root_task(
