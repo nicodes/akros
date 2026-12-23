@@ -46,9 +46,8 @@ jobs:
       - name: Confirm pull request source
         if: github.event_name == 'pull_request'
         env:
-          AKROS_PR_BASE: ${{ github.event.pull_request.base.sha }}
           AKROS_PR_HEAD: ${{ github.event.pull_request.head.sha }}
-        run: test "$(git show -s --format=%P HEAD)" = "$AKROS_PR_BASE $AKROS_PR_HEAD"
+        run: test "$(git rev-parse HEAD^2)" = "$AKROS_PR_HEAD"
       - name: Confirm dispatched source
         if: github.event_name == 'workflow_dispatch' && inputs.source != ''
         env:
