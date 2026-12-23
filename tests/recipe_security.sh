@@ -101,13 +101,18 @@ GITHUB_EVENT_NAME=schedule audit 1 'strict, because the event is schedule'
 # GitHub Actions compares with the first parent, also when Git hides it in a shallow clone.
 git commit -q --allow-empty -m topic
 export GITHUB_ACTIONS=true GITHUB_EVENT_NAME=push
-workflow() { export GITHUB_WORKFLOW_REF="example/repo/.github/workflows/$1.yml@refs/heads/main"; }
+workflow() {
+  export GITHUB_REF=${2:-refs/heads/main}
+  export GITHUB_WORKFLOW_REF="example/repo/.github/workflows/$1.yml@$GITHUB_REF"
+}
 # Only a pull request, a merge group and ci.yml compare. Each other run is strict.
 audit 1 'strict, because the event "push" in "" is no'
 for name in release deploy security; do
   workflow "$name"
   audit 1 'strict, because the event "push"'
   GITHUB_EVENT_NAME=workflow_dispatch audit 1 'strict, because the event "workflow_dispatch"'
+  workflow "$name" refs/tags/v0.1.0
+  audit 1 "strict, because the event \"push\" in \"example/repo/.github/workflows/$name.yml@refs/tags/v0.1.0\""
 done
 GITHUB_EVENT_NAME=merge_group audit 0 'compared with the base'
 workflow ci
@@ -130,7 +135,7 @@ git fetch -q --depth=1 origin "$(git cat-file -p HEAD | awk '$1 == "parent" { pr
 audit 0 'warning: RUSTSEC-2099-0001'
 sed -i "s|$advisories|$fixture/missing|" .cargo/audit.toml
 audit 1 'gave no audit result'
-unset GITHUB_ACTIONS GITHUB_EVENT_NAME GITHUB_WORKFLOW_REF
+unset GITHUB_ACTIONS GITHUB_EVENT_NAME GITHUB_REF GITHUB_WORKFLOW_REF
 git update-ref -d refs/remotes/origin/main
 audit 1 'strict, because git merge-base'
 
