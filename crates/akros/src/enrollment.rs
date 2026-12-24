@@ -99,6 +99,12 @@ pub(super) fn template(path: &OsStr) -> Result<()> {
     let root = akros_check::find_root(&current)
         .ok_or("No akros.toml found in this directory or its parents")?;
     let config = Config::load(root)?;
+    if path == akros_config::proof::CI
+        && let Some(workflow) = akros_init::declared_ci_template(&config)
+    {
+        print!("{workflow}");
+        return Ok(());
+    }
     let pin = Pin::load(root)?;
     if config.version == 2 {
         print!(

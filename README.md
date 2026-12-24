@@ -131,6 +131,19 @@ jobs:
 
 The default runner is `ubuntu-24.04`. An organization caller with existing Blacksmith access can set `with.runner` to `blacksmith-2vcpu-ubuntu-2404`. The job executes the local action from the caller's selected revision. Use GitHub-hosted runners for untrusted pull request code. Select a non-GitHub runner only for revisions trusted to execute on that runner. GitHub reports the caller and called job names together, for example `Configuration / Check Akros configuration`.
 
+### Generated Godot add-on CI
+
+For a version 2 configuration with a `godot-addon` recipe, add this table to `akros.toml`.
+
+```toml
+[workflows]
+ci = "godot-addon"
+```
+
+The workflow commands use the Akros release pinned in `.akros/action.yml`. Update the pin to a release that supports generated workflows before opting in or in the same commit. Run `akros workflow render`, review the change to `.github/workflows/ci.yml` and commit that file with the declaration. The command can replace an existing CI file. The generated workflow runs the repository's Mise setup, build and test tasks on the existing runner.
+
+Run `akros workflow check` to compare the checked-in file with the template byte for byte. If your CI already runs `akros check`, that check reports drift as `C-WORKFLOW-DRIFT`. Add the declaration only when the template matches the repository's CI contract.
+
 ### Native Rust toolchain setup
 
 In a native Rust job, pass one target triple as `native-rust-target` to `./.akros`. Declare the input with an empty default in `.akros/action.yml` and forward it as `native-rust-target: ${{ inputs.native-rust-target }}` to the pinned `actions/app` action. Use an Akros pin that supports the input.
@@ -171,6 +184,7 @@ Findings include a rule, file and line, and a fix. Run `akros check --explain <r
 | C-DISPATCH, C-DEPS-PATHS, C-MISE-VERSION, C-TASK-SHAPE, C-MERGE-CHECKS | Warning | v0.0.26 |
 | C-MERGE-SKIPPED | Warning | Next release |
 | C-CACHE-MODE | Warning | Next release |
+| C-WORKFLOW-DRIFT | Error for declared workflows | Next release |
 | C-PREVIEW-QUEUE, C-PREVIEW-BYTES, C-PREVIEW-PLAN, C-PREVIEW-ACTION | Warning | Next release |
 
 C-CACHE-MODE protects the caches that later runs restore. Only the trusted CI run may save them. The trusted run builds `main` code that nobody proposed: a push to `main`, or a dispatch on `main` with an empty `head` input. When CI provides main proof, the merge robot's final-source CI dispatch is such a run.

@@ -24,10 +24,10 @@ const BLACKSMITH_RUNNERS: &[&str] = &[
 ];
 const FLEX: &str = ";scheduling=flex";
 
-pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
+pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>, read_ci: bool) {
     for required in check.config.stack.required_workflows(check.config.delivery) {
         let path = format!("{ROOT}{required}");
-        if !paths.contains(&path) {
+        if !paths.contains(&path) && (read_ci || path != proof::CI) {
             check.report(
                 Rule::Structure,
                 &path,
@@ -35,7 +35,7 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
             );
         }
     }
-    let deploy_follow_ups = check_main_proof(check);
+    let deploy_follow_ups = check_main_proof(check, read_ci);
     for path in paths {
         if let Some(name) = path.strip_prefix(ROOT)
             && !name.contains('/')
@@ -68,9 +68,10 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
     check_merge_coverage(check, paths);
 }
 
-fn check_main_proof(check: &mut Check<'_>) -> BTreeSet<String> {
-    let uses_deploy =
-        read_yaml(check.root, proof::CI).is_ok_and(|ci| !triggers(ci.get("on")).contains("push"));
+fn check_main_proof(check: &mut Check<'_>, read_ci: bool) -> BTreeSet<String> {
+    let uses_deploy = read_ci
+        && read_yaml(check.root, proof::CI)
+            .is_ok_and(|ci| !triggers(ci.get("on")).contains("push"));
     if uses_deploy && check.config.delivery.is_none() {
         check.report_required(Rule::Structure, proof::CI, 1,
             "Configure delivery in akros.toml to use Deploy as main proof when ci.yml has no push trigger");

@@ -108,6 +108,8 @@ struct Input {
     pub merge: MergePolicy,
     #[serde(default)]
     pub check: CheckPolicy,
+    #[serde(default)]
+    workflows: Workflows,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -125,6 +127,19 @@ pub struct Config {
     pub test_order: Option<TestOrder>,
     pub merge: MergePolicy,
     pub check: CheckPolicy,
+    pub workflows: Workflows,
+}
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Workflows {
+    pub ci: Option<CiWorkflow>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CiWorkflow {
+    GodotAddon,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
@@ -181,6 +196,7 @@ impl Config {
             test_order: raw.test_order,
             merge: raw.merge,
             check: raw.check,
+            workflows: raw.workflows,
         };
         config.validate()?;
         Ok(config)
@@ -271,6 +287,17 @@ impl Config {
     fn validate(&self) -> Result<(), Error> {
         if let Some(project) = &self.project {
             project.validate()?;
+        }
+        if self.workflows.ci == Some(CiWorkflow::GodotAddon)
+            && !self
+                .recipes
+                .iter()
+                .any(|recipe| recipe.name == "godot-addon")
+        {
+            return Err(Error::new(
+                "akros.toml:workflows.ci",
+                "godot-addon CI requires a version 2 godot-addon recipe",
+            ));
         }
         if self.delivery.is_some() && !self.stack.supports_delivery() {
             return Err(Error::new(
@@ -609,6 +636,8 @@ pub enum Rule {
     MergeSkipped,
     #[serde(rename = "C-CACHE-MODE")]
     CacheMode,
+    #[serde(rename = "C-WORKFLOW-DRIFT")]
+    WorkflowDrift,
     #[serde(rename = "C-PREVIEW-QUEUE")]
     PreviewQueue,
     #[serde(rename = "C-PREVIEW-BYTES")]
@@ -650,6 +679,7 @@ impl Rule {
             Self::MergeChecks => "C-MERGE-CHECKS",
             Self::MergeSkipped => "C-MERGE-SKIPPED",
             Self::CacheMode => "C-CACHE-MODE",
+            Self::WorkflowDrift => "C-WORKFLOW-DRIFT",
             Self::PreviewQueue => "C-PREVIEW-QUEUE",
             Self::PreviewBytes => "C-PREVIEW-BYTES",
             Self::PreviewPlan => "C-PREVIEW-PLAN",

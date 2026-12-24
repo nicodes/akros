@@ -14,5 +14,11 @@ tempfile = "3"
 toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 toml_edit = "0.25"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 akros-check = { version = "0.0.0", path = "../akros-check" }

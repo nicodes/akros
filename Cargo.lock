@@ -46,6 +46,7 @@ name = "akros-check"
 version = "0.0.0"
 dependencies = [
  "akros-config",
+ "akros-init",
  "globset",
  "serde_json",
  "toml",
@@ -70,11 +71,13 @@ version = "0.0.0"
 dependencies = [
  "akros-check",
  "akros-config",
+ "rustix",
  "serde-saphyr",
  "serde_json",
  "tempfile",
  "toml",
  "toml_edit",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
