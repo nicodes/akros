@@ -1,9 +1,12 @@
 use super::{MAX_WORKFLOW_BYTES, Workflow};
 use crate::{Change, Result, Snapshot, apply, read_existing_bounded};
 use akros_config::{CONFIG_PATH, PIN_PATH, Pin};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use toml_edit::DocumentMut;
+
+const ATTRIBUTES: &str = ".gitattributes";
 
 /// Render the candidate away from the caller. Use the verified target release for `render`.
 pub fn update(
@@ -15,6 +18,7 @@ pub fn update(
 ) -> Result<Vec<&'static str>> {
     let config = required(root, CONFIG_PATH)?;
     let pin = required(root, PIN_PATH)?;
+    let attributes = read_existing_bounded(root, ATTRIBUTES, MAX_WORKFLOW_BYTES)?;
     let candidate_config = candidate_config(std::str::from_utf8(&config.contents)?, declarations)?;
     let candidate_pin = candidate_pin(std::str::from_utf8(&pin.contents)?, target)?;
     let candidate = candidate_config.parse::<DocumentMut>()?;
@@ -38,6 +42,14 @@ pub fn update(
     }
     if workflows.len() != declarations.len() {
         return Err("Use an installed Akros that supports all the workflow declarations".into());
+    }
+    let attributes_source = attributes.as_ref().map_or(&[][..], |file| &file.contents);
+    let candidate_attributes = workflow_attributes(
+        std::str::from_utf8(attributes_source)?,
+        workflows.iter().map(|(path, _)| *path),
+    );
+    if candidate_attributes.len() as u64 > MAX_WORKFLOW_BYTES {
+        return Err("The updated .gitattributes exceeds 1 MiB".into());
     }
 
     #[cfg(unix)]
@@ -70,13 +82,16 @@ pub fn update(
         }
     };
     // These inputs can also affect the render when their planned bytes are unchanged.
-    for (path, snapshot) in [(CONFIG_PATH, &config), (PIN_PATH, &pin)] {
-        if required(root, path)?.contents != snapshot.contents {
-            return Err(format!("{path} changed while preparing the workflow update").into());
-        }
+    for (path, snapshot) in [
+        (CONFIG_PATH, Some(&config)),
+        (PIN_PATH, Some(&pin)),
+        (ATTRIBUTES, attributes.as_ref()),
+    ] {
+        ensure_unchanged(root, path, snapshot)?;
     }
     plan(CONFIG_PATH, Some(config), candidate_config);
     plan(PIN_PATH, Some(pin), candidate_pin);
+    plan(ATTRIBUTES, attributes, candidate_attributes);
 
     let outputs = fs::read_dir(staged.path().join(".github/workflows"))?
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -84,12 +99,7 @@ pub fn update(
         return Err("The target release did not render exactly the declared workflows".into());
     }
     for (path, previous) in workflows {
-        let current = read_existing_bounded(root, path, MAX_WORKFLOW_BYTES)?;
-        if current.as_ref().map(|file| &file.contents)
-            != previous.as_ref().map(|file| &file.contents)
-        {
-            return Err(format!("{path} changed while preparing the workflow update").into());
-        }
+        ensure_unchanged(root, path, previous.as_ref())?;
         let output = required(staged.path(), path)?;
         plan(path, previous, String::from_utf8(output.contents)?);
     }
@@ -97,6 +107,37 @@ pub fn update(
         apply(planned)?;
     }
     Ok(changed)
+}
+
+fn ensure_unchanged(root: &Path, path: &str, previous: Option<&Snapshot>) -> Result<()> {
+    let current = read_existing_bounded(root, path, MAX_WORKFLOW_BYTES)?;
+    if current.as_ref().map(|file| &file.contents) != previous.map(|file| &file.contents) {
+        return Err(format!("{path} changed while preparing the workflow update").into());
+    }
+    Ok(())
+}
+
+fn workflow_attributes<'a>(source: &str, paths: impl Iterator<Item = &'a str>) -> String {
+    const LF_RULE: &str = " text eol=lf";
+    // A later rule can override an earlier one. Reuse only trailing LF rules.
+    let trailing_lf_rules: BTreeSet<_> = source
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map_while(|line| line.strip_prefix('/')?.strip_suffix(LF_RULE))
+        .collect();
+    let mut candidate = source.to_owned();
+    for path in paths.filter(|path| !trailing_lf_rules.contains(path)) {
+        if !candidate.is_empty() && !candidate.ends_with('\n') {
+            candidate.push('\n');
+        }
+        candidate.push('/');
+        candidate.push_str(path);
+        candidate.push_str(LF_RULE);
+        candidate.push('\n');
+    }
+    candidate
 }
 
 fn required(root: &Path, path: &str) -> Result<Snapshot> {

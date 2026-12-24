@@ -48,6 +48,9 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
     fs::create_dir(root.join(".akros")).unwrap();
     fs::write(root.join(PIN_PATH), OLD_PIN).unwrap();
     render(root, &Config::parse(&original).unwrap()).unwrap();
+    let attributes = root.join(".gitattributes");
+    let original_attributes = "*.txt text eol=lf\n/.github/workflows/*.yml text eol=crlf\n";
+    fs::write(&attributes, original_attributes).unwrap();
     let authored = root.join(".github/workflows/security.yml");
     fs::write(&authored, "name: Audit\n").unwrap();
     let edited_ci = String::from_utf8(EXPECTED.to_vec())
@@ -77,6 +80,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
     let expected = [
         "akros.toml",
         PIN_PATH,
+        ".gitattributes",
         CI,
         Workflow::Release.path(),
         Workflow::Deploy.path(),
@@ -91,6 +95,10 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
         original
     );
     assert_eq!(fs::read_to_string(root.join(CI)).unwrap(), edited_ci);
+    assert_eq!(
+        fs::read_to_string(&attributes).unwrap(),
+        original_attributes
+    );
     assert!(!root.join(Workflow::Deploy.path()).exists());
 
     assert_eq!(
@@ -103,10 +111,60 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
     assert!(source.contains("validation_timeout = 25"));
     assert_eq!(fs::read_to_string(authored).unwrap(), "name: Audit\n");
     assert!(drift_findings(root).is_empty());
+    let mut expected_attributes = original_attributes.to_owned();
+    for workflow in Workflow::ALL {
+        expected_attributes.push_str(&format!("/{} text eol=lf\n", workflow.path()));
+    }
+    assert_eq!(
+        fs::read_to_string(&attributes).unwrap(),
+        expected_attributes
+    );
     assert!(
         update(root, &target, None, true, target_render)
             .unwrap()
             .is_empty()
+    );
+    for args in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Update workflows",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let checkout = tempfile::tempdir().unwrap();
+    let status = Command::new("git")
+        .args(["clone", "-q", "-c", "core.autocrlf=true", "--"])
+        .arg(root)
+        .arg(checkout.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for workflow in Workflow::ALL {
+        let path = workflow.path();
+        assert_eq!(
+            fs::read(root.join(path)).unwrap(),
+            fs::read(checkout.path().join(path)).unwrap()
+        );
+    }
+    assert_eq!(
+        fs::read(checkout.path().join(".github/workflows/security.yml")).unwrap(),
+        b"name: Audit\r\n"
     );
 }
 

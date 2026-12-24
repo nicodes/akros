@@ -28,7 +28,7 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
         .subcommand(
             Command::new("update")
                 .about("Prepare a workflow update using a verified Akros release")
-                .long_about("Preview a workflow-only update. Verify the exact target release and render its declared workflows in a temporary directory. Use --apply to write the pin, declarations and workflows together. Use a target release that supports this command.")
+                .long_about("Preview a workflow-only update. Verify the exact target release and render its declared workflows in a temporary directory. Use --apply to write the pin, declarations, workflows and their Git line-ending rules together. Use a target release that supports this command.")
                 .arg(Arg::new("release").long("release").value_name("TAG").required(true))
                 .arg(Arg::new("sha").long("sha").value_name("COMMIT").required(true))
                 .arg(
