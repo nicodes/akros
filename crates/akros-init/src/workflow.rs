@@ -1,7 +1,7 @@
 use crate::{Change, Result, apply, declared_ci_template, read_existing_bounded};
 use akros_config::{
     AddonRelease, Config, DeployWorkflow, MergeWorkflow, NativeCliRelease, PrivateFixtureDeploy,
-    ReleaseInitial, ReleaseMode, ReleaseWorkflow, SecurityWorkflow,
+    PrivateGameDeploy, ReleaseInitial, ReleaseMode, ReleaseWorkflow, SecurityWorkflow,
     proof::{CI, DEPLOY},
 };
 use std::borrow::Cow;
@@ -54,6 +54,9 @@ impl Workflow {
             Self::Deploy => match config.workflows.deploy.as_ref()? {
                 DeployWorkflow::KomizoPrivateFixture(deploy) => {
                     Cow::Owned(private_fixture_deploy(deploy))
+                }
+                DeployWorkflow::KomizoPrivateGame(deploy) => {
+                    Cow::Owned(private_game_deploy(deploy))
                 }
             },
             Self::Security => match config.workflows.security.as_ref()? {
@@ -126,6 +129,15 @@ fn private_fixture_deploy(deploy: &PrivateFixtureDeploy) -> String {
         .replace("@CORE_REF@", &deploy.core_ref)
         .replace("@CORE_RELEASE@", &deploy.core_release)
         .replace("@BACKUP_REF@", &deploy.backup_ref);
+    format!("{HEADER}{body}")
+}
+
+fn private_game_deploy(deploy: &PrivateGameDeploy) -> String {
+    const TEMPLATE: &str = include_str!("../../../templates/delivery/private-game.yml");
+    let body = TEMPLATE
+        .replace("@KOMIZO_REF@", &deploy.komizo_ref)
+        .replace("@APPLICATION@", &deploy.application)
+        .replace("@DEPLOYMENT_URL@", &deploy.deployment_url);
     format!("{HEADER}{body}")
 }
 

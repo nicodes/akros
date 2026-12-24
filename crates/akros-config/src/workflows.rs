@@ -74,6 +74,7 @@ pub struct NativeCliRelease {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum DeployWorkflow {
     KomizoPrivateFixture(PrivateFixtureDeploy),
+    KomizoPrivateGame(PrivateGameDeploy),
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -125,6 +126,14 @@ pub struct PrivateFixtureDeploy {
     pub core_ref: String,
     pub core_release: String,
     pub backup_ref: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateGameDeploy {
+    pub komizo_ref: String,
+    pub application: String,
+    pub deployment_url: String,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -234,14 +243,23 @@ impl Workflows {
             }
             None => {}
         }
-        if let Some(DeployWorkflow::KomizoPrivateFixture(deploy)) = &self.deploy {
+        if let Some(deploy) = &self.deploy {
             if version != 2 || delivery != Some(Delivery::Komizo) {
+                let profile = match deploy {
+                    DeployWorkflow::KomizoPrivateFixture(_) => "private fixture",
+                    DeployWorkflow::KomizoPrivateGame(_) => "private game",
+                };
                 return Err(Error::new(
                     "akros.toml:workflows.deploy",
-                    "Generated private fixture Deploy requires version 2 with delivery = \"komizo\"",
+                    format!(
+                        "Generated {profile} Deploy requires version 2 with delivery = \"komizo\""
+                    ),
                 ));
             }
-            deploy.validate()?;
+            match deploy {
+                DeployWorkflow::KomizoPrivateFixture(deploy) => deploy.validate()?,
+                DeployWorkflow::KomizoPrivateGame(deploy) => deploy.validate(recipes)?,
+            }
         }
         if let Some(SecurityWorkflow::RustCliNative { .. }) = &self.security
             && (version != 2
@@ -332,24 +350,68 @@ impl PrivateFixtureDeploy {
                 "Expected a release tag in vX.Y.Z format",
             ));
         }
-        if self.application.len() > 63
-            || !self
-                .application
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_lowercase)
-            || !self
-                .application
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        {
-            return Err(invalid(
-                "application",
-                "Expected a Komizo application name of up to 63 lowercase letters, digits or hyphens",
+        validate_application(&self.application)
+    }
+}
+
+impl PrivateGameDeploy {
+    fn validate(&self, recipes: &[Recipe]) -> Result<(), Error> {
+        if !recipes.iter().any(|recipe| recipe.name == "godot-app") {
+            return Err(Error::new(
+                "akros.toml:workflows.deploy",
+                "Generated private game Deploy requires a godot-app recipe",
+            ));
+        }
+        if !is_commit_sha(&self.komizo_ref) {
+            return Err(Error::new(
+                "akros.toml:workflows.deploy.komizo_ref",
+                "Expected a lowercase 40-character commit SHA",
+            ));
+        }
+        validate_application(&self.application)?;
+        if !is_https_root(&self.deployment_url) {
+            return Err(Error::new(
+                "akros.toml:workflows.deploy.deployment_url",
+                "Expected an HTTPS domain followed by a single slash",
             ));
         }
         Ok(())
     }
+}
+
+fn validate_application(application: &str) -> Result<(), Error> {
+    if application.len() > 63
+        || !application
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_lowercase)
+        || !application
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err(Error::new(
+            "akros.toml:workflows.deploy.application",
+            "Expected a Komizo application name of up to 63 lowercase letters, digits or hyphens",
+        ));
+    }
+    Ok(())
+}
+
+fn is_https_root(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.strip_suffix('/'))
+        .is_some_and(|host| {
+            host.len() <= 253
+                && host.contains('.')
+                && host.split('.').all(|label| {
+                    (1..=63).contains(&label.len())
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
+        })
 }
 
 impl AddonRelease {
