@@ -247,6 +247,18 @@ For a read-only advisory job in a version 2 configuration, use `kind = "dependen
 
 Compare the generated workflow with your current schedule, runner, audit steps and issue permissions before committing the declaration. If your checkout converts line endings, add `/.github/workflows/security.yml text eol=lf` to `.gitattributes`.
 
+### Generated Maintenance reporting
+
+In a version 2 configuration, add this table to manage `.github/workflows/maintenance.yml`.
+
+```toml
+[workflows.maintenance]
+kind = "tools"
+schedule = "daily"
+```
+
+The `tools` profile accepts `daily` at 09:21 UTC or `monday` at 09:53 UTC. Use `kind = "tools-and-packages"` without a `schedule` field to check tools on Monday at 09:25 UTC and inspect the Bun project in `app` on Monday at 13:25 UTC. Manual dispatch runs each configured job on `main`. The jobs keep their read-only permissions and retain the `tool-updates` and `package-updates` reports for 30 days.
+
 ### Generated Documentation policy
 
 In a version 2 configuration, add this table to manage `.github/workflows/documentation-policy.yml` for the existing `Documentation policy` check.

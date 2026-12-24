@@ -11,6 +11,21 @@ pub struct Workflows {
     pub deploy: Option<DeployWorkflow>,
     pub security: Option<SecurityWorkflow>,
     pub documentation: Option<DocumentationWorkflow>,
+    pub maintenance: Option<MaintenanceWorkflow>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum MaintenanceWorkflow {
+    Tools { schedule: MaintenanceToolsSchedule },
+    ToolsAndPackages {},
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum MaintenanceToolsSchedule {
+    Daily,
+    Monday,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -302,6 +317,12 @@ impl Workflows {
             return Err(Error::new(
                 "akros.toml:workflows.documentation",
                 "Generated Documentation policy requires configuration version 2",
+            ));
+        }
+        if self.maintenance.is_some() && version != 2 {
+            return Err(Error::new(
+                "akros.toml:workflows.maintenance",
+                "Generated Maintenance requires configuration version 2",
             ));
         }
         Ok(())

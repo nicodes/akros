@@ -1,8 +1,8 @@
 use crate::{Change, Result, apply, declared_ci_template, read_existing_bounded};
 use akros_config::{
-    AddonRelease, Config, DeployWorkflow, DocumentationHistory, MergeWorkflow, NativeCliRelease,
-    PrivateFixtureDeploy, PrivateGameDeploy, ReleaseInitial, ReleaseMode, ReleaseWorkflow,
-    SecurityWorkflow,
+    AddonRelease, Config, DeployWorkflow, DocumentationHistory, MaintenanceToolsSchedule,
+    MaintenanceWorkflow, MergeWorkflow, NativeCliRelease, PrivateFixtureDeploy, PrivateGameDeploy,
+    ReleaseInitial, ReleaseMode, ReleaseWorkflow, SecurityWorkflow,
     proof::{CI, DEPLOY},
 };
 use std::borrow::Cow;
@@ -24,16 +24,18 @@ pub enum Workflow {
     Deploy,
     Security,
     Documentation,
+    Maintenance,
 }
 
 impl Workflow {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Ci,
         Self::Merge,
         Self::Release,
         Self::Deploy,
         Self::Security,
         Self::Documentation,
+        Self::Maintenance,
     ];
 
     pub const fn path(self) -> &'static str {
@@ -44,6 +46,7 @@ impl Workflow {
             Self::Deploy => DEPLOY,
             Self::Security => ".github/workflows/security.yml",
             Self::Documentation => ".github/workflows/documentation-policy.yml",
+            Self::Maintenance => ".github/workflows/maintenance.yml",
         }
     }
 
@@ -88,6 +91,7 @@ impl Workflow {
                     .replace("@FETCH_DEPTH@", depth);
                 Cow::Owned(format!("{HEADER}{body}"))
             }
+            Self::Maintenance => Cow::Owned(maintenance_workflow(config.workflows.maintenance?)),
         };
         Some(canonical_workflow(rendered))
     }
@@ -113,6 +117,43 @@ fn canonical_workflow(rendered: Cow<'_, str>) -> Cow<'_, str> {
     } else {
         rendered
     }
+}
+
+fn maintenance_workflow(profile: MaintenanceWorkflow) -> String {
+    const MAIN: &str = "github.ref == 'refs/heads/main'";
+    let scheduled = |cron| {
+        format!(
+            "{MAIN} && (github.event_name == 'workflow_dispatch' || github.event.schedule == '{cron}')"
+        )
+    };
+    let (schedule, tools_condition, packages) = match profile {
+        MaintenanceWorkflow::Tools { schedule } => {
+            let cron = match schedule {
+                MaintenanceToolsSchedule::Daily => "21 9 * * *",
+                MaintenanceToolsSchedule::Monday => "53 9 * * 1",
+            };
+            (
+                format!("    - cron: '{cron}'"),
+                MAIN.to_owned(),
+                String::new(),
+            )
+        }
+        MaintenanceWorkflow::ToolsAndPackages {} => {
+            const TOOLS_CRON: &str = "25 9 * * 1";
+            const PACKAGES_CRON: &str = "25 13 * * 1";
+            let packages = include_str!("../../../templates/maintenance-packages-job.yml")
+                .replace("@PACKAGES_IF@", &scheduled(PACKAGES_CRON));
+            (
+                format!("    - cron: '{TOOLS_CRON}'\n    - cron: '{PACKAGES_CRON}'"),
+                scheduled(TOOLS_CRON),
+                packages,
+            )
+        }
+    };
+    let tools = include_str!("../../../templates/maintenance.yml")
+        .replace("@SCHEDULE@", &schedule)
+        .replace("@TOOLS_IF@", &tools_condition);
+    format!("{HEADER}{tools}{packages}")
 }
 
 fn merge_workflow(profile: MergeWorkflow) -> String {
