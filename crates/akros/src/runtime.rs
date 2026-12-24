@@ -3,7 +3,7 @@ mod asset;
 use akros_config::{Pin, ReleaseTag};
 use std::env;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 pub(super) const BUILD_SHA: &str = match option_env!("AKROS_BUILD_SHA") {
@@ -22,6 +22,14 @@ pub(super) fn print_version() {
     } else {
         println!("akros {VERSION} ({BUILD_SHA})");
     }
+}
+
+pub(super) fn install_verified(
+    cache: &Path,
+    pin: &Pin,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    asset::install(cache, pin)?;
+    Ok(cache.join("bin").join(pin.sha()).join(asset::BINARY_NAME))
 }
 
 pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {

@@ -1,16 +1,45 @@
-use akros_config::Config;
-use akros_init::workflow::{Workflow, render};
-use clap::Command;
-use std::env;
+use akros_config::{CONFIG_PATH, Config, Pin, ReleaseTag};
+use akros_init::workflow::{Workflow, render, update};
+use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use std::{env, process};
 
-pub(super) fn run(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const MAX_DECLARATIONS_BYTES: u64 = 1024 * 1024;
+
+pub(super) fn run(arguments: &[OsString]) -> Result<()> {
+    let local_command = |name, description| {
+        Command::new(name).about(description).arg(
+            Arg::new("declarations-only")
+                .long("declarations-only")
+                .action(ArgAction::SetTrue)
+                .hide(true),
+        )
+    };
     let command = Command::new("akros workflow")
-        .about("Manage CI, merge, release and deploy workflows declared in akros.toml")
+        .about("Manage workflows declared in akros.toml")
         .subcommand_required(true)
         .arg_required_else_help(true)
-        .subcommand(Command::new("render").about("Write declared workflow files"))
-        .subcommand(Command::new("check").about("Check declared workflow files for drift"));
+        .subcommand(local_command("render", "Write declared workflow files"))
+        .subcommand(local_command("check", "Check declared workflow files for drift"))
+        .subcommand(
+            Command::new("update")
+                .about("Prepare a workflow update using a verified Akros release")
+                .long_about("Preview a workflow-only update. Verify the exact target release and render its declared workflows in a temporary directory. Use --apply to write the pin, declarations and workflows together. Use a target release that supports this command.")
+                .arg(Arg::new("release").long("release").value_name("TAG").required(true))
+                .arg(Arg::new("sha").long("sha").value_name("COMMIT").required(true))
+                .arg(
+                    Arg::new("declarations")
+                        .long("declarations")
+                        .value_name("FILE")
+                        .value_parser(value_parser!(PathBuf))
+                        .help("Read a replacement [workflows] table from a TOML file"),
+                )
+                .arg(Arg::new("apply").long("apply").action(ArgAction::SetTrue)),
+        );
     let matches = command.try_get_matches_from(
         std::iter::once(OsStr::new("akros workflow"))
             .chain(arguments.iter().map(OsString::as_os_str)),
@@ -18,8 +47,16 @@ pub(super) fn run(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Erro
     let current = env::current_dir()?;
     let root = akros_check::find_root(&current)
         .ok_or("No akros.toml found in this directory or its parents")?;
-    let config = Config::load(root)?;
-    if matches.subcommand_name() == Some("render") {
+    let (action, options) = matches.subcommand().unwrap();
+    if action == "update" {
+        return run_update(root, options);
+    }
+    let config = if options.get_flag("declarations-only") {
+        Config::parse(&read_declarations(&root.join(CONFIG_PATH))?)?
+    } else {
+        Config::load(root)?
+    };
+    if action == "render" {
         for path in render(root, &config)? {
             println!("{path}");
         }
@@ -33,4 +70,45 @@ pub(super) fn run(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Erro
         }
     }
     Ok(())
+}
+
+fn run_update(root: &Path, options: &ArgMatches) -> Result<()> {
+    let target = Pin::from_release(
+        options.get_one::<String>("sha").unwrap(),
+        ReleaseTag::parse(options.get_one::<String>("release").unwrap())?,
+    )?;
+    let declarations = options
+        .get_one::<PathBuf>("declarations")
+        .map(|path| read_declarations(path))
+        .transpose()?;
+    let write = options.get_flag("apply");
+    let paths = update(root, &target, declarations.as_deref(), write, |staged| {
+        let binary = crate::runtime::install_verified(&staged.join("release-cache"), &target)?;
+        for command in ["render", "check"] {
+            crate::process_output::bounded(
+                process::Command::new(&binary)
+                    .current_dir(staged)
+                    .args(["workflow", command, "--declarations-only"])
+                    .env_remove("AKROS_DEV")
+                    .env_remove("AKROS_ALLOW_DOWNLOAD"),
+                Duration::from_secs(30),
+            )?;
+        }
+        Ok(())
+    })?;
+    for path in paths {
+        println!("{path}");
+    }
+    Ok(())
+}
+
+fn read_declarations(path: &Path) -> Result<String> {
+    let mut contents = String::new();
+    crate::regular_file::open(path, MAX_DECLARATIONS_BYTES)?
+        .take(MAX_DECLARATIONS_BYTES + 1)
+        .read_to_string(&mut contents)?;
+    if contents.len() as u64 > MAX_DECLARATIONS_BYTES {
+        return Err(format!("{} exceeds 1 MiB", path.display()).into());
+    }
+    Ok(contents)
 }

@@ -142,9 +142,13 @@ ci = "godot-addon"
 
 For a JavaScript package with a version 2 `github-actions` recipe, set `ci = "javascript-package"` in the same table. This profile runs a single `Build and test` job on `ubuntu-22.04` with a 10-minute timeout. Its manual dispatch accepts an optional `source` commit and verifies that commit before setup.
 
-The workflow commands use the Akros release pinned in `.akros/action.yml`. Update the pin to a release that supports each declaration before opting in or in the same commit. Run `akros workflow render`, review the declared workflow files and commit them with the declarations. The generated CI runs the repository's Mise setup, build and test tasks.
+The `workflow render` and `workflow check` commands use the Akros release pinned in `.akros/action.yml`. Update the pin to a release that supports each declaration before opting in or in the same commit. Run `akros workflow render`, review the declared workflow files and commit them with the declarations. The generated CI runs the repository's Mise setup, build and test tasks.
 
 Run `akros workflow check` to compare the checked-in files with their templates byte for byte. If your CI already runs `akros check`, that check reports drift as `C-WORKFLOW-DRIFT`. Declare each workflow only when its template matches the repository's existing behavior.
+
+Use `akros workflow update --release <TAG> --sha <COMMIT>` from the installed Akros to preview a workflow-only upgrade. Select a published target release that supports `workflow update`. Akros verifies the target archive checksum and release attestation, then renders and checks the workflows with that executable. Add `--apply` to update `.akros/action.yml` and the declared files. If the update also changes workflow settings, pass `--declarations <FILE>` with a replacement `[workflows]` table that keeps all the existing declarations. Akros writes that table to `akros.toml` in the same update.
+
+When Dependabot changes a generated workflow, update the action reference in the Akros template first. Once an Akros release contains that change, prepare the caller update from a maintainer branch with `akros workflow update`. Review the diff. Run `akros --fetch` to install the new pin for local checks, then run `akros workflow check` and the caller's tests. Commit the pin, declarations and generated files together in a normal pull request. Keep Dependabot scanning the workflow files so it can still report action updates. Use the existing dependency update process for authored files.
 
 In a version 2 configuration, `merge = "ci"` under `[workflows]` generates `.github/workflows/merge.yml`. This template watches completed `ci` runs and supports the standard scheduled and manual merge checks.
 
