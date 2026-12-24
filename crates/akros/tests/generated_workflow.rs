@@ -67,7 +67,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
     assert_eq!(drift_findings(root).len(), 1);
 
     let declarations = format!(
-        "{DECLARATION}merge = 'ci'\n{RELEASE}validation_timeout = 25\n\n[workflows.deploy]\nkind = 'komizo-private-fixture'\nkomizo_ref = '{}'\napplication = 'example-fixture'\ncore_ref = '{}'\ncore_release = 'v1.0.0'\nbackup_ref = '{}'\n\n[workflows.security]\nkind = 'rust-cli-native'\ndaily_at_utc = '04:07'\n\n[workflows.documentation]\nhistory = 'full'\n\n[workflows.maintenance]\nkind = 'tools'\nschedule = 'daily'\n",
+        "{DECLARATION}merge = 'ci'\npreview_signal = 'ubuntu-24.04'\n{RELEASE}validation_timeout = 25\n\n[workflows.deploy]\nkind = 'komizo-private-fixture'\nkomizo_ref = '{}'\napplication = 'example-fixture'\ncore_ref = '{}'\ncore_release = 'v1.0.0'\nbackup_ref = '{}'\n\n[workflows.security]\nkind = 'rust-cli-native'\ndaily_at_utc = '04:07'\n\n[workflows.documentation]\nhistory = 'full'\n\n[workflows.maintenance]\nkind = 'tools'\nschedule = 'daily'\n",
         "a".repeat(40),
         "b".repeat(40),
         "c".repeat(40)
@@ -94,6 +94,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
         Workflow::Security.path(),
         Workflow::Documentation.path(),
         Workflow::Maintenance.path(),
+        Workflow::PreviewSignal.path(),
     ];
     assert_eq!(
         update(root, &target, Some(&declarations), false, target_render).unwrap(),
@@ -112,6 +113,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
     assert!(!root.join(Workflow::Deploy.path()).exists());
     assert!(!root.join(Workflow::Security.path()).exists());
     assert!(!root.join(Workflow::Maintenance.path()).exists());
+    assert!(!root.join(Workflow::PreviewSignal.path()).exists());
 
     assert_eq!(
         update(root, &target, Some(&declarations), true, target_render).unwrap(),

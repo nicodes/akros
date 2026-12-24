@@ -38,6 +38,7 @@ pub fn update(
             Workflow::Security => "security",
             Workflow::Documentation => "documentation",
             Workflow::Maintenance => "maintenance",
+            Workflow::PreviewSignal => "preview_signal",
         };
         if declarations.contains_key(key) {
             let path = workflow.path();
