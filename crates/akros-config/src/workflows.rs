@@ -17,6 +17,34 @@ pub enum CiWorkflow {
     GodotAddon,
     RustCliNative,
     JavascriptPackage,
+    #[serde(untagged)]
+    Configured(CiOptions),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum CiOptions {
+    WebsiteCheck(WebsiteCheck),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WebsiteCheck {
+    pub context: WebsiteContext,
+    pub artifact: Option<WebsiteArtifact>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebsiteContext {
+    Test,
+    Ci,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebsiteArtifact {
+    TestedSite,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -109,6 +137,9 @@ impl Workflows {
         recipes: &[Recipe],
         delivery: Option<Delivery>,
     ) -> Result<(), Error> {
+        if let Some(ci) = self.ci {
+            ci.validate(recipes)?;
+        }
         if self.merge.is_some() && version != 2 {
             return Err(Error::new(
                 "akros.toml:workflows.merge",
@@ -135,6 +166,35 @@ impl Workflows {
                 ));
             }
             deploy.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl CiWorkflow {
+    fn validate(self, recipes: &[Recipe]) -> Result<(), Error> {
+        let (profile, recipe) = match self {
+            Self::GodotAddon => ("godot-addon", "godot-addon"),
+            Self::RustCliNative => ("rust-cli-native", "rust-cli"),
+            Self::JavascriptPackage => ("javascript-package", "github-actions"),
+            Self::Configured(CiOptions::WebsiteCheck(_)) => {
+                if recipes.iter().any(|entry| {
+                    entry.path == "."
+                        && matches!(entry.name.as_str(), "github-actions" | "typescript-website")
+                }) {
+                    return Ok(());
+                }
+                return Err(Error::new(
+                    "akros.toml:workflows.ci",
+                    "website-check CI requires a version 2 github-actions or typescript-website recipe at the repository root",
+                ));
+            }
+        };
+        if !recipes.iter().any(|entry| entry.name == recipe) {
+            return Err(Error::new(
+                "akros.toml:workflows.ci",
+                format!("{profile} CI requires a version 2 {recipe} recipe"),
+            ));
         }
         Ok(())
     }

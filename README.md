@@ -142,7 +142,17 @@ ci = "godot-addon"
 
 For a JavaScript package with a version 2 `github-actions` recipe, set `ci = "javascript-package"` in the same table. This profile runs a single `Build and test` job on `ubuntu-22.04` with a 10-minute timeout. Its manual dispatch accepts an optional `source` commit and verifies that commit before setup.
 
-The `workflow render` and `workflow check` commands use the Akros release pinned in `.akros/action.yml`. Update the pin to a release that supports each declaration before opting in or in the same commit. Run `akros workflow render`, review the declared workflow files and commit them with the declarations. The generated CI runs the repository's Mise setup, build and test tasks.
+For a version 2 website with a root `github-actions` or `typescript-website` recipe, select the existing check context.
+
+```toml
+[workflows.ci]
+kind = "website-check"
+context = "test"
+```
+
+Use `context = "test"` for the `Test` check or `context = "ci"` for the `ci` check. The single job runs `mise run setup` and `mise run check` on `ubuntu-24.04` with a 40-minute timeout. If the existing check stages the website under `.artifacts/dist/` and uploads it for validation, add `artifact = "tested-site"`. The job uploads that directory, including hidden files, for seven days. It fails on an empty artifact. Site publishing stays with the repository's delivery provider.
+
+The `workflow render` and `workflow check` commands use the Akros release pinned in `.akros/action.yml`. Update the pin to a release that supports each declaration before opting in or in the same commit. Run `akros workflow render`, review the declared workflow files and commit them with the declarations.
 
 Run `akros workflow check` to compare the checked-in files with their templates byte for byte. If your CI already runs `akros check`, that check reports drift as `C-WORKFLOW-DRIFT`. Declare each workflow only when its template matches the repository's existing behavior.
 

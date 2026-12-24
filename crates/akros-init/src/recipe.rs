@@ -1,6 +1,10 @@
 use crate::{DELIVERY_TOOL, Result, apply, plan_change, read_existing, template};
-use akros_config::{CiWorkflow, Config, Delivery, Pin, Recipe, Stack};
+use akros_config::{
+    CiOptions, CiWorkflow, Config, Delivery, Pin, Recipe, Stack, WebsiteArtifact, WebsiteCheck,
+    WebsiteContext,
+};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, value};
@@ -25,18 +29,36 @@ const AKROS_INSTALLED: &str = "command -v akros >/dev/null || { echo 'Install Ak
 
 const DELIVERY_WORKFLOWS: &[&str] = &[".github/workflows/deploy.yml", ".github/workflows/ops.yml"];
 
-pub fn declared_ci_template(config: &Config) -> Option<&'static str> {
-    match config.workflows.ci? {
-        CiWorkflow::GodotAddon => Some(include_str!(
-            "../../../templates/godot-addon/.github/workflows/ci.yml"
-        )),
-        CiWorkflow::RustCliNative => {
-            Some(include_str!("../../../templates/rust-cli/native/ci.yml"))
+pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
+    let template = match config.workflows.ci? {
+        CiWorkflow::GodotAddon => {
+            include_str!("../../../templates/godot-addon/.github/workflows/ci.yml")
         }
-        CiWorkflow::JavascriptPackage => Some(include_str!(
-            "../../../templates/javascript-package/.github/workflows/ci.yml"
-        )),
-    }
+        CiWorkflow::RustCliNative => include_str!("../../../templates/rust-cli/native/ci.yml"),
+        CiWorkflow::JavascriptPackage => {
+            include_str!("../../../templates/javascript-package/.github/workflows/ci.yml")
+        }
+        CiWorkflow::Configured(CiOptions::WebsiteCheck(options)) => {
+            return Some(Cow::Owned(website_ci(options)));
+        }
+    };
+    Some(Cow::Borrowed(template))
+}
+
+fn website_ci(options: WebsiteCheck) -> String {
+    const TEMPLATE: &str = include_str!("../../../templates/website-check/ci.yml");
+    const TESTED_SITE: &str = include_str!("../../../templates/website-check/tested-site.yml");
+    let context = match options.context {
+        WebsiteContext::Test => "Test",
+        WebsiteContext::Ci => "ci",
+    };
+    let artifact = match options.artifact {
+        Some(WebsiteArtifact::TestedSite) => TESTED_SITE,
+        None => "",
+    };
+    TEMPLATE
+        .replace("@CONTEXT@", context)
+        .replace("@ARTIFACT@", artifact)
 }
 
 pub fn parse_recipe_spec(spec: &str) -> Result<Recipe> {
