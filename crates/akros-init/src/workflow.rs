@@ -46,12 +46,7 @@ impl Workflow {
     pub fn template(self, config: &Config) -> Option<Cow<'static, str>> {
         let rendered = match self {
             Self::Ci => declared_ci_template(config)?,
-            Self::Merge => match config.workflows.merge? {
-                MergeWorkflow::Ci => Cow::Owned(format!(
-                    "{HEADER}{}",
-                    include_str!("../../../templates/rust-cli/.github/workflows/merge.yml")
-                )),
-            },
+            Self::Merge => Cow::Owned(merge_workflow(config.workflows.merge?)),
             Self::Release => match config.workflows.release.as_ref()? {
                 ReleaseWorkflow::GodotAddon(release) => Cow::Owned(addon_release(release)),
             },
@@ -92,6 +87,34 @@ fn canonical_workflow(rendered: Cow<'_, str>) -> Cow<'_, str> {
     } else {
         rendered
     }
+}
+
+fn merge_workflow(profile: MergeWorkflow) -> String {
+    const TEMPLATE: &str = include_str!("../../../templates/rust-cli/.github/workflows/merge.yml");
+    const CI_LISTENER: &str = "    # When Deploy is main proof, add its workflow name here alongside ci.\n    workflows: [ci]";
+    const EVENT: &str = "contains(fromJSON('[\"pull_request\",\"push\",\"workflow_dispatch\"]'), github.event.workflow_run.event)";
+    let template = canonical_workflow(Cow::Borrowed(TEMPLATE));
+    let body = match profile {
+        MergeWorkflow::Ci => template,
+        MergeWorkflow::CiLegacy => {
+            let guarded =
+                format!("(github.event.workflow_run.conclusion != 'skipped' &&\n      {EVENT})");
+            Cow::Owned(
+                template
+                    .replace(CI_LISTENER, "    workflows: [ci]")
+                    .replace(&guarded, EVENT),
+            )
+        }
+        MergeWorkflow::CiDeployBlacksmith => Cow::Owned(
+            template
+                .replace(CI_LISTENER, "    workflows: [ci, Deploy]")
+                .replace(
+                    "    runs-on: ubuntu-24.04",
+                    "    runs-on: blacksmith-2vcpu-ubuntu-2404",
+                ),
+        ),
+    };
+    format!("{HEADER}{body}")
 }
 
 fn private_fixture_deploy(deploy: &PrivateFixtureDeploy) -> String {

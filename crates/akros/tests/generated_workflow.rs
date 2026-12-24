@@ -1,5 +1,6 @@
-use akros_config::{Config, PIN_PATH, Pin, ReleaseTag, Rule, proof::CI};
+use akros_config::{Config, PIN_PATH, Pin, ReleaseTag, Rule, parse_yaml, proof::CI};
 use akros_init::workflow::{Drift, Workflow, check_ci, render, render_ci, update};
+use serde_json::json;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -381,6 +382,86 @@ fn merge_and_release_are_independent_and_report_drift_at_their_own_paths() {
         let findings = drift_findings(root);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].path, workflow.path());
+    }
+}
+
+#[test]
+fn merge_profiles_preserve_the_shared_job_and_render_fixed_listener_options() {
+    let path = ".github/workflows/merge.yml";
+    let config = Config::parse(&format!("{CONFIG}[workflows]\nmerge = 'ci'\n")).unwrap();
+    let standard = Workflow::Merge.template(&config).unwrap();
+    let standard = parse_yaml(path, &standard).unwrap();
+    let legacy_guard = "github.event_name != 'workflow_run' || contains(fromJSON('[\"pull_request\",\"push\",\"workflow_dispatch\"]'), github.event.workflow_run.event)";
+
+    for (profile, delivery, workflows, runner, condition) in [
+        (
+            "ci-legacy",
+            "",
+            json!(["ci"]),
+            "ubuntu-24.04",
+            json!(legacy_guard),
+        ),
+        (
+            "ci-deploy-blacksmith",
+            "delivery = 'komizo'\n",
+            json!(["ci", "Deploy"]),
+            "blacksmith-2vcpu-ubuntu-2404",
+            standard["jobs"]["merge"]["if"].clone(),
+        ),
+    ] {
+        let config = format!(
+            "version = 2\n{delivery}[[recipes]]\nname = 'godot-app'\npath = '.'\n\
+             [workflows]\nmerge = '{profile}'\n"
+        );
+        let app = fixture(&config);
+        let root = app.path();
+        fs::write(root.join("project.godot"), "config_version=5\n").unwrap();
+        let config = Config::load(root).unwrap();
+        assert_eq!(render(root, &config).unwrap(), [path]);
+        let rendered = fs::read_to_string(root.join(path)).unwrap();
+        assert!(!rendered.contains('\r'));
+        let output = parse_yaml(path, &rendered).unwrap();
+        let mut expected = standard.clone();
+        expected["on"]["workflow_run"]["workflows"] = workflows;
+        expected["jobs"]["merge"]["runs-on"] = json!(runner);
+        expected["jobs"]["merge"]["if"] = condition;
+        assert_eq!(output, expected, "{profile}");
+        assert_eq!(Workflow::Merge.check(root, &config).unwrap(), None);
+        assert_eq!(
+            akros_check::check(root)
+                .unwrap()
+                .iter()
+                .any(|finding| finding.path == path && finding.rule == Rule::MergeSkipped),
+            profile == "ci-legacy",
+        );
+
+        fs::write(root.join(path), rendered.replace('\n', "\r\n")).unwrap();
+        assert_eq!(
+            Workflow::Merge.check(root, &config).unwrap(),
+            Some(Drift::Edited)
+        );
+        assert_eq!(drift_findings(root)[0].path, path);
+    }
+}
+
+#[test]
+fn merge_profiles_require_version_two_and_the_declared_delivery() {
+    for (config, expected) in [
+        (
+            format!("{CONFIG}[workflows]\nmerge = 'ci-deploy-blacksmith'\n"),
+            "requires delivery",
+        ),
+        (
+            "version = 1\nstack = 'rust-cli'\n[workflows]\nmerge = 'ci-legacy'\n".into(),
+            "requires configuration version 2",
+        ),
+        (
+            format!("{CONFIG}[workflows]\nmerge = {{ runner = 'ubuntu-24.04' }}\n"),
+            "merge",
+        ),
+    ] {
+        let error = Config::parse(&config).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
     }
 }
 

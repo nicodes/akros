@@ -52,6 +52,8 @@ pub enum WebsiteArtifact {
 #[serde(rename_all = "kebab-case")]
 pub enum MergeWorkflow {
     Ci,
+    CiLegacy,
+    CiDeployBlacksmith,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -186,6 +188,14 @@ impl Workflows {
             return Err(Error::new(
                 "akros.toml:workflows.merge",
                 "Generated merge requires configuration version 2",
+            ));
+        }
+        if self.merge == Some(MergeWorkflow::CiDeployBlacksmith)
+            && delivery != Some(Delivery::Komizo)
+        {
+            return Err(Error::new(
+                "akros.toml:workflows.merge",
+                "The ci-deploy-blacksmith profile requires delivery = \"komizo\"",
             ));
         }
         if let Some(ReleaseWorkflow::GodotAddon(release)) = &self.release {
