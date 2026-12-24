@@ -39,10 +39,28 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
         engine = engine.with_current_run(env::var("GITHUB_RUN_ID")?.parse()?);
     }
     let event = if options.apply && options.number.is_none() {
-        workflow_pull_request(&repository)?
+        workflow_trigger(&repository)?
     } else {
         WorkflowTrigger::Sweep
     };
+    if let Some(authority) = &authority
+        && options.number.is_none()
+    {
+        let recovery = match &event {
+            WorkflowTrigger::Sweep => engine.retry_runner_capacity(authority, None),
+            WorkflowTrigger::MainRun {
+                completed: Some(run),
+            }
+            | WorkflowTrigger::PullRequest {
+                completed: Some(run),
+                ..
+            } => engine.retry_runner_capacity(authority, Some(*run)),
+            _ => Ok(()),
+        };
+        if let Err(error) = recovery {
+            eprintln!("Could not check CI for a hosted runner retry: {error}");
+        }
+    }
     if let Some(authority) = &authority
         && !matches!(&event, WorkflowTrigger::Ignore)
         && let Some(pause) = engine.reconcile_main(authority)?
@@ -52,9 +70,9 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     }
     let (priority, sweep) = match (options.number, event) {
         (Some(number), _) => (Some(number), false),
-        (None, WorkflowTrigger::Sweep) => (None, true),
+        (None, WorkflowTrigger::Sweep | WorkflowTrigger::MainRun { .. }) => (None, true),
         (None, WorkflowTrigger::Ignore) => (None, false),
-        (None, WorkflowTrigger::PullRequest { head, hint }) => {
+        (None, WorkflowTrigger::PullRequest { head, hint, .. }) => {
             let number = match hint {
                 Some(number) => Some(number),
                 None => engine.candidate_for_head(&head)?,
@@ -179,11 +197,18 @@ pub(super) fn status(arguments: &[OsString]) -> Result<()> {
 
 enum WorkflowTrigger {
     Sweep,
+    MainRun {
+        completed: Option<(u64, u64)>,
+    },
     Ignore,
-    PullRequest { head: String, hint: Option<u64> },
+    PullRequest {
+        head: String,
+        hint: Option<u64>,
+        completed: Option<(u64, u64)>,
+    },
 }
 
-fn workflow_pull_request(repository: &str) -> Result<WorkflowTrigger> {
+fn workflow_trigger(repository: &str) -> Result<WorkflowTrigger> {
     if env::var("GITHUB_EVENT_NAME").as_deref() != Ok("workflow_run") {
         return Ok(WorkflowTrigger::Sweep);
     }
@@ -196,13 +221,21 @@ fn workflow_pull_request(repository: &str) -> Result<WorkflowTrigger> {
         return Err("Workflow event payload exceeds 8 MiB".into());
     }
     let event: serde_json::Value = serde_json::from_slice(&bytes)?;
+    route_workflow_run(&event, repository)
+}
+
+fn route_workflow_run(event: &serde_json::Value, repository: &str) -> Result<WorkflowTrigger> {
     let run = &event["workflow_run"];
     if run["repository"]["full_name"].as_str() != Some(repository) {
         return Ok(WorkflowTrigger::Ignore);
     }
+    let completed = match run["conclusion"].as_str() {
+        Some("failure" | "cancelled") => run["id"].as_u64().zip(run["run_attempt"].as_u64()),
+        _ => None,
+    };
     match run["event"].as_str() {
         Some("push" | "workflow_dispatch") if run["head_branch"].as_str() == Some("main") => {
-            return Ok(WorkflowTrigger::Sweep);
+            return Ok(WorkflowTrigger::MainRun { completed });
         }
         Some("pull_request") => {}
         _ => return Ok(WorkflowTrigger::Ignore),
@@ -225,6 +258,7 @@ fn workflow_pull_request(repository: &str) -> Result<WorkflowTrigger> {
     Ok(WorkflowTrigger::PullRequest {
         head: head.to_owned(),
         hint,
+        completed,
     })
 }
 
@@ -238,7 +272,7 @@ impl Options {
     fn parse(arguments: &[OsString]) -> Result<Self> {
         let matches = CliCommand::new("akros merge")
             .about("Inspect or reconcile dependency updates")
-            .long_about("Inspect or reconcile dependency updates. Apply requires successful proof on the exact main revision: ci.yml when it has a push trigger, or a configured Deploy workflow that builds and tests before delivery. Pull requests and proposed merge validation still use ci.yml. A scheduled run fails when merges have been paused for more than 24 hours.")
+            .long_about("Inspect or reconcile dependency updates. Apply requires successful proof on the exact main revision: ci.yml when it has a push trigger, or a configured Deploy workflow that builds and tests before delivery. Pull requests and proposed merge validation still use ci.yml.\n\nApply without --pr checks for hosted runner cancellations in ci.yml on current main and open same-repository pull requests to main. It retries a job when GitHub confirms it never found a hosted runner and CI uses independent jobs. The limit is three attempts per commit, including the first attempt, with at least 15 minutes between attempt starts. Scheduled and manual merge runs check for missed completions. A scheduled run fails when merges have been paused for more than 24 hours.")
             .after_help("To list what needs somebody in many repositories, see akros merge status --help.")
             .arg(Arg::new("apply").long("apply").action(ArgAction::SetTrue))
             .arg(
@@ -328,4 +362,51 @@ fn write_results(
     }
     println!("{report}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn routes_failed_ci_completions_to_their_attempt() {
+        let repository = "owner/app";
+        let mut event = json!({
+            "workflow_run": {
+                "id": 12, "run_attempt": 2, "conclusion": "failure", "event": "pull_request",
+                "repository": {"full_name": repository}, "head_sha": "a", "head_branch": "feature",
+            },
+        });
+        assert!(matches!(
+            route_workflow_run(&event, repository).unwrap(),
+            WorkflowTrigger::PullRequest {
+                completed: Some((12, 2)),
+                hint: None,
+                ..
+            }
+        ));
+        event["workflow_run"]["conclusion"] = json!("success");
+        assert!(matches!(
+            route_workflow_run(&event, repository).unwrap(),
+            WorkflowTrigger::PullRequest {
+                completed: None,
+                ..
+            }
+        ));
+        event["workflow_run"]["conclusion"] = json!("cancelled");
+        event["workflow_run"]["event"] = json!("push");
+        event["workflow_run"]["head_branch"] = json!("main");
+        assert!(matches!(
+            route_workflow_run(&event, repository).unwrap(),
+            WorkflowTrigger::MainRun {
+                completed: Some((12, 2))
+            }
+        ));
+        event["workflow_run"]["repository"]["full_name"] = json!("other/app");
+        assert!(matches!(
+            route_workflow_run(&event, repository).unwrap(),
+            WorkflowTrigger::Ignore
+        ));
+    }
 }
