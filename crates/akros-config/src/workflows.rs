@@ -258,7 +258,7 @@ impl Workflows {
             }
             match deploy {
                 DeployWorkflow::KomizoPrivateFixture(deploy) => deploy.validate()?,
-                DeployWorkflow::KomizoPrivateGame(deploy) => deploy.validate()?,
+                DeployWorkflow::KomizoPrivateGame(deploy) => deploy.validate(recipes)?,
             }
         }
         if let Some(SecurityWorkflow::RustCliNative { .. }) = &self.security
@@ -355,7 +355,13 @@ impl PrivateFixtureDeploy {
 }
 
 impl PrivateGameDeploy {
-    fn validate(&self) -> Result<(), Error> {
+    fn validate(&self, recipes: &[Recipe]) -> Result<(), Error> {
+        if !recipes.iter().any(|recipe| recipe.name == "godot-app") {
+            return Err(Error::new(
+                "akros.toml:workflows.deploy",
+                "Generated private game Deploy requires a godot-app recipe",
+            ));
+        }
         if !is_commit_sha(&self.komizo_ref) {
             return Err(Error::new(
                 "akros.toml:workflows.deploy.komizo_ref",

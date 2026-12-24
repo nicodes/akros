@@ -211,7 +211,7 @@ Use full commit SHAs and set `core_release` to the release tag for `core_ref`. T
 | `prepare_disposable_kvm.sh` | None |
 | `disposable_host.py` | None |
 
-For an existing private game delivery with the packet, cold setup and inline notification checks, select the fixed game profile.
+For an existing private game delivery with the packet, cold setup and inline notification checks, select the fixed game profile. Use configuration version 2 with `delivery = "komizo"` and a `godot-app` recipe.
 
 ```toml
 [workflows.deploy]

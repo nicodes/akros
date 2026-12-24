@@ -95,6 +95,30 @@ fn private_game_deploy_keeps_the_full_graph_and_inline_sender() {
 }
 
 #[test]
+fn private_game_deploy_requires_a_godot_app_recipe_and_keeps_fixed_paths() {
+    let other = CONFIG.replace("godot-app", "react-native-app");
+    Config::parse(&other).unwrap();
+    let error = Config::parse(&format!("{other}{DEPLOYMENT}")).unwrap_err();
+    assert!(error.to_string().contains("workflows.deploy"), "{error}");
+    assert!(
+        error.to_string().contains("requires a godot-app recipe"),
+        "{error}"
+    );
+
+    let root = Config::parse(&format!("{CONFIG}{DEPLOYMENT}")).unwrap();
+    let nested = CONFIG.replace("path = '.'", "path = 'app'");
+    let nested = Config::parse(&format!("{nested}{DEPLOYMENT}")).unwrap();
+    assert_eq!(
+        Workflow::Deploy.template(&nested).unwrap(),
+        Workflow::Deploy.template(&root).unwrap()
+    );
+
+    let parent = CONFIG.replace("path = '.'", "path = '../app'");
+    let error = Config::parse(&format!("{parent}{DEPLOYMENT}")).unwrap_err();
+    assert!(error.to_string().contains("recipes[0].path"), "{error}");
+}
+
+#[test]
 fn private_game_deploy_rejects_unbounded_inputs_and_raw_workflow_values() {
     for url in [
         "http://game.example.org/",
