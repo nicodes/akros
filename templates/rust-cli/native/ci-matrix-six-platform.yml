@@ -15,7 +15,7 @@
             arch: x86_64
             timeout_minutes: 25
           - target: aarch64-apple-darwin
-            runner: macos-26
+            runner: '@DARWIN_ARM_RUNNER@'
             platform: Darwin
             arch: arm64
             timeout_minutes: 25
