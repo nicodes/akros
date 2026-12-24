@@ -218,6 +218,32 @@ fn validation_and_publication_have_separate_cache_access() {
 }
 
 #[test]
+fn native_rust_setup_is_opt_in() {
+    let action: serde_json::Value =
+        serde_saphyr::from_str(include_str!("../../../actions/app/action.yml")).unwrap();
+    assert_eq!(action["inputs"]["native-rust-target"]["default"], "");
+    assert_eq!(action["inputs"]["task"]["default"], "setup");
+    let steps = action["runs"]["steps"].as_array().unwrap();
+    let native = steps
+        .iter()
+        .find(|step| step["name"] == "Prepare native Rust toolchain")
+        .unwrap();
+    assert_eq!(
+        native["if"],
+        "inputs.task == 'setup' && inputs.native-rust-target != ''"
+    );
+    assert_eq!(native["shell"], "bash");
+    assert_eq!(
+        native["env"]["AKROS_RUST_TARGET"],
+        "${{ inputs.native-rust-target }}"
+    );
+    assert_eq!(
+        native["run"],
+        "bash \"$GITHUB_ACTION_PATH/native-rust.sh\" \"$AKROS_RUST_TARGET\""
+    );
+}
+
+#[test]
 fn recipe_validation_prepares_dependency_merges_through_the_pinned_action() {
     let template = include_str!("../src/recipe-ci.yml").replace("@CARGO_CACHE@", "");
     let workflow: serde_json::Value = serde_saphyr::from_str(&template).unwrap();
