@@ -67,7 +67,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
     assert_eq!(drift_findings(root).len(), 1);
 
     let declarations = format!(
-        "{DECLARATION}merge = 'ci'\n{RELEASE}validation_timeout = 25\n\n[workflows.deploy]\nkind = 'komizo-private-fixture'\nkomizo_ref = '{}'\napplication = 'example-fixture'\ncore_ref = '{}'\ncore_release = 'v1.0.0'\nbackup_ref = '{}'\n\n[workflows.security]\nkind = 'rust-cli-native'\ndaily_at_utc = '04:07'\n",
+        "{DECLARATION}merge = 'ci'\n{RELEASE}validation_timeout = 25\n\n[workflows.deploy]\nkind = 'komizo-private-fixture'\nkomizo_ref = '{}'\napplication = 'example-fixture'\ncore_ref = '{}'\ncore_release = 'v1.0.0'\nbackup_ref = '{}'\n\n[workflows.security]\nkind = 'rust-cli-native'\ndaily_at_utc = '04:07'\n\n[workflows.documentation]\nhistory = 'full'\n",
         "a".repeat(40),
         "b".repeat(40),
         "c".repeat(40)
@@ -92,6 +92,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
         Workflow::Release.path(),
         Workflow::Deploy.path(),
         Workflow::Security.path(),
+        Workflow::Documentation.path(),
     ];
     assert_eq!(
         update(root, &target, Some(&declarations), false, target_render).unwrap(),
@@ -180,6 +181,95 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
         fs::read(checkout.path().join(".github/workflows/audit.yml")).unwrap(),
         b"name: Audit\r\n"
     );
+}
+
+#[test]
+fn documentation_policy_preserves_the_direct_check_and_checkout_modes() {
+    use serde_json::json;
+
+    let privacy_aware = json!("${{ github.event.repository.private && 1 || 0 }}");
+    for (history, depth) in [
+        ("", privacy_aware.clone()),
+        ("history = 'privacy-aware'\n", privacy_aware),
+        ("history = 'full'\n", json!(0)),
+    ] {
+        let config =
+            Config::parse(&format!("{CONFIG}[workflows.documentation]\n{history}")).unwrap();
+        let workflow = Workflow::Documentation;
+        let yaml = workflow.template(&config).unwrap();
+        assert_eq!(
+            akros_config::parse_yaml(workflow.path(), &yaml).unwrap(),
+            json!({
+                "name": "Documentation policy",
+                "run-name": "${{ case(github.event.pull_request.draft == true, format('Draft PR #{0} · ', github.event.pull_request.number), '') }}${{ github.event.pull_request.title || github.event.head_commit.message || github.ref_name }}",
+                "on": {
+                    "push": { "branches": ["main"], "tags": ["**"] },
+                    "pull_request": { "types": ["opened", "synchronize", "reopened", "ready_for_review"] },
+                    "merge_group": null,
+                    "workflow_dispatch": null
+                },
+                "permissions": {},
+                "jobs": {
+                    "documentation-policy": {
+                        "if": "${{ (github.event.pull_request.draft != true) }}",
+                        "name": "${{ case(github.event.pull_request.draft == true, 'Draft - ', '') }}Documentation policy",
+                        "runs-on": "ubuntu-24.04",
+                        "timeout-minutes": 3,
+                        "permissions": { "contents": "read" },
+                        "steps": [
+                            {
+                                "name": "Check out source",
+                                "uses": "actions/checkout@v7",
+                                "with": { "persist-credentials": false, "fetch-depth": depth }
+                            },
+                            {
+                                "name": "Check documentation boundary",
+                                "env": { "REQUIRE_CLEAN_HISTORY": "${{ !github.event.repository.private }}" },
+                                "run": "python3 .github/scripts/check-documentation.py"
+                            }
+                        ]
+                    }
+                }
+            })
+        );
+    }
+}
+
+#[test]
+fn documentation_policy_is_opt_in_and_reports_drift_at_its_fixed_path() {
+    let app = fixture(CONFIG);
+    let root = app.path();
+    let workflow = Workflow::Documentation;
+    let path = workflow.path();
+    assert_eq!(path, ".github/workflows/documentation-policy.yml");
+    assert!(workflow.template(&Config::load(root).unwrap()).is_none());
+    assert!(drift_findings(root).is_empty());
+
+    let declaration = "[workflows.documentation]\n";
+    for invalid in [
+        format!("version = 1\nstack = 'github-actions'\n{declaration}"),
+        format!("{CONFIG}{declaration}history = 'shallow'\n"),
+        format!("{CONFIG}{declaration}history = 0\n"),
+        format!("{CONFIG}{declaration}run = 'custom script'\n"),
+    ] {
+        let error = Config::parse(&invalid).unwrap_err();
+        assert!(
+            error.to_string().contains("workflows.documentation"),
+            "{error}"
+        );
+    }
+    fs::write(root.join("akros.toml"), format!("{CONFIG}{declaration}")).unwrap();
+    let config = Config::load(root).unwrap();
+    assert_eq!(workflow.check(root, &config).unwrap(), Some(Drift::Missing));
+    assert_eq!(render(root, &config).unwrap(), [path]);
+    assert!(render(root, &config).unwrap().is_empty());
+    assert!(drift_findings(root).is_empty());
+
+    fs::write(root.join(path), "name: Altered\n").unwrap();
+    assert_eq!(workflow.check(root, &config).unwrap(), Some(Drift::Edited));
+    let findings = drift_findings(root);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].path, path);
 }
 
 #[test]

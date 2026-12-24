@@ -10,9 +10,10 @@ pub mod sha256;
 mod workflows;
 pub use recipe::Recipe;
 pub use workflows::{
-    AddonRelease, CiOptions, CiWorkflow, DailyUtcTime, DeployWorkflow, MergeWorkflow,
-    NativeCliRelease, PrivateFixtureDeploy, PrivateGameDeploy, ReleaseInitial, ReleaseMode,
-    ReleaseWorkflow, SecurityWorkflow, WebsiteArtifact, WebsiteCheck, WebsiteContext, Workflows,
+    AddonRelease, CiOptions, CiWorkflow, DailyUtcTime, DeployWorkflow, DocumentationHistory,
+    DocumentationWorkflow, MergeWorkflow, NativeCliRelease, PrivateFixtureDeploy,
+    PrivateGameDeploy, ReleaseInitial, ReleaseMode, ReleaseWorkflow, SecurityWorkflow,
+    WebsiteArtifact, WebsiteCheck, WebsiteContext, Workflows,
 };
 
 pub use document::{accepts_dispatch_inputs, parse_toml, parse_yaml, read_toml, read_yaml};
