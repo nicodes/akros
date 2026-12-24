@@ -7,7 +7,12 @@ mod pin;
 pub mod proof;
 mod recipe;
 pub mod sha256;
+mod workflows;
 pub use recipe::Recipe;
+pub use workflows::{
+    AddonRelease, CiWorkflow, MergeWorkflow, ReleaseInitial, ReleaseMode, ReleaseWorkflow,
+    Workflows,
+};
 
 pub use document::{accepts_dispatch_inputs, parse_toml, parse_yaml, read_toml, read_yaml};
 pub use pin::{ACTION, PIN_PATH, Pin, ReleaseTag, is_commit_sha};
@@ -128,20 +133,6 @@ pub struct Config {
     pub merge: MergePolicy,
     pub check: CheckPolicy,
     pub workflows: Workflows,
-}
-
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Workflows {
-    pub ci: Option<CiWorkflow>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum CiWorkflow {
-    GodotAddon,
-    RustCliNative,
-    JavascriptPackage,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
@@ -303,6 +294,7 @@ impl Config {
                 ));
             }
         }
+        self.workflows.validate(self.version, &self.recipes)?;
         if self.delivery.is_some() && !self.stack.supports_delivery() {
             return Err(Error::new(
                 format!("{CONFIG_PATH}:delivery"),

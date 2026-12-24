@@ -1,4 +1,5 @@
 use akros_config::{Config, Delivery, Pin, Stack};
+use akros_init::workflow::Workflow;
 use clap::{Arg, ArgAction, ArgGroup, Command, error::ErrorKind};
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -99,8 +100,10 @@ pub(super) fn template(path: &OsStr) -> Result<()> {
     let root = akros_check::find_root(&current)
         .ok_or("No akros.toml found in this directory or its parents")?;
     let config = Config::load(root)?;
-    if path == akros_config::proof::CI
-        && let Some(workflow) = akros_init::declared_ci_template(&config)
+    if let Some(workflow) = Workflow::ALL
+        .into_iter()
+        .find(|workflow| workflow.path() == path)
+        && let Some(workflow) = workflow.template(&config)
     {
         print!("{workflow}");
         return Ok(());

@@ -1,0 +1,177 @@
+use crate::{Error, Recipe};
+use serde::Deserialize;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Workflows {
+    pub ci: Option<CiWorkflow>,
+    pub merge: Option<MergeWorkflow>,
+    pub release: Option<ReleaseWorkflow>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CiWorkflow {
+    GodotAddon,
+    RustCliNative,
+    JavascriptPackage,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum MergeWorkflow {
+    Ci,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum ReleaseWorkflow {
+    GodotAddon(AddonRelease),
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AddonRelease {
+    pub addon: String,
+    pub environment: Option<String>,
+    #[serde(default = "default_prefix")]
+    pub tag_prefix: String,
+    #[serde(default)]
+    pub mode: ReleaseMode,
+    #[serde(default)]
+    pub initial: ReleaseInitial,
+    #[serde(default)]
+    pub resume: bool,
+    #[serde(default = "default_checksum")]
+    pub checksum: bool,
+    #[serde(default = "default_validation_timeout")]
+    pub validation_timeout: u16,
+    #[serde(default = "default_publish_timeout")]
+    pub publish_timeout: u16,
+    #[serde(default)]
+    pub evidence_assets: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReleaseMode {
+    #[default]
+    Bump,
+    Plugin,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReleaseInitial {
+    #[default]
+    First,
+    Bump,
+}
+
+fn default_prefix() -> String {
+    "v".to_owned()
+}
+
+fn default_checksum() -> bool {
+    true
+}
+
+fn default_validation_timeout() -> u16 {
+    20
+}
+
+fn default_publish_timeout() -> u16 {
+    10
+}
+
+impl Workflows {
+    pub(super) fn validate(&self, version: u32, recipes: &[Recipe]) -> Result<(), Error> {
+        if self.merge.is_some() && version != 2 {
+            return Err(Error::new(
+                "akros.toml:workflows.merge",
+                "Generated merge requires configuration version 2",
+            ));
+        }
+        if let Some(ReleaseWorkflow::GodotAddon(release)) = &self.release {
+            if !recipes
+                .iter()
+                .any(|recipe| recipe.name == "godot-addon" && recipe.path == "addon")
+            {
+                return Err(Error::new(
+                    "akros.toml:workflows.release",
+                    "Generated add-on release requires a version 2 godot-addon recipe at addon",
+                ));
+            }
+            release.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl AddonRelease {
+    fn validate(&self) -> Result<(), Error> {
+        let invalid =
+            |field, message| Error::new(format!("akros.toml:workflows.release.{field}"), message);
+        let addon_name = self
+            .addon
+            .strip_prefix('@')
+            .and_then(|name| name.split_once('_'));
+        if self.addon.len() > 120
+            || !addon_name.is_some_and(|(owner, package)| token(owner) && token(package))
+        {
+            return Err(invalid(
+                "addon",
+                "Expected an archive stem like @owner_package",
+            ));
+        }
+        if !self.tag_prefix.ends_with('v') || !token(&self.tag_prefix) {
+            return Err(invalid(
+                "tag_prefix",
+                "Expected a release prefix ending in v",
+            ));
+        }
+        if self
+            .environment
+            .as_ref()
+            .is_some_and(|name| name.len() > 64 || !token(name))
+        {
+            return Err(invalid(
+                "environment",
+                "Expected a literal release environment name of up to 64 bytes",
+            ));
+        }
+        for (field, timeout) in [
+            ("validation_timeout", self.validation_timeout),
+            ("publish_timeout", self.publish_timeout),
+        ] {
+            if !(1..=180).contains(&timeout) {
+                return Err(invalid(field, "Expected a timeout from 1 to 180 minutes"));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        if self.evidence_assets.len() > 32
+            || self
+                .evidence_assets
+                .iter()
+                .any(|name| !token(name) || name == "checksums.txt" || !seen.insert(name))
+        {
+            return Err(invalid(
+                "evidence_assets",
+                "Expected up to 32 distinct evidence basenames other than checksums.txt",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn token(value: &str) -> bool {
+    value.len() <= 128
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}

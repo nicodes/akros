@@ -24,10 +24,10 @@ const BLACKSMITH_RUNNERS: &[&str] = &[
 ];
 const FLEX: &str = ";scheduling=flex";
 
-pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>, read_ci: bool) {
+pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>, unavailable: &BTreeSet<&str>) {
     for required in check.config.stack.required_workflows(check.config.delivery) {
         let path = format!("{ROOT}{required}");
-        if !paths.contains(&path) && (read_ci || path != proof::CI) {
+        if !paths.contains(&path) && !unavailable.contains(path.as_str()) {
             check.report(
                 Rule::Structure,
                 &path,
@@ -35,7 +35,7 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>, read_ci: bo
             );
         }
     }
-    let deploy_follow_ups = check_main_proof(check, read_ci);
+    let deploy_follow_ups = check_main_proof(check, unavailable);
     for path in paths {
         if let Some(name) = path.strip_prefix(ROOT)
             && !name.contains('/')
@@ -65,11 +65,13 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>, read_ci: bo
             }
         }
     }
-    check_merge_coverage(check, paths);
+    if !unavailable.contains(".github/workflows/merge.yml") {
+        check_merge_coverage(check, paths);
+    }
 }
 
-fn check_main_proof(check: &mut Check<'_>, read_ci: bool) -> BTreeSet<String> {
-    let uses_deploy = read_ci
+fn check_main_proof(check: &mut Check<'_>, unavailable: &BTreeSet<&str>) -> BTreeSet<String> {
+    let uses_deploy = !unavailable.contains(proof::CI)
         && read_yaml(check.root, proof::CI)
             .is_ok_and(|ci| !triggers(ci.get("on")).contains("push"));
     if uses_deploy && check.config.delivery.is_none() {
@@ -113,7 +115,8 @@ fn check_main_proof(check: &mut Check<'_>, read_ci: bool) -> BTreeSet<String> {
     }
     let name = deploy["name"].as_str().unwrap_or(proof::DEPLOY);
     let path = ".github/workflows/merge.yml";
-    if let Ok(merge) = read_yaml(check.root, path)
+    if !unavailable.contains(path)
+        && let Ok(merge) = read_yaml(check.root, path)
         && !watches_main_completion(&merge, name)
     {
         check.report_required(

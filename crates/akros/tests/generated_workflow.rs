@@ -1,12 +1,14 @@
 use akros_config::{Config, Rule, proof::CI};
-use akros_init::workflow::{Drift, check_ci, render_ci};
+use akros_init::workflow::{Drift, Workflow, check_ci, render, render_ci};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 const CONFIG: &str = "version = 2\n[[recipes]]\nname = 'godot-addon'\npath = 'addon'\n";
 const DECLARATION: &str = "[workflows]\nci = 'godot-addon'\n";
+const RELEASE: &str = "[workflows.release]\nkind = 'godot-addon'\naddon = '@example_fixture'\nenvironment = 'release'\n";
 const EXPECTED: &[u8] = include_bytes!("fixtures/generated-workflow/ci.yml");
+const EXPECTED_RELEASE: &[u8] = include_bytes!("fixtures/generated-workflow/release.yml");
 
 fn fixture(config: &str) -> tempfile::TempDir {
     let app = tempfile::tempdir().unwrap();
@@ -152,6 +154,170 @@ fn javascript_package_ci_preserves_the_single_job_and_source_dispatch() {
 }
 
 #[test]
+fn merge_and_release_are_independent_and_report_drift_at_their_own_paths() {
+    for (declaration, workflow, other) in [
+        (
+            "[workflows]\nmerge = 'ci'\n",
+            Workflow::Merge,
+            Workflow::Release,
+        ),
+        (RELEASE, Workflow::Release, Workflow::Merge),
+    ] {
+        let app = fixture(&format!("{CONFIG}{declaration}"));
+        let root = app.path();
+        let config = Config::load(root).unwrap();
+        assert_eq!(workflow.check(root, &config).unwrap(), Some(Drift::Missing));
+        assert_eq!(other.check(root, &config).unwrap(), None);
+        let findings = drift_findings(root);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].path, workflow.path());
+
+        fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        fs::write(root.join(other.path()), "name: existing\n").unwrap();
+        assert_eq!(render(root, &config).unwrap(), [workflow.path()]);
+        let generated = fs::read(root.join(workflow.path())).unwrap();
+        if workflow == Workflow::Release {
+            assert_eq!(generated, EXPECTED_RELEASE);
+        } else {
+            let template = include_str!("../../../templates/rust-cli/.github/workflows/merge.yml");
+            let (_, content) = std::str::from_utf8(&generated)
+                .unwrap()
+                .split_once('\n')
+                .unwrap();
+            assert_eq!(content, template);
+        }
+        assert!(render(root, &config).unwrap().is_empty());
+        assert!(drift_findings(root).is_empty());
+        assert!(!root.join(CI).exists());
+        assert_eq!(
+            fs::read_to_string(root.join(other.path())).unwrap(),
+            "name: existing\n"
+        );
+
+        fs::write(root.join(workflow.path()), "name: edited\n").unwrap();
+        assert_eq!(workflow.check(root, &config).unwrap(), Some(Drift::Edited));
+        let findings = drift_findings(root);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].path, workflow.path());
+    }
+}
+
+#[test]
+fn release_options_preserve_planning_and_companion_assets() {
+    let config = Config::parse(&format!(
+        "{CONFIG}{RELEASE}tag_prefix = 'gd-v'\ninitial = 'bump'\nvalidation_timeout = 30\npublish_timeout = 20\nresume = true\nevidence_assets = ['evidence.txt']\n"
+    )).unwrap();
+    let template = Workflow::Release.template(&config).unwrap();
+    assert!(template.contains("--tag-prefix 'gd-v' --baseline 0.0.0 --bump \"$BUMP\" --version-file addon/plugin.cfg --resume true"));
+    assert!(template.contains("    timeout-minutes: 30\n"));
+    assert!(template.contains("    timeout-minutes: 20\n    environment: 'release'"));
+    assert!(
+        template.contains(
+            "            dist/evidence.txt\n            dist/@example_fixture.zip.sha256"
+        )
+    );
+    assert_eq!(
+        template
+            .matches("--addon-checksum true --evidence-assets 'evidence.txt'")
+            .count(),
+        2
+    );
+    assert_eq!(template.matches("fetch-depth: 0").count(), 2);
+
+    let config = Config::parse(&format!(
+        "{CONFIG}{RELEASE}mode = 'plugin'\nchecksum = false\n"
+    ))
+    .unwrap();
+    let template = Workflow::Release.template(&config).unwrap();
+    assert!(template.contains("--mode plugin --version-file addon/plugin.cfg"));
+    for unexpected in ["inputs.bump", "--addon-checksum", "zip.sha256", "--resume"] {
+        assert!(!template.contains(unexpected), "{unexpected}");
+    }
+}
+
+#[test]
+fn release_declarations_refuse_unsafe_or_unsupported_values() {
+    for (config, field) in [
+        (
+            format!(
+                "{CONFIG}{}",
+                RELEASE.replace("@example_fixture", "@example_bad;name")
+            ),
+            "addon",
+        ),
+        (
+            format!("{CONFIG}{}", RELEASE.replace("'release'", "\"release'\"")),
+            "environment",
+        ),
+        (
+            format!("{CONFIG}{RELEASE}tag_prefix = '../v'\n"),
+            "tag_prefix",
+        ),
+        (
+            format!("{CONFIG}{RELEASE}evidence_assets = ['../../asset.txt']\n"),
+            "evidence_assets",
+        ),
+        (
+            format!("{CONFIG}{RELEASE}evidence_assets = ['checksums.txt']\n"),
+            "evidence_assets",
+        ),
+        (
+            format!("{CONFIG}{RELEASE}evidence_assets = ['evidence.txt', 'evidence.txt']\n"),
+            "evidence_assets",
+        ),
+        (
+            format!("{CONFIG}{RELEASE}publish_timeout = 0\n"),
+            "publish_timeout",
+        ),
+        (
+            format!("{CONFIG}{RELEASE}validation_timeout = 181\n"),
+            "validation_timeout",
+        ),
+        (
+            format!("{CONFIG}{RELEASE}path = '../release.yml'\n"),
+            "path",
+        ),
+        (
+            format!(
+                "{}{RELEASE}",
+                CONFIG.replace("path = 'addon'", "path = 'other'")
+            ),
+            "workflows.release",
+        ),
+    ] {
+        let error = Config::parse(&config).unwrap_err().to_string();
+        assert!(error.contains(field), "{error}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_nonregular_release_path_stops_render_before_any_declared_file_changes() {
+    use std::os::unix::fs::symlink;
+
+    let app = fixture(&format!("{CONFIG}[workflows]\nmerge = 'ci'\n{RELEASE}"));
+    let root = app.path();
+    let config = Config::load(root).unwrap();
+    fs::create_dir_all(root.join(".github/workflows")).unwrap();
+    fs::write(root.join(Workflow::Merge.path()), "name: existing\n").unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    symlink(outside.path(), root.join(Workflow::Release.path())).unwrap();
+    assert!(render(root, &config).is_err());
+    assert!(Workflow::Release.check(root, &config).is_err());
+    assert_eq!(
+        fs::read_to_string(root.join(Workflow::Merge.path())).unwrap(),
+        "name: existing\n"
+    );
+    assert_eq!(fs::read(outside.path()).unwrap(), b"");
+    let findings = drift_findings(root);
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.path == Workflow::Release.path())
+    );
+}
+
+#[test]
 fn render_and_check_refuse_nonregular_and_oversized_output() {
     let app = fixture(&format!("{CONFIG}{DECLARATION}"));
     let root = app.path();
@@ -211,8 +377,10 @@ fn launcher_uses_the_same_cached_pin_for_render_template_and_checks() {
     use std::os::unix::fs::PermissionsExt;
 
     const PIN: &str = "8ef0b12c908fccb6e1d913d20e45766d8573ce42";
-    const PINNED_YAML: &[u8] = b"# Fixture from the pinned Akros release\nname: ci\n";
-    let app = fixture(&format!("{CONFIG}{DECLARATION}"));
+    const PINNED_CI: &[u8] = b"# Fixture from the pinned Akros release\nname: ci\n";
+    const PINNED_MERGE: &[u8] = b"# Fixture from the pinned Akros release\nname: merge\n";
+    const PINNED_RELEASE: &[u8] = b"# Fixture from the pinned Akros release\nname: release\n";
+    let app = fixture(&format!("{CONFIG}{DECLARATION}merge = 'ci'\n{RELEASE}"));
     let root = app.path();
     fs::create_dir(root.join(".akros")).unwrap();
     fs::write(
@@ -222,7 +390,13 @@ fn launcher_uses_the_same_cached_pin_for_render_template_and_checks() {
         ),
     )
     .unwrap();
-    fs::write(root.join("pinned-ci.yml"), PINNED_YAML).unwrap();
+    for (name, contents) in [
+        ("ci", PINNED_CI),
+        ("merge", PINNED_MERGE),
+        ("release", PINNED_RELEASE),
+    ] {
+        fs::write(root.join(format!("pinned-{name}.yml")), contents).unwrap();
+    }
     let cache = root.join("cache");
     let entry = cache.join("bin").join(PIN);
     for directory in [&cache, &cache.join("bin"), &entry] {
@@ -236,13 +410,17 @@ cd "$AKROS_APP_ROOT"
 case "$1 $2" in
     'workflow render')
         mkdir -p .github/workflows
-        cp pinned-ci.yml .github/workflows/ci.yml
+        for name in ci merge release; do
+            cp "pinned-$name.yml" ".github/workflows/$name.yml"
+        done
         ;;
-    'template .github/workflows/ci.yml')
-        cat pinned-ci.yml
+    'template .github/workflows/ci.yml'|'template .github/workflows/merge.yml'|'template .github/workflows/release.yml')
+        cat "pinned-${2##*/}"
         ;;
     'workflow check'|'check --format')
-        cmp pinned-ci.yml .github/workflows/ci.yml >/dev/null
+        for name in ci merge release; do
+            cmp "pinned-$name.yml" ".github/workflows/$name.yml" >/dev/null
+        done
         ;;
     *) exit 99 ;;
 esac
@@ -275,15 +453,21 @@ esac
     };
     let result = run(&["workflow", "render"]);
     assert!(result.status.success(), "{:?}", result.stderr);
-    let output = root.join(CI);
-    assert_eq!(fs::read(&output).unwrap(), PINNED_YAML);
-    let template = run(&["template", CI]);
-    assert!(template.status.success(), "{:?}", template.stderr);
-    assert_eq!(template.stdout, PINNED_YAML);
+    for (workflow, contents) in
+        Workflow::ALL
+            .into_iter()
+            .zip([PINNED_CI, PINNED_MERGE, PINNED_RELEASE])
+    {
+        let path = workflow.path();
+        assert_eq!(fs::read(root.join(path)).unwrap(), contents);
+        let template = run(&["template", path]);
+        assert!(template.status.success(), "{:?}", template.stderr);
+        assert_eq!(template.stdout, contents);
+    }
     for arguments in [&["workflow", "check"][..], &["check", "--format", "json"]] {
         assert!(run(arguments).status.success());
     }
-    fs::write(&output, EXPECTED).unwrap();
+    fs::write(root.join(Workflow::Release.path()), EXPECTED_RELEASE).unwrap();
     for arguments in [&["workflow", "check"][..], &["check", "--format", "json"]] {
         assert_eq!(run(arguments).status.code(), Some(1));
     }
