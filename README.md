@@ -177,6 +177,17 @@ Set `environment` to the existing release environment when the publication job u
 
 Use `tag_prefix` for a prefix other than `v`. `mode` defaults to `bump` and supports `plugin` to read the version directly. In bump mode, `initial = "bump"` uses `0.0.0` as the baseline when there are no prior tags. Set `resume = true` when the repository supports resuming an exact tagged release. Timeouts are in minutes. `validation_timeout` defaults to 20 and `publish_timeout` defaults to 10. Set `checksum = false` for a release without a separate checksum asset. List the basenames of extra attested files in `dist` under `evidence_assets`.
 
+For a version 2 `rust-cli` recipe at the repository root, use the native CLI release profile when the repository already publishes the six native archives with `cli-v` tags.
+
+```toml
+[workflows.release]
+kind = "rust-cli-native"
+binary = "example-cli"
+baseline = "1.2.3"
+```
+
+Set `binary` to the existing archive stem and `baseline` to the release planner's fallback version when no stable `cli-v` tag exists. The manual workflow runs the repository's Mise setup, native build and test tasks on x86-64 and ARM64 for Linux, macOS and Windows. It checks the six archives, attests them with their checksum manifest, and publishes the accepted files.
+
 For a private disposable fixture with version 2 and `delivery = "komizo"`, declare its existing packet application and immutable provider inputs.
 
 ```toml

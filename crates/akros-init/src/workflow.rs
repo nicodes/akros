@@ -1,7 +1,7 @@
 use crate::{Change, Result, apply, declared_ci_template, read_existing_bounded};
 use akros_config::{
-    AddonRelease, Config, DeployWorkflow, MergeWorkflow, PrivateFixtureDeploy, ReleaseInitial,
-    ReleaseMode, ReleaseWorkflow, SecurityWorkflow,
+    AddonRelease, Config, DeployWorkflow, MergeWorkflow, NativeCliRelease, PrivateFixtureDeploy,
+    ReleaseInitial, ReleaseMode, ReleaseWorkflow, SecurityWorkflow,
     proof::{CI, DEPLOY},
 };
 use std::borrow::Cow;
@@ -49,6 +49,7 @@ impl Workflow {
             Self::Merge => Cow::Owned(merge_workflow(config.workflows.merge?)),
             Self::Release => match config.workflows.release.as_ref()? {
                 ReleaseWorkflow::GodotAddon(release) => Cow::Owned(addon_release(release)),
+                ReleaseWorkflow::RustCliNative(release) => Cow::Owned(native_cli_release(release)),
             },
             Self::Deploy => match config.workflows.deploy.as_ref()? {
                 DeployWorkflow::KomizoPrivateFixture(deploy) => {
@@ -268,6 +269,14 @@ fn addon_release(release: &AddonRelease) -> String {
         workflow = workflow.replace(placeholder, value);
     }
     format!("{HEADER}{}\n", workflow.trim_end())
+}
+
+fn native_cli_release(release: &NativeCliRelease) -> String {
+    const TEMPLATE: &str = include_str!("../../../templates/rust-cli/native/release.yml");
+    let body = TEMPLATE
+        .replace("@BINARY@", &release.binary)
+        .replace("@BASELINE@", &release.baseline);
+    format!("{HEADER}{body}")
 }
 
 #[cfg(test)]

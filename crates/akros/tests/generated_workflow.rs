@@ -8,6 +8,9 @@ use std::process::Command;
 const CONFIG: &str = "version = 2\n[[recipes]]\nname = 'godot-addon'\npath = 'addon'\n";
 const DECLARATION: &str = "[workflows]\nci = 'godot-addon'\n";
 const RELEASE: &str = "[workflows.release]\nkind = 'godot-addon'\naddon = '@example_fixture'\nenvironment = 'release'\n";
+const RUST_CONFIG: &str = "version = 2\n[[recipes]]\nname = 'rust-cli'\npath = '.'\n";
+const NATIVE_RELEASE: &str =
+    "[workflows.release]\nkind = 'rust-cli-native'\nbinary = 'example-cli'\nbaseline = '1.2.3'\n";
 const EXPECTED: &[u8] = include_bytes!("fixtures/generated-workflow/ci.yml");
 const EXPECTED_RELEASE: &[u8] = include_bytes!("fixtures/generated-workflow/release.yml");
 const OLD_PIN: &str = "name: App\nruns:\n  using: composite\n  steps:\n    - uses: nicodes/akros/actions/app@1111111111111111111111111111111111111111  # v1.0.0\n";
@@ -525,6 +528,142 @@ fn release_options_preserve_planning_and_companion_assets() {
     assert!(template.contains("--mode plugin --version-file addon/plugin.cfg"));
     for unexpected in ["inputs.bump", "--addon-checksum", "zip.sha256", "--resume"] {
         assert!(!template.contains(unexpected), "{unexpected}");
+    }
+}
+
+#[test]
+fn native_cli_release_renders_only_release_and_preserves_archive_proof() {
+    let app = fixture(&format!("{RUST_CONFIG}{NATIVE_RELEASE}"));
+    let root = app.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = 'example-cli'\nversion = '0.0.0'\n",
+    )
+    .unwrap();
+    let config = Config::load(root).unwrap();
+    let release = Workflow::Release.path();
+    assert_eq!(render(root, &config).unwrap(), [release]);
+    assert!(render(root, &config).unwrap().is_empty());
+    assert!(drift_findings(root).is_empty());
+    assert!(!root.join(CI).exists());
+
+    let workflow = akros_config::read_yaml(root, release).unwrap();
+    assert_eq!(
+        workflow["on"]["workflow_dispatch"]["inputs"]["bump"]["options"],
+        serde_json::json!(["patch", "minor", "major"])
+    );
+    let jobs = &workflow["jobs"];
+    assert_eq!(jobs.as_object().unwrap().len(), 4);
+    assert_eq!(jobs["identity"]["if"], "github.ref == 'refs/heads/main'");
+    let plan = jobs["identity"]["steps"][2]["run"].as_str().unwrap();
+    assert!(plan.contains(
+        "--tag-prefix 'cli-v' --first \"$FIRST_VERSION\" --bump \"$BUMP\" --baseline 1.2.3"
+    ));
+
+    let native = &jobs["native"];
+    let matrix = native["strategy"]["matrix"]["include"].as_array().unwrap();
+    let targets = [
+        ("x86_64-unknown-linux-musl", "ubuntu-24.04", "tar.gz"),
+        ("aarch64-unknown-linux-musl", "ubuntu-24.04-arm", "tar.gz"),
+        ("x86_64-apple-darwin", "macos-15-intel", "tar.gz"),
+        ("aarch64-apple-darwin", "macos-26", "tar.gz"),
+        ("x86_64-pc-windows-msvc", "windows-2025", "zip"),
+        ("aarch64-pc-windows-msvc", "windows-11-arm", "zip"),
+    ];
+    assert_eq!(matrix.len(), targets.len());
+    for (entry, (target, runner, extension)) in matrix.iter().zip(targets) {
+        assert_eq!(entry["target"], target);
+        assert_eq!(entry["runner"], runner);
+        assert_eq!(entry["extension"], extension);
+        assert_eq!(entry["timeout_minutes"], 25);
+    }
+    assert_eq!(native["steps"][1]["with"]["cache"], "cargo");
+
+    let accept = &jobs["accept"];
+    let publish = &jobs["publish"];
+    assert_eq!(accept["timeout-minutes"], 5);
+    assert_eq!(accept["permissions"]["id-token"], "write");
+    assert_eq!(accept["steps"][3]["with"]["subject-path"], "release-dist/*");
+    let manifest = accept["steps"][2]["run"].as_str().unwrap();
+    let names = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("expected=("))
+        .unwrap()
+        .trim_end_matches(')')
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "example-cli_Darwin_arm64.tar.gz",
+            "example-cli_Darwin_x86_64.tar.gz",
+            "example-cli_Linux_arm64.tar.gz",
+            "example-cli_Linux_x86_64.tar.gz",
+            "example-cli_Windows_arm64.zip",
+            "example-cli_Windows_x86_64.zip",
+        ]
+    );
+    assert!(manifest.contains("sha256sum -- \"${expected[@]}\" > checksums.txt"));
+    assert_eq!(publish["needs"], serde_json::json!(["identity", "accept"]));
+    assert_eq!(publish["steps"][2]["with"]["name"], "accepted-release");
+    assert!(publish["permissions"].get("id-token").is_none());
+
+    fs::write(root.join(release), "name: edited\n").unwrap();
+    assert_eq!(
+        Workflow::Release.check(root, &config).unwrap(),
+        Some(Drift::Edited)
+    );
+    let findings = drift_findings(root);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].path, release);
+}
+
+#[test]
+fn native_cli_release_declaration_requires_safe_inputs_and_a_root_rust_recipe() {
+    for (source, field) in [
+        (
+            format!(
+                "{RUST_CONFIG}{}",
+                NATIVE_RELEASE.replace("example-cli", "bad; binary")
+            ),
+            "workflows.release.binary",
+        ),
+        (
+            format!(
+                "{RUST_CONFIG}{}",
+                NATIVE_RELEASE.replace("example-cli", "../other")
+            ),
+            "workflows.release.binary",
+        ),
+        (
+            format!(
+                "{RUST_CONFIG}{}",
+                NATIVE_RELEASE.replace("1.2.3", "1.2.3-alpha")
+            ),
+            "workflows.release.baseline",
+        ),
+        (
+            format!(
+                "{RUST_CONFIG}{}",
+                NATIVE_RELEASE.replace("1.2.3", "18446744073709551616.0.0")
+            ),
+            "workflows.release.baseline",
+        ),
+        (
+            format!(
+                "{}{NATIVE_RELEASE}",
+                RUST_CONFIG.replace("path = '.'", "path = 'cli'")
+            ),
+            "workflows.release",
+        ),
+        (format!("{CONFIG}{NATIVE_RELEASE}"), "workflows.release"),
+        (
+            format!("{RUST_CONFIG}{NATIVE_RELEASE}environment = 'release'\n"),
+            "unknown field",
+        ),
+    ] {
+        let error = Config::parse(&source).unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
     }
 }
 

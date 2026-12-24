@@ -11,8 +11,8 @@ mod workflows;
 pub use recipe::Recipe;
 pub use workflows::{
     AddonRelease, CiOptions, CiWorkflow, DailyUtcTime, DeployWorkflow, MergeWorkflow,
-    PrivateFixtureDeploy, ReleaseInitial, ReleaseMode, ReleaseWorkflow, SecurityWorkflow,
-    WebsiteArtifact, WebsiteCheck, WebsiteContext, Workflows,
+    NativeCliRelease, PrivateFixtureDeploy, ReleaseInitial, ReleaseMode, ReleaseWorkflow,
+    SecurityWorkflow, WebsiteArtifact, WebsiteCheck, WebsiteContext, Workflows,
 };
 
 pub use document::{accepts_dispatch_inputs, parse_toml, parse_yaml, read_toml, read_yaml};
