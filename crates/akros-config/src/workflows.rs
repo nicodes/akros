@@ -59,6 +59,8 @@ pub enum CiWorkflow {
     GodotAppSourceBound,
     RustCliNative,
     RustCliNativeSixPlatform,
+    #[serde(rename = "rust-cli-native-six-platform-macos-15")]
+    RustCliNativeSixPlatformMacos15,
     JavascriptPackage,
     #[serde(untagged)]
     Configured(CiOptions),
@@ -396,6 +398,9 @@ impl CiWorkflow {
             }
             Self::RustCliNative => ("rust-cli-native", "rust-cli"),
             Self::RustCliNativeSixPlatform => ("rust-cli-native-six-platform", "rust-cli"),
+            Self::RustCliNativeSixPlatformMacos15 => {
+                ("rust-cli-native-six-platform-macos-15", "rust-cli")
+            }
             Self::JavascriptPackage => ("javascript-package", "github-actions"),
             Self::Configured(CiOptions::WebsiteCheck(_)) => {
                 if recipes.iter().any(|entry| {

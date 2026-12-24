@@ -8,6 +8,7 @@ use std::process::Command;
 const CONFIG: &str = "version = 2\n[[recipes]]\nname = 'rust-cli'\npath = '.'\n";
 const DECLARATION: &str = "[workflows]\nci = 'rust-cli-native'\n";
 const SIX_PLATFORM: &str = "[workflows]\nci = 'rust-cli-native-six-platform'\n";
+const SIX_PLATFORM_MACOS_15: &str = "[workflows]\nci = 'rust-cli-native-six-platform-macos-15'\n";
 
 fn config() -> Config {
     Config::parse(&format!("{CONFIG}{DECLARATION}")).unwrap()
@@ -121,6 +122,22 @@ fn six_platform_ci_changes_only_the_native_matrix() {
 }
 
 #[test]
+fn six_platform_macos_15_changes_only_the_darwin_arm_runner_bytes() {
+    let standard = Config::parse(&format!("{CONFIG}{SIX_PLATFORM}")).unwrap();
+    let macos_15 = Config::parse(&format!("{CONFIG}{SIX_PLATFORM_MACOS_15}")).unwrap();
+    assert_eq!(
+        macos_15.workflows.ci,
+        Some(CiWorkflow::RustCliNativeSixPlatformMacos15)
+    );
+    let standard = Workflow::Ci.template(&standard).unwrap();
+    let actual = Workflow::Ci.template(&macos_15).unwrap();
+    let row = "          - target: aarch64-apple-darwin\n            runner: macos-26\n";
+    assert_eq!(standard.matches(row).count(), 1);
+    let expected = standard.replacen(row, &row.replace("macos-26", "macos-15"), 1);
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn six_platform_ci_uses_the_shared_updater_and_drift_check() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
@@ -133,36 +150,45 @@ fn six_platform_ci_uses_the_shared_updater_and_drift_check() {
     .unwrap();
     assert!(workflow::render_ci(root, &config()).unwrap());
     let path = root.join(CI);
-    let original = fs::read_to_string(&path).unwrap();
-    let config = Config::parse(&format!("{CONFIG}{SIX_PLATFORM}")).unwrap();
-    assert_eq!(
-        workflow::check_ci(root, &config).unwrap(),
-        Some(workflow::Drift::Edited)
-    );
-
     let target = Pin::from_release(&"2".repeat(40), ReleaseTag::parse("v1.1.0").unwrap()).unwrap();
     let render = |staged: &Path| {
         let config = Config::parse(&fs::read_to_string(staged.join("akros.toml"))?)?;
         workflow::render(staged, &config)?;
         Ok(())
     };
-    let paths = ["akros.toml", PIN_PATH, ".gitattributes", CI];
-    assert_eq!(
-        workflow::update(root, &target, Some(SIX_PLATFORM), false, render).unwrap(),
-        paths
-    );
-    assert_eq!(fs::read_to_string(&path).unwrap(), original);
-    assert_eq!(
-        workflow::update(root, &target, Some(SIX_PLATFORM), true, render).unwrap(),
-        paths
-    );
-    assert_eq!(Pin::load(root).unwrap(), target);
-    assert_eq!(workflow::check_ci(root, &config).unwrap(), None);
-    assert!(
-        workflow::update(root, &target, Some(SIX_PLATFORM), true, render)
-            .unwrap()
-            .is_empty()
-    );
+    let profiles: [(&str, &[&str]); 2] = [
+        (
+            SIX_PLATFORM,
+            &["akros.toml", PIN_PATH, ".gitattributes", CI],
+        ),
+        (SIX_PLATFORM_MACOS_15, &["akros.toml", CI]),
+    ];
+    for (declaration, paths) in profiles {
+        let original = fs::read_to_string(&path).unwrap();
+        let config = Config::parse(&format!("{CONFIG}{declaration}")).unwrap();
+        assert_eq!(
+            workflow::check_ci(root, &config).unwrap(),
+            Some(workflow::Drift::Edited)
+        );
+        assert_eq!(
+            workflow::update(root, &target, Some(declaration), false, render).unwrap(),
+            paths
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            workflow::update(root, &target, Some(declaration), true, render).unwrap(),
+            paths
+        );
+        assert_eq!(Pin::load(root).unwrap(), target);
+        let updated = Config::parse(&fs::read_to_string(root.join("akros.toml")).unwrap()).unwrap();
+        assert_eq!(updated.workflows.ci, config.workflows.ci);
+        assert_eq!(workflow::check_ci(root, &config).unwrap(), None);
+        assert!(
+            workflow::update(root, &target, Some(declaration), true, render)
+                .unwrap()
+                .is_empty()
+        );
+    }
     assert_eq!(
         fs::read_to_string(root.join(".gitattributes")).unwrap(),
         "/.github/workflows/ci.yml text eol=lf\n"
@@ -230,7 +256,7 @@ fn native_ci_renders_deterministically_and_reports_drift() {
 
 #[test]
 fn native_ci_refuses_a_different_recipe_or_a_nonregular_destination() {
-    for declaration in [DECLARATION, SIX_PLATFORM] {
+    for declaration in [DECLARATION, SIX_PLATFORM, SIX_PLATFORM_MACOS_15] {
         for base in [
             "version = 1\nstack = 'rust-cli'\n".to_owned(),
             CONFIG.replace("rust-cli", "rust-package"),

@@ -231,6 +231,8 @@ For a version 2 configuration with a `rust-cli` recipe, select `ci = "rust-cli-n
 
 Select `ci = "rust-cli-native-six-platform"` for the same workflow with the six-platform matrix. In that matrix, macOS x86-64 runs before macOS ARM64, macOS ARM64 uses `macos-26`, and Windows ARM64 uses `windows-11-arm`.
 
+Select `ci = "rust-cli-native-six-platform-macos-15"` when the six-platform workflow uses `macos-15` for macOS ARM64.
+
 Compare the rendered CI with your existing jobs and runner requirements before opting in. Use `akros workflow render` to write the workflow and `akros workflow check` to check it. If the existing Mise test tasks run `akros check`, that command checks the generated workflow in the same jobs.
 
 If you render files without `workflow update` and Git converts line endings on checkout, add a rule such as `/.github/workflows/ci.yml text eol=lf` to the repository's root `.gitattributes` for each generated file.

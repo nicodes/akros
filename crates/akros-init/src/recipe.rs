@@ -39,7 +39,12 @@ pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
             include_str!("../../../templates/godot-app/source-bound/ci.yml")
         }
         CiWorkflow::RustCliNative => NATIVE_CI,
-        CiWorkflow::RustCliNativeSixPlatform => return Some(Cow::Owned(native_ci_six_platform())),
+        CiWorkflow::RustCliNativeSixPlatform => {
+            return Some(Cow::Owned(native_ci_six_platform("macos-26")));
+        }
+        CiWorkflow::RustCliNativeSixPlatformMacos15 => {
+            return Some(Cow::Owned(native_ci_six_platform("macos-15")));
+        }
         CiWorkflow::JavascriptPackage => {
             include_str!("../../../templates/javascript-package/.github/workflows/ci.yml")
         }
@@ -50,7 +55,7 @@ pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
     Some(Cow::Borrowed(template))
 }
 
-fn native_ci_six_platform() -> String {
+fn native_ci_six_platform(darwin_arm_runner: &str) -> String {
     const MATRIX_START: &str = "        include:";
     const MATRIX_END: &str = "    runs-on: ${{ matrix.runner }}";
     const MATRIX: &str =
@@ -62,7 +67,8 @@ fn native_ci_six_platform() -> String {
     let (_, after) = matrix_and_job
         .split_once(MATRIX_END)
         .expect("native CI has a matrix runner after the include list");
-    format!("{before}{MATRIX}{MATRIX_END}{after}")
+    let matrix = MATRIX.replace("'@DARWIN_ARM_RUNNER@'", darwin_arm_runner);
+    format!("{before}{matrix}{MATRIX_END}{after}")
 }
 
 fn website_ci(options: WebsiteCheck) -> String {
