@@ -60,6 +60,14 @@ pub enum MergeWorkflow {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ReleaseWorkflow {
     GodotAddon(AddonRelease),
+    RustCliNative(NativeCliRelease),
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCliRelease {
+    pub binary: String,
+    pub baseline: String,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -198,17 +206,33 @@ impl Workflows {
                 "The ci-deploy-blacksmith profile requires delivery = \"komizo\"",
             ));
         }
-        if let Some(ReleaseWorkflow::GodotAddon(release)) = &self.release {
-            if !recipes
-                .iter()
-                .any(|recipe| recipe.name == "godot-addon" && recipe.path == "addon")
-            {
-                return Err(Error::new(
-                    "akros.toml:workflows.release",
-                    "Generated add-on release requires a version 2 godot-addon recipe at addon",
-                ));
+        match &self.release {
+            Some(ReleaseWorkflow::GodotAddon(release)) => {
+                if !recipes
+                    .iter()
+                    .any(|recipe| recipe.name == "godot-addon" && recipe.path == "addon")
+                {
+                    return Err(Error::new(
+                        "akros.toml:workflows.release",
+                        "Generated add-on release requires a version 2 godot-addon recipe at addon",
+                    ));
+                }
+                release.validate()?;
             }
-            release.validate()?;
+            Some(ReleaseWorkflow::RustCliNative(release)) => {
+                if version != 2
+                    || !recipes
+                        .iter()
+                        .any(|recipe| recipe.name == "rust-cli" && recipe.path == ".")
+                {
+                    return Err(Error::new(
+                        "akros.toml:workflows.release",
+                        "Generated native CLI release requires a version 2 rust-cli recipe at .",
+                    ));
+                }
+                release.validate()?;
+            }
+            None => {}
         }
         if let Some(DeployWorkflow::KomizoPrivateFixture(deploy)) = &self.deploy {
             if version != 2 || delivery != Some(Delivery::Komizo) {
@@ -257,6 +281,29 @@ impl CiWorkflow {
             return Err(Error::new(
                 "akros.toml:workflows.ci",
                 format!("{profile} CI requires a version 2 {recipe} recipe"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl NativeCliRelease {
+    fn validate(&self) -> Result<(), Error> {
+        if !token(&self.binary) {
+            return Err(Error::new(
+                "akros.toml:workflows.release.binary",
+                "Expected an archive stem starting with a letter or digit and containing only ASCII letters, digits, dots, hyphens or underscores",
+            ));
+        }
+        if ReleaseTag::parse(&format!("v{}", self.baseline)).is_err()
+            || self
+                .baseline
+                .split('.')
+                .any(|part| part.parse::<u64>().is_err())
+        {
+            return Err(Error::new(
+                "akros.toml:workflows.release.baseline",
+                "Expected a stable semantic version in X.Y.Z format",
             ));
         }
         Ok(())
