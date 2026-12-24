@@ -1,0 +1,39 @@
+name: Akros configuration check
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Runner label available to the caller
+        type: string
+        default: ubuntu-24.04
+
+permissions: {}
+
+jobs:
+  check:
+    name: Check Akros configuration
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    cache-mode: none
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify caller revision
+        shell: bash
+        run: |
+          checked_out=$(git rev-parse HEAD)
+          if [[ "$checked_out" != "$GITHUB_SHA" ]]; then
+            printf 'Expected caller revision %s, checked out %s\n' "$GITHUB_SHA" "$checked_out" >&2
+            exit 1
+          fi
+          printf 'Checked out caller revision %s for %s\n' "$checked_out" "$GITHUB_EVENT_NAME"
+      - uses: ./.akros
+        with:
+          task: binary-only
+      - name: Check configuration
+        shell: bash
+        run: '"$AKROS_BIN" check --format github'
