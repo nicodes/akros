@@ -108,6 +108,50 @@ fn workflows_are_opt_in_and_use_the_version_two_recipe() {
 }
 
 #[test]
+fn javascript_package_ci_preserves_the_single_job_and_source_dispatch() {
+    let declaration = "[workflows]\nci = 'javascript-package'\n";
+    for config in [CONFIG, "version = 1\nstack = 'github-actions'\n"] {
+        let error = Config::parse(&format!("{config}{declaration}")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("javascript-package CI requires a version 2 github-actions recipe")
+        );
+    }
+
+    let app = fixture(&format!(
+        "version = 2\n[[recipes]]\nname = 'github-actions'\npath = '.'\n{declaration}"
+    ));
+    let root = app.path();
+    let config = Config::load(root).unwrap();
+    assert_eq!(check_ci(root, &config).unwrap(), Some(Drift::Missing));
+    assert!(render_ci(root, &config).unwrap());
+    assert!(!render_ci(root, &config).unwrap());
+    assert_eq!(check_ci(root, &config).unwrap(), None);
+    assert!(drift_findings(root).is_empty());
+
+    let workflow = akros_config::read_yaml(root, CI).unwrap();
+    let dispatch = &workflow["on"]["workflow_dispatch"]["inputs"];
+    assert_eq!(dispatch.as_object().unwrap().len(), 1);
+    assert_eq!(dispatch["source"]["type"], "string");
+    assert_eq!(dispatch["source"]["required"], false);
+    let jobs = workflow["jobs"].as_object().unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs["test"];
+    assert_eq!(job["runs-on"], "ubuntu-22.04");
+    assert_eq!(job["timeout-minutes"], 10);
+    assert_eq!(job["if"], "github.event.pull_request.draft != true");
+    assert_eq!(
+        job["steps"][1]["run"],
+        "test \"$GITHUB_SHA\" = \"$EXPECTED_SOURCE\""
+    );
+
+    fs::write(root.join(CI), "name: ci\n").unwrap();
+    assert_eq!(check_ci(root, &config).unwrap(), Some(Drift::Edited));
+    assert_eq!(drift_findings(root).len(), 1);
+}
+
+#[test]
 fn render_and_check_refuse_nonregular_and_oversized_output() {
     let app = fixture(&format!("{CONFIG}{DECLARATION}"));
     let root = app.path();

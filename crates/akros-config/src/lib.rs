@@ -141,6 +141,7 @@ pub struct Workflows {
 pub enum CiWorkflow {
     GodotAddon,
     RustCliNative,
+    JavascriptPackage,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
@@ -293,6 +294,7 @@ impl Config {
             let (profile, recipe) = match workflow {
                 CiWorkflow::GodotAddon => ("godot-addon", "godot-addon"),
                 CiWorkflow::RustCliNative => ("rust-cli-native", "rust-cli"),
+                CiWorkflow::JavascriptPackage => ("javascript-package", "github-actions"),
             };
             if !self.recipes.iter().any(|entry| entry.name == recipe) {
                 return Err(Error::new(
