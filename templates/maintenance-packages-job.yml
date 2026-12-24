@@ -1,0 +1,26 @@
+
+  packages:
+    name: Check package versions
+    if: @PACKAGES_IF@
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 130
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+      - run: mise install --locked bun
+      - name: Record available app package updates
+        working-directory: app
+        run: |
+          mkdir -p ../.artifacts
+          bun outdated > ../.artifacts/package-updates.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: package-updates
+          path: .artifacts/package-updates.txt
+          if-no-files-found: warn
+          retention-days: 30

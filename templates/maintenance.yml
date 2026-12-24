@@ -1,0 +1,36 @@
+name: Maintenance
+on:
+  workflow_dispatch:
+  schedule:
+@SCHEDULE@
+permissions: {}
+concurrency:
+  group: dependency-maintenance-tools
+  cancel-in-progress: false
+jobs:
+  tools:
+    name: Check tool versions
+    if: @TOOLS_IF@
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+      - name: Record currently available tool updates
+        env:
+          MISE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p .artifacts
+          mise outdated --local --bump --json > .artifacts/tool-updates.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: tool-updates
+          path: .artifacts/tool-updates.json
+          if-no-files-found: warn
+          retention-days: 30
+          include-hidden-files: true
