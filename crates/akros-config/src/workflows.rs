@@ -12,6 +12,15 @@ pub struct Workflows {
     pub security: Option<SecurityWorkflow>,
     pub documentation: Option<DocumentationWorkflow>,
     pub maintenance: Option<MaintenanceWorkflow>,
+    pub preview_signal: Option<PreviewSignalRunner>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub enum PreviewSignalRunner {
+    #[serde(rename = "blacksmith-2vcpu-ubuntu-2404")]
+    Blacksmith,
+    #[serde(rename = "ubuntu-24.04")]
+    Ubuntu,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -355,6 +364,12 @@ impl Workflows {
             return Err(Error::new(
                 "akros.toml:workflows.maintenance",
                 "Generated Maintenance requires configuration version 2",
+            ));
+        }
+        if self.preview_signal.is_some() && (version != 2 || delivery != Some(Delivery::Komizo)) {
+            return Err(Error::new(
+                "akros.toml:workflows.preview_signal",
+                "Generated Preview signal requires version 2 with delivery = \"komizo\"",
             ));
         }
         Ok(())

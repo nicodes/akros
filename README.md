@@ -282,6 +282,17 @@ history = "privacy-aware"
 
 The default `history = "privacy-aware"` uses a shallow checkout for private repositories and a full checkout for public repositories. Use `history = "full"` if the documentation policy requires complete history even for a private repository. The single job runs the caller's existing `python3 .github/scripts/check-documentation.py` command on `ubuntu-24.04` with read-only contents access. Keep the repository's existing script and source policy. Check the generated workflow against the existing required check before adoption.
 
+### Generated Preview signal
+
+In a version 2 configuration with `delivery = "komizo"`, select the existing signal runner under `[workflows]` to manage `.github/workflows/preview-signal.yml`.
+
+```toml
+[workflows]
+preview_signal = "blacksmith-2vcpu-ubuntu-2404"
+```
+
+Use `ubuntu-24.04` for the hosted runner. The `Signal owned preview change` job validates the pull request head SHA format for `labeled`, `synchronize`, `ready_for_review`, and `closed` events. It requires a same-repository, non-draft pull request against `main` with the `preview` label or a `closed` event. The separate `.github/workflows/preview.yml` runs the protected controller.
+
 ### Native Rust toolchain setup
 
 In a native Rust job, pass one target triple as `native-rust-target` to `./.akros`. Declare the input with an empty default in `.akros/action.yml` and forward it as `native-rust-target: ${{ inputs.native-rust-target }}` to the pinned `actions/app` action. Use an Akros pin that supports the input.

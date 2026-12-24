@@ -2,8 +2,8 @@ use crate::{Change, Result, apply, declared_ci_template, read_existing_bounded};
 use akros_config::{
     AddonRelease, Config, DeployWorkflow, DocumentationHistory, GodotSecurityPreparation,
     MaintenanceToolsSchedule, MaintenanceWorkflow, MergeWorkflow, NativeCliRelease,
-    PrivateFixtureDeploy, PrivateGameDeploy, ReleaseInitial, ReleaseMode, ReleaseWorkflow,
-    SecurityWorkflow,
+    PreviewSignalRunner, PrivateFixtureDeploy, PrivateGameDeploy, ReleaseInitial, ReleaseMode,
+    ReleaseWorkflow, SecurityWorkflow,
     proof::{CI, DEPLOY},
 };
 use std::borrow::Cow;
@@ -26,10 +26,11 @@ pub enum Workflow {
     Security,
     Documentation,
     Maintenance,
+    PreviewSignal,
 }
 
 impl Workflow {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Ci,
         Self::Merge,
         Self::Release,
@@ -37,6 +38,7 @@ impl Workflow {
         Self::Security,
         Self::Documentation,
         Self::Maintenance,
+        Self::PreviewSignal,
     ];
 
     pub const fn path(self) -> &'static str {
@@ -48,6 +50,7 @@ impl Workflow {
             Self::Security => ".github/workflows/security.yml",
             Self::Documentation => ".github/workflows/documentation-policy.yml",
             Self::Maintenance => ".github/workflows/maintenance.yml",
+            Self::PreviewSignal => ".github/workflows/preview-signal.yml",
         }
     }
 
@@ -80,6 +83,15 @@ impl Workflow {
                 Cow::Owned(format!("{HEADER}{body}"))
             }
             Self::Maintenance => Cow::Owned(maintenance_workflow(config.workflows.maintenance?)),
+            Self::PreviewSignal => {
+                let runner = match config.workflows.preview_signal? {
+                    PreviewSignalRunner::Blacksmith => "blacksmith-2vcpu-ubuntu-2404",
+                    PreviewSignalRunner::Ubuntu => "ubuntu-24.04",
+                };
+                let body = include_str!("../../../templates/preview-signal.yml")
+                    .replace("@RUNNER@", runner);
+                Cow::Owned(format!("{HEADER}{body}"))
+            }
         };
         Some(canonical_workflow(rendered))
     }
