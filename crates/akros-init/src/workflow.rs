@@ -33,23 +33,24 @@ impl Workflow {
     }
 
     pub fn template(self, config: &Config) -> Option<Cow<'static, str>> {
-        match self {
-            Self::Ci => declared_ci_template(config).map(Cow::Borrowed),
+        let rendered = match self {
+            Self::Ci => Cow::Borrowed(declared_ci_template(config)?),
             Self::Merge => match config.workflows.merge? {
-                MergeWorkflow::Ci => Some(Cow::Owned(format!(
+                MergeWorkflow::Ci => Cow::Owned(format!(
                     "{HEADER}{}",
                     include_str!("../../../templates/rust-cli/.github/workflows/merge.yml")
-                ))),
+                )),
             },
             Self::Release => match config.workflows.release.as_ref()? {
-                ReleaseWorkflow::GodotAddon(release) => Some(Cow::Owned(addon_release(release))),
+                ReleaseWorkflow::GodotAddon(release) => Cow::Owned(addon_release(release)),
             },
             Self::Deploy => match config.workflows.deploy.as_ref()? {
                 DeployWorkflow::KomizoPrivateFixture(deploy) => {
-                    Some(Cow::Owned(private_fixture_deploy(deploy)))
+                    Cow::Owned(private_fixture_deploy(deploy))
                 }
             },
-        }
+        };
+        Some(canonical_workflow(rendered))
     }
 
     pub fn check(self, root: &Path, config: &Config) -> io::Result<Option<Drift>> {
@@ -62,6 +63,16 @@ impl Workflow {
             Some(file) if file.contents != expected.as_bytes() => Some(Drift::Edited),
             Some(_) => None,
         })
+    }
+}
+
+fn canonical_workflow(rendered: Cow<'_, str>) -> Cow<'_, str> {
+    // Templates can inherit the build checkout's line endings. Compare caller files
+    // with the same bytes on every platform by normalizing only generated output.
+    if rendered.contains("\r\n") {
+        Cow::Owned(rendered.replace("\r\n", "\n"))
+    } else {
+        rendered
     }
 }
 
@@ -216,4 +227,20 @@ fn addon_release(release: &AddonRelease) -> String {
         workflow = workflow.replace(placeholder, value);
     }
     format!("{HEADER}{}\n", workflow.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_workflows_use_lf_independent_of_build_checkout() {
+        let lf = "# Generated workflow\nname: ci\njobs:\n  test: {}\n";
+        let windows = "# Generated workflow\nname: ci\r\njobs:\r\n  test: {}\r\n";
+        assert_eq!(canonical_workflow(Cow::Borrowed(windows)), lf);
+        assert!(matches!(
+            canonical_workflow(Cow::Borrowed(lf)),
+            Cow::Borrowed(_)
+        ));
+    }
 }

@@ -1,5 +1,5 @@
 use akros_config::{CiWorkflow, Config, Rule, proof::CI};
-use akros_init::{declared_ci_template, workflow};
+use akros_init::workflow::{self, Workflow};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -16,8 +16,8 @@ fn config() -> Config {
 fn native_ci_uses_the_existing_five_platform_contract() {
     let config = config();
     assert_eq!(config.workflows.ci, Some(CiWorkflow::RustCliNative));
-    let source = declared_ci_template(&config).unwrap();
-    let ci: Value = serde_saphyr::from_str(source).unwrap();
+    let source = Workflow::Ci.template(&config).unwrap();
+    let ci: Value = serde_saphyr::from_str(&source).unwrap();
     assert_eq!(ci["name"], "ci");
     assert_eq!(ci["on"].as_object().unwrap().len(), 4);
     assert_eq!(
@@ -119,10 +119,17 @@ fn native_ci_renders_deterministically_and_reports_drift() {
     assert!(workflow::render_ci(root, &config).unwrap());
     let ci = root.join(CI);
     let rendered = fs::read_to_string(&ci).unwrap();
-    assert_eq!(rendered, declared_ci_template(&config).unwrap());
+    assert_eq!(rendered, Workflow::Ci.template(&config).unwrap());
     assert!(!workflow::render_ci(root, &config).unwrap());
     assert_eq!(workflow::check_ci(root, &config).unwrap(), None);
     assert!(!has_workflow_drift(root));
+
+    fs::write(&ci, rendered.replace('\n', "\r\n")).unwrap();
+    assert_eq!(
+        workflow::check_ci(root, &config).unwrap(),
+        Some(workflow::Drift::Edited)
+    );
+    assert!(has_workflow_drift(root));
 
     let changed = rendered.replace("macos-15-intel", "macos-15");
     fs::write(&ci, &changed).unwrap();
