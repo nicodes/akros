@@ -155,6 +155,8 @@ Use `[[check.allow]]` with the exemptible rule, repository-relative path, and re
 
 `C-SHA` accepts full, lowercase 40-character commit SHAs for remote actions. GitHub-owned actions under `actions/` or `github/` can also use a major tag such as `v4`.
 
+`C-NOREUSE` requires app workflow steps to use the local `./.akros` action. A workflow job can call `nicodes/akros/.github/workflows/check-configuration.yml` at a full, lowercase 40-character commit SHA. The caller job must grant `contents: read`, use only read permissions, and pass no secrets.
+
 `C-RUNNERS` allows `blacksmith-2vcpu-ubuntu-2404`, `blacksmith-4vcpu-ubuntu-2404` and `blacksmith-4vcpu-ubuntu-2204` with `[check] blacksmith = true` in `akros.toml`. The two Ubuntu 24.04 labels can end in `;scheduling=flex` only when every workflow trigger is `schedule` or `workflow_dispatch`. Flex jobs can start up to 24 hours late. This applies to direct labels and matrix entries. With Actionlint 1.7.12, list the complete label, including the suffix, under `self-hosted-runner.labels` in `.github/actionlint.yaml`, for example:
 
 ```yaml

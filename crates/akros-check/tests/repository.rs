@@ -497,6 +497,135 @@ jobs:
     }
 }
 
+const CONFIGURATION_CALLER: &str = r#"name: Configuration
+on: push
+permissions: {}
+jobs:
+  configuration:
+    permissions: {contents: read}
+    uses: nicodes/akros/.github/workflows/check-configuration.yml@0123456789abcdef0123456789abcdef01234567
+"#;
+
+#[test]
+fn configuration_workflow_accepts_a_commit_pinned_job_call() {
+    let repo = Repository::new();
+    let path = ".github/workflows/configuration.yml";
+    repo.write(path, CONFIGURATION_CALLER);
+    let findings = repo.findings();
+    assert!(findings.is_empty(), "{findings:#?}");
+
+    repo.write(
+        path,
+        CONFIGURATION_CALLER.replace("on: push", "on: pull_request_target"),
+    );
+    let findings = repo.findings();
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.rule == Rule::PullRequestTarget && finding.path == path),
+        "{findings:#?}"
+    );
+}
+
+#[test]
+fn configuration_workflow_rejects_other_akros_references() {
+    let repo = Repository::new();
+    let path = ".github/workflows/configuration.yml";
+    for changed in [
+        CONFIGURATION_CALLER.replace(".github/workflows/check-configuration.yml", "actions/app"),
+        CONFIGURATION_CALLER.replace("check-configuration.yml", "deploy.yml"),
+        CONFIGURATION_CALLER.replace("0123456789abcdef0123456789abcdef01234567", "main"),
+        CONFIGURATION_CALLER.replace("0123456789abcdef0123456789abcdef01234567", "01234567"),
+        CONFIGURATION_CALLER.replace(
+            "0123456789abcdef0123456789abcdef01234567",
+            "${{ inputs.ref }}",
+        ),
+        CONFIGURATION_CALLER.replace("    uses:", "    steps:\n      - uses:"),
+        format!(
+            "{CONFIGURATION_CALLER}    with:\n      deployment:\n        uses: nicodes/akros/.github/workflows/deploy.yml@0123456789abcdef0123456789abcdef01234567\n"
+        ),
+    ] {
+        repo.write(path, &changed);
+        let findings = repo.findings();
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == Rule::NoReuse && finding.path == path),
+            "{changed}\n{findings:#?}"
+        );
+    }
+
+    let path = ".github/actions/example/action.yml";
+    repo.write(
+        path,
+        r#"name: Example
+description: Synthetic configuration fixture
+runs:
+  using: composite
+  steps:
+    - uses: nicodes/akros/.github/workflows/check-configuration.yml@0123456789abcdef0123456789abcdef01234567
+"#,
+    );
+    let findings = repo.findings();
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.rule == Rule::NoReuse && finding.path == path),
+        "{findings:#?}"
+    );
+}
+
+#[test]
+fn configuration_workflow_requires_read_permissions_even_with_an_exemption() {
+    let repo = Repository::new();
+    let path = ".github/workflows/configuration.yml";
+    repo.write(
+        "akros.toml",
+        format!(
+            "version = 1\nstack = \"rust-cli\"\n[[check.allow]]\nrule = \"C-PERMS\"\npath = \"{path}\"\nreason = \"Permission test fixture.\"\n"
+        ),
+    );
+    for changed in [
+        CONFIGURATION_CALLER.replace("    permissions: {contents: read}\n", ""),
+        CONFIGURATION_CALLER.replace("{contents: read}", "{}"),
+        CONFIGURATION_CALLER.replace("{contents: read}", "read-all"),
+        CONFIGURATION_CALLER.replace("{contents: read}", "write-all"),
+        CONFIGURATION_CALLER.replace("{contents: read}", "{contents: write}"),
+        CONFIGURATION_CALLER.replace("{contents: read}", "{contents: read, actions: write}"),
+    ] {
+        repo.write(path, &changed);
+        let findings = repo.findings();
+        assert!(
+            findings
+                .iter()
+                .any(|finding| { finding.rule == Rule::Permissions && finding.path == path }),
+            "{changed}\n{findings:#?}"
+        );
+    }
+}
+
+#[test]
+fn configuration_workflow_does_not_accept_secrets_from_a_reusable_caller() {
+    let repo = Repository::new();
+    let path = ".github/workflows/configuration.yml";
+    let caller = CONFIGURATION_CALLER.replace("on: push", "on: workflow_call");
+    for extra in [
+        "    secrets: inherit\n",
+        "    secrets:\n      KEY: ${{ secrets.FIXTURE_KEY }}\n",
+        "    with:\n      runner: ${{ secrets.FIXTURE_RUNNER }}\n",
+        "    if: ${{ secrets.FIXTURE_KEY != '' }}\n",
+    ] {
+        repo.write(path, format!("{caller}{extra}"));
+        let findings = repo.findings();
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.rule == Rule::Secrets && finding.path == path),
+            "{extra}\n{findings:#?}"
+        );
+    }
+}
+
 #[test]
 fn r_check_recognizes_exact_delivery_delegation() {
     let repo = Repository::new();
