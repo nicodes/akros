@@ -65,7 +65,7 @@ access() {
 fail() { printf '%s\n' "$1" >&2; exit "$2"; }
 
 target() {
-  local directory metadata error toolchain system='' fallback=target image
+  local directory="${CARGO_TARGET_DIR-target}" detected metadata error toolchain system='' fallback=target image
   if [[ -n "${CARGO_TARGET_DIR+set}" ]]; then fallback=CARGO_TARGET_DIR; fi
   # Ask Cargo first: it honours .cargo/config.toml and CARGO_BUILD_TARGET_DIR.
   error=$(mktemp)
@@ -74,13 +74,12 @@ target() {
       "$fallback" "$(tr '\r\n' '  ' < "$error")"
   elif ! command -v jq >/dev/null; then
     printf '::warning::jq is missing, so cache: cargo-target uses %s\n' "$fallback"
-  elif ! directory=$(jq -er '.target_directory | strings' <<< "$metadata"); then
+  elif detected=$(jq -er '.target_directory | strings | select(length > 0)' <<< "$metadata"); then
+    directory=$detected
+  else
     printf '::warning::cargo metadata has no target_directory, so cache: cargo-target uses %s\n' "$fallback"
   fi
   rm -f -- "$error"
-  if [[ -z "${directory+set}" ]]; then
-    if [[ "$fallback" == CARGO_TARGET_DIR ]]; then directory=$CARGO_TARGET_DIR; else directory=target; fi
-  fi
   case "$directory" in
     '') fail 'cache: cargo-target needs a non-empty CARGO_TARGET_DIR' 65 ;;
     *[$'\n\r']*) fail 'cache: cargo-target needs a one-line target directory' 65 ;;
