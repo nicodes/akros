@@ -140,6 +140,7 @@ pub struct Workflows {
 #[serde(rename_all = "kebab-case")]
 pub enum CiWorkflow {
     GodotAddon,
+    RustCliNative,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
@@ -288,16 +289,17 @@ impl Config {
         if let Some(project) = &self.project {
             project.validate()?;
         }
-        if self.workflows.ci == Some(CiWorkflow::GodotAddon)
-            && !self
-                .recipes
-                .iter()
-                .any(|recipe| recipe.name == "godot-addon")
-        {
-            return Err(Error::new(
-                "akros.toml:workflows.ci",
-                "godot-addon CI requires a version 2 godot-addon recipe",
-            ));
+        if let Some(workflow) = self.workflows.ci {
+            let (profile, recipe) = match workflow {
+                CiWorkflow::GodotAddon => ("godot-addon", "godot-addon"),
+                CiWorkflow::RustCliNative => ("rust-cli-native", "rust-cli"),
+            };
+            if !self.recipes.iter().any(|entry| entry.name == recipe) {
+                return Err(Error::new(
+                    "akros.toml:workflows.ci",
+                    format!("{profile} CI requires a version 2 {recipe} recipe"),
+                ));
+            }
         }
         if self.delivery.is_some() && !self.stack.supports_delivery() {
             return Err(Error::new(
