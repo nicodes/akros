@@ -97,6 +97,7 @@ pub enum DeployWorkflow {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SecurityWorkflow {
     RustCliNative { daily_at_utc: DailyUtcTime },
+    DependencyAdvisory { daily_at_utc: DailyUtcTime },
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -277,16 +278,25 @@ impl Workflows {
                 DeployWorkflow::KomizoPrivateGame(deploy) => deploy.validate(recipes)?,
             }
         }
-        if let Some(SecurityWorkflow::RustCliNative { .. }) = &self.security
-            && (version != 2
-                || !recipes
-                    .iter()
-                    .any(|recipe| recipe.name == "rust-cli" && recipe.path == "."))
-        {
-            return Err(Error::new(
-                "akros.toml:workflows.security",
-                "Generated native Security requires a version 2 rust-cli recipe at .",
-            ));
+        match &self.security {
+            Some(SecurityWorkflow::RustCliNative { .. })
+                if version != 2
+                    || !recipes
+                        .iter()
+                        .any(|recipe| recipe.name == "rust-cli" && recipe.path == ".") =>
+            {
+                return Err(Error::new(
+                    "akros.toml:workflows.security",
+                    "Generated native Security requires a version 2 rust-cli recipe at .",
+                ));
+            }
+            Some(SecurityWorkflow::DependencyAdvisory { .. }) if version != 2 => {
+                return Err(Error::new(
+                    "akros.toml:workflows.security",
+                    "Generated dependency advisory Security requires configuration version 2",
+                ));
+            }
+            _ => {}
         }
         if self.documentation.is_some() && version != 2 {
             return Err(Error::new(
