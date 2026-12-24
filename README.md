@@ -229,6 +229,8 @@ Set `komizo_ref` to the current full provider commit and `deployment_url` to the
 
 For a version 2 configuration with a `rust-cli` recipe, select `ci = "rust-cli-native"` in `[workflows]` to generate the inline native CI workflow. This profile runs the `Test` job and five native jobs for Linux x86-64 and ARM64, macOS x86-64 and ARM64, and Windows x86-64. It uses the repository's existing Mise tasks and Cargo download cache.
 
+Select `ci = "rust-cli-native-six-platform"` for the same workflow with the six-platform matrix. In that matrix, macOS x86-64 runs before macOS ARM64, macOS ARM64 uses `macos-26`, and Windows ARM64 uses `windows-11-arm`.
+
 Compare the rendered CI with your existing jobs and runner requirements before opting in. Use `akros workflow render` to write the workflow and `akros workflow check` to check it. If the existing Mise test tasks run `akros check`, that command checks the generated workflow in the same jobs.
 
 If you render files without `workflow update` and Git converts line endings on checkout, add a rule such as `/.github/workflows/ci.yml text eol=lf` to the repository's root `.gitattributes` for each generated file.
