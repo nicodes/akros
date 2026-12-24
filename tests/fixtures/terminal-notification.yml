@@ -1,0 +1,62 @@
+name: Deploy example
+on:
+  push: {branches: [main]}
+  workflow_dispatch: {inputs: {source: {type: string}}}
+permissions: {}
+jobs:
+  build-test:
+    name: Build and test example
+    if: github.ref == 'refs/heads/main' && (inputs.source == '' || inputs.source == github.sha)
+    runs-on: ubuntu-24.04
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - uses: ./.akros
+      - run: mise run setup
+      - run: mise run build
+      - run: mise run test
+      - id: packet
+        uses: actions/upload-artifact@v7
+        with: {name: example-packet, path: example/}
+    outputs: {packet: '${{ steps.packet.outputs.artifact-id }}'}
+  attest:
+    needs: build-test
+    permissions: {contents: read, id-token: write}
+    uses: nicodes/komizo/.github/workflows/attest-packet-private.yml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    with:
+      komizo-ref: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      packet-artifact-id: ${{ needs.build-test.outputs.packet }}
+  publish:
+    needs: [build-test, attest]
+    permissions: {contents: read, packages: write}
+    uses: nicodes/komizo/.github/workflows/publish-packet.yml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    with:
+      komizo-ref: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      packet-artifact-id: ${{ needs.build-test.outputs.packet }}
+      proof-artifact-id: ${{ needs.attest.outputs.proof-artifact-id }}
+  deploy:
+    needs: publish
+    permissions: {contents: read, id-token: write}
+    uses: nicodes/komizo/.github/workflows/deploy-packet.yml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    with:
+      komizo-ref: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      publication-artifact-id: ${{ needs.publish.outputs.publication-artifact-id }}
+      environment: Production
+  notify:
+    name: Report example delivery
+    needs: [build-test, publish, deploy]
+    if: ${{ !cancelled() && (needs.deploy.result == 'success' || contains(needs.*.result, 'failure')) }}
+    permissions: {contents: read}
+    uses: nicodes/komizo/.github/workflows/notify.yml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    with:
+      komizo-ref: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      validation: ${{ needs.build-test.result }}
+      publication: ${{ needs.publish.result }}
+      deployment: ${{ needs.deploy.result }}
+      revision: ${{ github.sha }}
+      environment: Production
+      deployment-url: https://app.example.invalid/
+      notify-runner: ubuntu-24.04
+    secrets:
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}

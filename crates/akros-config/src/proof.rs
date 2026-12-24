@@ -9,7 +9,7 @@ pub const DEPLOY: &str = ".github/workflows/deploy.yml";
 const DEPLOY_SOURCE_GUARD: &str =
     "github.ref == 'refs/heads/main' && (inputs.source == '' || inputs.source == github.sha)";
 const KOMIZO_WORKFLOWS: &str = "nicodes/komizo/.github/workflows/";
-const NOTIFY: &str = "nicodes/komizo/.github/workflows/notify.yml";
+pub const NOTIFY: &str = "nicodes/komizo/.github/workflows/notify.yml";
 const NOTIFY_CONDITION: &str =
     "!cancelled() && (needs.deploy.result == 'success' || contains(needs.*.result, 'failure'))";
 

@@ -680,7 +680,8 @@ fn check_job(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let owned = owned_workflow(workflow);
-    let delegation = if proof::calls_notification(job) {
+    let notification = proof::calls_notification(job);
+    if notification {
         let uses_line = check.job_line(path, name, "uses");
         if path != proof::DEPLOY {
             check.report_required(
@@ -703,6 +704,8 @@ fn check_job(
                 ),
             );
         }
+    }
+    let delegation = if notification && path != proof::DEPLOY {
         Delegation::TerminalNotification
     } else if owned {
         delivery_delegation(workflow, name, job, triggers)
@@ -863,6 +866,7 @@ fn check_job(
 }
 
 /// Komizo delivery workflows that each app workflow may call, and the events it may run on.
+const DEPLOY_EVENTS: &[&str] = &["push", "workflow_dispatch"];
 const DELIVERY_ROUTES: &[(&str, &[&str], &[&str])] = &[
     (
         "deploy.yml",
@@ -871,7 +875,7 @@ const DELIVERY_ROUTES: &[(&str, &[&str], &[&str])] = &[
             "publish-packet.yml",
             "deploy-packet.yml",
         ],
-        &["push", "workflow_dispatch"],
+        DEPLOY_EVENTS,
     ),
     (
         "preview.yml",
@@ -1357,10 +1361,19 @@ pub(crate) fn komizo_call<'a>(workflow: &str, name: &str, job: &'a Value) -> Kom
             ),
         );
     }
-    let route = DELIVERY_ROUTES
+    if action == proof::NOTIFY && workflow != "deploy.yml" {
+        return invalid(
+            CallFault::Route,
+            "uses",
+            format!("Call the terminal Komizo notification in deploy.yml for job {name}"),
+        );
+    }
+    let events = DELIVERY_ROUTES
         .iter()
-        .find(|(file, providers, _)| *file == workflow && providers.contains(&provider));
-    let Some((_, _, events)) = route else {
+        .find(|(file, providers, _)| *file == workflow && providers.contains(&provider))
+        .map(|(_, _, events)| *events)
+        .or((action == proof::NOTIFY).then_some(DEPLOY_EVENTS));
+    let Some(events) = events else {
         let known: Vec<_> = DELIVERY_ROUTES
             .iter()
             .filter(|(_, providers, _)| providers.contains(&provider))
@@ -1519,7 +1532,11 @@ fn delivery_delegation(
             ),
         );
     }
-    Delegation::Delegates
+    if proof::calls_notification(job) {
+        Delegation::TerminalNotification
+    } else {
+        Delegation::Delegates
+    }
 }
 
 fn delegates_ci(workflow: &str, job: &Value) -> bool {
