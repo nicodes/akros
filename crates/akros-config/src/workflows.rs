@@ -56,6 +56,7 @@ pub enum DocumentationHistory {
 #[serde(rename_all = "kebab-case")]
 pub enum CiWorkflow {
     GodotAddon,
+    GodotAppSourceBound,
     RustCliNative,
     JavascriptPackage,
     #[serde(untagged)]
@@ -380,6 +381,18 @@ impl CiWorkflow {
     fn validate(self, recipes: &[Recipe]) -> Result<(), Error> {
         let (profile, recipe) = match self {
             Self::GodotAddon => ("godot-addon", "godot-addon"),
+            Self::GodotAppSourceBound => {
+                if recipes
+                    .iter()
+                    .any(|entry| entry.name == "godot-app" && entry.path == "app")
+                {
+                    return Ok(());
+                }
+                return Err(Error::new(
+                    "akros.toml:workflows.ci",
+                    "godot-app-source-bound CI requires a version 2 godot-app recipe at app",
+                ));
+            }
             Self::RustCliNative => ("rust-cli-native", "rust-cli"),
             Self::JavascriptPackage => ("javascript-package", "github-actions"),
             Self::Configured(CiOptions::WebsiteCheck(_)) => {

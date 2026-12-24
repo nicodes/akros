@@ -34,6 +34,9 @@ pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
         CiWorkflow::GodotAddon => {
             include_str!("../../../templates/godot-addon/.github/workflows/ci.yml")
         }
+        CiWorkflow::GodotAppSourceBound => {
+            include_str!("../../../templates/godot-app/source-bound/ci.yml")
+        }
         CiWorkflow::RustCliNative => include_str!("../../../templates/rust-cli/native/ci.yml"),
         CiWorkflow::JavascriptPackage => {
             include_str!("../../../templates/javascript-package/.github/workflows/ci.yml")

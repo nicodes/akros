@@ -22,7 +22,8 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     let command = Command::new("akros workflow")
         .about("Manage workflows declared in akros.toml")
         .after_help(
-            "For website CI, set kind = \"website-check\" and context = \"test\" or \"ci\" under [workflows.ci].\n\
+            "For source-bound Godot app CI, set ci = \"godot-app-source-bound\" under [workflows].\n\
+             For website CI, set kind = \"website-check\" and context = \"test\" or \"ci\" under [workflows.ci].\n\
              For Godot add-on Security, set kind = \"godot-addon\", daily_at_utc, timeout_minutes, and preparation under [workflows.security].\n\
              For Preview signal, set preview_signal = \"blacksmith-2vcpu-ubuntu-2404\" or \"ubuntu-24.04\" under [workflows].",
         )
