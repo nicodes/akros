@@ -10,8 +10,8 @@ pub mod sha256;
 mod workflows;
 pub use recipe::Recipe;
 pub use workflows::{
-    AddonRelease, CiWorkflow, MergeWorkflow, ReleaseInitial, ReleaseMode, ReleaseWorkflow,
-    Workflows,
+    AddonRelease, CiWorkflow, DeployWorkflow, MergeWorkflow, PrivateFixtureDeploy, ReleaseInitial,
+    ReleaseMode, ReleaseWorkflow, Workflows,
 };
 
 pub use document::{accepts_dispatch_inputs, parse_toml, parse_yaml, read_toml, read_yaml};
@@ -294,7 +294,8 @@ impl Config {
                 ));
             }
         }
-        self.workflows.validate(self.version, &self.recipes)?;
+        self.workflows
+            .validate(self.version, &self.recipes, self.delivery)?;
         if self.delivery.is_some() && !self.stack.supports_delivery() {
             return Err(Error::new(
                 format!("{CONFIG_PATH}:delivery"),

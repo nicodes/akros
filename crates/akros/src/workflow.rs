@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 
 pub(super) fn run(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     let command = Command::new("akros workflow")
-        .about("Manage CI, merge and release workflows declared in akros.toml")
+        .about("Manage CI, merge, release and deploy workflows declared in akros.toml")
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommand(Command::new("render").about("Write declared workflow files"))

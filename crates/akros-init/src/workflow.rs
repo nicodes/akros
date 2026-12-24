@@ -1,6 +1,8 @@
 use crate::{Change, Result, apply, declared_ci_template, read_existing_bounded};
 use akros_config::{
-    AddonRelease, Config, MergeWorkflow, ReleaseInitial, ReleaseMode, ReleaseWorkflow, proof::CI,
+    AddonRelease, Config, DeployWorkflow, MergeWorkflow, PrivateFixtureDeploy, ReleaseInitial,
+    ReleaseMode, ReleaseWorkflow,
+    proof::{CI, DEPLOY},
 };
 use std::borrow::Cow;
 use std::fmt;
@@ -15,16 +17,18 @@ pub enum Workflow {
     Ci,
     Merge,
     Release,
+    Deploy,
 }
 
 impl Workflow {
-    pub const ALL: [Self; 3] = [Self::Ci, Self::Merge, Self::Release];
+    pub const ALL: [Self; 4] = [Self::Ci, Self::Merge, Self::Release, Self::Deploy];
 
     pub const fn path(self) -> &'static str {
         match self {
             Self::Ci => CI,
             Self::Merge => ".github/workflows/merge.yml",
             Self::Release => ".github/workflows/release.yml",
+            Self::Deploy => DEPLOY,
         }
     }
 
@@ -40,6 +44,11 @@ impl Workflow {
             Self::Release => match config.workflows.release.as_ref()? {
                 ReleaseWorkflow::GodotAddon(release) => Some(Cow::Owned(addon_release(release))),
             },
+            Self::Deploy => match config.workflows.deploy.as_ref()? {
+                DeployWorkflow::KomizoPrivateFixture(deploy) => {
+                    Some(Cow::Owned(private_fixture_deploy(deploy)))
+                }
+            },
         }
     }
 
@@ -54,6 +63,17 @@ impl Workflow {
             Some(_) => None,
         })
     }
+}
+
+fn private_fixture_deploy(deploy: &PrivateFixtureDeploy) -> String {
+    const TEMPLATE: &str = include_str!("../../../templates/delivery/private-fixture.yml");
+    let body = TEMPLATE
+        .replace("@KOMIZO_REF@", &deploy.komizo_ref)
+        .replace("@APPLICATION@", &deploy.application)
+        .replace("@CORE_REF@", &deploy.core_ref)
+        .replace("@CORE_RELEASE@", &deploy.core_release)
+        .replace("@BACKUP_REF@", &deploy.backup_ref);
+    format!("{HEADER}{body}")
 }
 
 #[derive(Debug, PartialEq, Eq)]
