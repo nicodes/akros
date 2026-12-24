@@ -33,6 +33,9 @@ pub fn declared_ci_template(config: &Config) -> Option<&'static str> {
         CiWorkflow::RustCliNative => {
             Some(include_str!("../../../templates/rust-cli/native/ci.yml"))
         }
+        CiWorkflow::JavascriptPackage => Some(include_str!(
+            "../../../templates/javascript-package/.github/workflows/ci.yml"
+        )),
     }
 }
 

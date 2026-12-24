@@ -131,7 +131,7 @@ jobs:
 
 The default runner is `ubuntu-24.04`. An organization caller with existing Blacksmith access can set `with.runner` to `blacksmith-2vcpu-ubuntu-2404`. The job executes the local action from the caller's selected revision. Use GitHub-hosted runners for untrusted pull request code. Select a non-GitHub runner only for revisions trusted to execute on that runner. GitHub reports the caller and called job names together, for example `Configuration / Check Akros configuration`.
 
-### Generated Godot add-on CI
+### Generated CI
 
 For a version 2 configuration with a `godot-addon` recipe, add this table to `akros.toml`.
 
@@ -140,7 +140,9 @@ For a version 2 configuration with a `godot-addon` recipe, add this table to `ak
 ci = "godot-addon"
 ```
 
-The workflow commands use the Akros release pinned in `.akros/action.yml`. Update the pin to a release that supports generated workflows before opting in or in the same commit. Run `akros workflow render`, review the change to `.github/workflows/ci.yml` and commit that file with the declaration. The command can replace an existing CI file. The generated workflow runs the repository's Mise setup, build and test tasks on the existing runner.
+For a JavaScript package with a version 2 `github-actions` recipe, set `ci = "javascript-package"` in the same table. This profile runs a single `Build and test` job on `ubuntu-22.04` with a 10-minute timeout. Its manual dispatch accepts an optional `source` commit and verifies that commit before setup.
+
+The workflow commands use the Akros release pinned in `.akros/action.yml`. Update the pin to a release that supports your CI profile before opting in or in the same commit. Run `akros workflow render`, review the change to `.github/workflows/ci.yml` and commit that file with the declaration. The command can replace an existing CI file. The generated workflow runs the repository's Mise setup, build and test tasks.
 
 Run `akros workflow check` to compare the checked-in file with the template byte for byte. If your CI already runs `akros check`, that check reports drift as `C-WORKFLOW-DRIFT`. Add the declaration only when the template matches the repository's CI contract.
 
