@@ -140,7 +140,7 @@ For a version 2 configuration with a `godot-addon` recipe, add this table to `ak
 ci = "godot-addon"
 ```
 
-Use the same Akros release as the repository's action pin. Run `akros workflow render`, review the change to `.github/workflows/ci.yml` and commit that file with the declaration. The command can replace an existing CI file. The generated workflow runs the repository's Mise setup, build and test tasks on the existing runner.
+The workflow commands use the Akros release pinned in `.akros/action.yml`. Update the pin to a release that supports generated workflows before opting in or in the same commit. Run `akros workflow render`, review the change to `.github/workflows/ci.yml` and commit that file with the declaration. The command can replace an existing CI file. The generated workflow runs the repository's Mise setup, build and test tasks on the existing runner.
 
 Run `akros workflow check` to compare the checked-in file with the template byte for byte. If your CI already runs `akros check`, that check reports drift as `C-WORKFLOW-DRIFT`. Add the declaration only when the template matches the repository's CI contract.
 

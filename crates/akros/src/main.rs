@@ -66,7 +66,9 @@ fn main() -> ExitCode {
         // Runs in the installed binary, so a repository pinned to an older Akros can repair the
         // references that its pinned check rejects.
         [command, rest @ ..] if command == "fix" => return fix::run(rest),
-        [command, rest @ ..] if command == "workflow" => {
+        [command, rest @ ..]
+            if command == "workflow" && rest.iter().any(|a| a == "--help" || a == "-h") =>
+        {
             return enrollment::finish(workflow::run(rest));
         }
         // Looks at many repositories, so the pin of the current one does not matter.
@@ -152,6 +154,9 @@ fn main() -> ExitCode {
         }
         [command, path] if command == "template" => {
             return enrollment::finish(enrollment::template(path));
+        }
+        [command, rest @ ..] if command == "workflow" => {
+            return enrollment::finish(workflow::run(rest));
         }
         [command, rest @ ..] if command == "check" => return check_options(rest),
         _ => {}
