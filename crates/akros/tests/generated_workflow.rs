@@ -42,16 +42,19 @@ fn drift_findings(root: &Path) -> Vec<akros_check::Finding> {
 
 #[test]
 fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_workflows() {
-    let original = format!("delivery = 'komizo'\n{CONFIG}{DECLARATION}merge = 'ci'\n{RELEASE}");
+    let recipes = format!("{CONFIG}[[recipes]]\nname = 'rust-cli'\npath = '.'\n");
+    let original = format!("delivery = 'komizo'\n{recipes}{DECLARATION}merge = 'ci'\n{RELEASE}");
+    let original_config = Config::parse(&original).unwrap();
     let app = fixture(&original);
     let root = app.path();
+    fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
     fs::create_dir(root.join(".akros")).unwrap();
     fs::write(root.join(PIN_PATH), OLD_PIN).unwrap();
-    render(root, &Config::parse(&original).unwrap()).unwrap();
+    render(root, &original_config).unwrap();
     let attributes = root.join(".gitattributes");
     let original_attributes = "*.txt text eol=lf\n/.github/workflows/*.yml text eol=crlf\n";
     fs::write(&attributes, original_attributes).unwrap();
-    let authored = root.join(".github/workflows/security.yml");
+    let authored = root.join(".github/workflows/audit.yml");
     fs::write(&authored, "name: Audit\n").unwrap();
     let edited_ci = String::from_utf8(EXPECTED.to_vec())
         .unwrap()
@@ -60,7 +63,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
     assert_eq!(drift_findings(root).len(), 1);
 
     let declarations = format!(
-        "{DECLARATION}merge = 'ci'\n{RELEASE}validation_timeout = 25\n\n[workflows.deploy]\nkind = 'komizo-private-fixture'\nkomizo_ref = '{}'\napplication = 'example-fixture'\ncore_ref = '{}'\ncore_release = 'v1.0.0'\nbackup_ref = '{}'\n",
+        "{DECLARATION}merge = 'ci'\n{RELEASE}validation_timeout = 25\n\n[workflows.deploy]\nkind = 'komizo-private-fixture'\nkomizo_ref = '{}'\napplication = 'example-fixture'\ncore_ref = '{}'\ncore_release = 'v1.0.0'\nbackup_ref = '{}'\n\n[workflows.security]\nkind = 'rust-cli-native'\ndaily_at_utc = '04:07'\n",
         "a".repeat(40),
         "b".repeat(40),
         "c".repeat(40)
@@ -84,6 +87,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
         CI,
         Workflow::Release.path(),
         Workflow::Deploy.path(),
+        Workflow::Security.path(),
     ];
     assert_eq!(
         update(root, &target, Some(&declarations), false, target_render).unwrap(),
@@ -100,6 +104,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
         original_attributes
     );
     assert!(!root.join(Workflow::Deploy.path()).exists());
+    assert!(!root.join(Workflow::Security.path()).exists());
 
     assert_eq!(
         update(root, &target, Some(&declarations), true, target_render).unwrap(),
@@ -107,8 +112,13 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
     );
     assert_eq!(Pin::load(root).unwrap(), target);
     let source = fs::read_to_string(root.join("akros.toml")).unwrap();
-    assert!(source.starts_with(&format!("delivery = 'komizo'\n{CONFIG}")));
+    let config = Config::parse(&source).unwrap();
+    assert_eq!(config.version, original_config.version);
+    assert_eq!(config.delivery, original_config.delivery);
+    assert_eq!(config.recipes, original_config.recipes);
     assert!(source.contains("validation_timeout = 25"));
+    let security = fs::read_to_string(root.join(Workflow::Security.path())).unwrap();
+    assert!(security.contains("cron: '7 4 * * *'"));
     assert_eq!(fs::read_to_string(authored).unwrap(), "name: Audit\n");
     assert!(drift_findings(root).is_empty());
     let mut expected_attributes = original_attributes.to_owned();
@@ -163,7 +173,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
         );
     }
     assert_eq!(
-        fs::read(checkout.path().join(".github/workflows/security.yml")).unwrap(),
+        fs::read(checkout.path().join(".github/workflows/audit.yml")).unwrap(),
         b"name: Audit\r\n"
     );
 }

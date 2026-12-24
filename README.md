@@ -206,6 +206,20 @@ Compare the rendered CI with your existing jobs and runner requirements before o
 
 If you render files without `workflow update` and Git converts line endings on checkout, add a rule such as `/.github/workflows/ci.yml text eol=lf` to the repository's root `.gitattributes` for each generated file.
 
+### Generated native scheduled Security
+
+For a version 2 configuration with a root `rust-cli` recipe, add this table to manage `.github/workflows/security.yml`.
+
+```toml
+[workflows.security]
+kind = "rust-cli-native"
+daily_at_utc = "04:07"
+```
+
+Use a daily UTC time in `HH:MM` format. The workflow keeps the input-free manual dispatch and the audit job on `main`. It runs the repository's Mise setup and security tasks. If the job fails, it comments on an open issue titled `Security checks failed` or creates an issue with that title.
+
+Compare the generated workflow with your current schedule, runner, audit steps and issue permissions before committing the declaration. If your checkout converts line endings, add `/.github/workflows/security.yml text eol=lf` to `.gitattributes`.
+
 ### Native Rust toolchain setup
 
 In a native Rust job, pass one target triple as `native-rust-target` to `./.akros`. Declare the input with an empty default in `.akros/action.yml` and forward it as `native-rust-target: ${{ inputs.native-rust-target }}` to the pinned `actions/app` action. Use an Akros pin that supports the input.

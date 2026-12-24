@@ -1,7 +1,7 @@
 use crate::{Change, Result, apply, declared_ci_template, read_existing_bounded};
 use akros_config::{
     AddonRelease, Config, DeployWorkflow, MergeWorkflow, PrivateFixtureDeploy, ReleaseInitial,
-    ReleaseMode, ReleaseWorkflow,
+    ReleaseMode, ReleaseWorkflow, SecurityWorkflow,
     proof::{CI, DEPLOY},
 };
 use std::borrow::Cow;
@@ -21,10 +21,17 @@ pub enum Workflow {
     Merge,
     Release,
     Deploy,
+    Security,
 }
 
 impl Workflow {
-    pub const ALL: [Self; 4] = [Self::Ci, Self::Merge, Self::Release, Self::Deploy];
+    pub const ALL: [Self; 5] = [
+        Self::Ci,
+        Self::Merge,
+        Self::Release,
+        Self::Deploy,
+        Self::Security,
+    ];
 
     pub const fn path(self) -> &'static str {
         match self {
@@ -32,6 +39,7 @@ impl Workflow {
             Self::Merge => ".github/workflows/merge.yml",
             Self::Release => ".github/workflows/release.yml",
             Self::Deploy => DEPLOY,
+            Self::Security => ".github/workflows/security.yml",
         }
     }
 
@@ -50,6 +58,13 @@ impl Workflow {
             Self::Deploy => match config.workflows.deploy.as_ref()? {
                 DeployWorkflow::KomizoPrivateFixture(deploy) => {
                     Cow::Owned(private_fixture_deploy(deploy))
+                }
+            },
+            Self::Security => match config.workflows.security.as_ref()? {
+                SecurityWorkflow::RustCliNative { daily_at_utc } => {
+                    let body = include_str!("../../../templates/rust-cli/native/security.yml")
+                        .replace("@CRON@", &daily_at_utc.cron());
+                    Cow::Owned(format!("{HEADER}{body}"))
                 }
             },
         };

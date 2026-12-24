@@ -34,6 +34,7 @@ pub fn update(
             Workflow::Merge => "merge",
             Workflow::Release => "release",
             Workflow::Deploy => "deploy",
+            Workflow::Security => "security",
         };
         if declarations.contains_key(key) {
             let path = workflow.path();
