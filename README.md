@@ -131,6 +131,19 @@ jobs:
 
 The default runner is `ubuntu-24.04`. An organization caller with existing Blacksmith access can set `with.runner` to `blacksmith-2vcpu-ubuntu-2404`. The job executes the local action from the caller's selected revision. Use GitHub-hosted runners for untrusted pull request code. Select a non-GitHub runner only for revisions trusted to execute on that runner. GitHub reports the caller and called job names together, for example `Configuration / Check Akros configuration`.
 
+### Native Rust toolchain setup
+
+In a native Rust job, pass one target triple as `native-rust-target` to `./.akros`. Declare the input with an empty default in `.akros/action.yml` and forward it as `native-rust-target: ${{ inputs.native-rust-target }}` to the pinned `actions/app` action. Use an Akros pin that supports the input.
+
+```yaml
+- uses: ./.akros
+  with:
+    cache: cargo
+    native-rust-target: ${{ matrix.target }}
+```
+
+In setup mode, Akros installs `musl-tools` on Linux and adds the requested Rust target on the existing runner after app setup. Omit `native-rust-target` to skip that step. Keep the build and test commands in the native job.
+
 ### Project identity
 
 Identify one project and component per checkout with an optional section in `akros.toml`. Multiple components can share the same project name.

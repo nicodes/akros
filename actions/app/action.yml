@@ -12,6 +12,9 @@ inputs:
       in its other pull request, merge queue and dispatch runs. GitHub's cache scopes and the job's
       cache-mode decide what a job may write.
     default: ""
+  native-rust-target:
+    description: Rust target to install in setup mode. Omit to leave native tools alone.
+    default: ""
   subject-path:
     description: Files to attest in attest mode
     default: ""
@@ -117,6 +120,12 @@ runs:
         path: ${{ steps.target.outputs.path }}
         key: akros-ci-cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.target.outputs.image }}-${{ steps.target.outputs.toolchain }}-${{ hashFiles('mise.lock', '**/Cargo.lock') }}
         restore-keys: akros-ci-cargo-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.target.outputs.image }}-${{ steps.target.outputs.toolchain }}-
+    - name: Prepare native Rust toolchain
+      if: inputs.task == 'setup' && inputs.native-rust-target != ''
+      shell: bash
+      env:
+        AKROS_RUST_TARGET: ${{ inputs.native-rust-target }}
+      run: bash "$GITHUB_ACTION_PATH/native-rust.sh" "$AKROS_RUST_TARGET"
     - name: Attest the caller's assets
       if: inputs.task == 'attest'
       uses: actions/attest@v4
