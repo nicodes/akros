@@ -1,4 +1,4 @@
-use akros_config::{CiWorkflow, Config, Rule, proof::CI};
+use akros_config::{CiWorkflow, Config, PIN_PATH, Pin, ReleaseTag, Rule, proof::CI};
 use akros_init::workflow::{self, Workflow};
 use serde_json::{Value, json};
 use std::fs;
@@ -7,6 +7,7 @@ use std::process::Command;
 
 const CONFIG: &str = "version = 2\n[[recipes]]\nname = 'rust-cli'\npath = '.'\n";
 const DECLARATION: &str = "[workflows]\nci = 'rust-cli-native'\n";
+const SIX_PLATFORM: &str = "[workflows]\nci = 'rust-cli-native-six-platform'\n";
 
 fn config() -> Config {
     Config::parse(&format!("{CONFIG}{DECLARATION}")).unwrap()
@@ -88,6 +89,86 @@ fn native_ci_uses_the_existing_five_platform_contract() {
     );
 }
 
+#[test]
+fn six_platform_ci_changes_only_the_native_matrix() {
+    let five = Workflow::Ci.template(&config()).unwrap();
+    assert_eq!(
+        five,
+        include_str!("../../../templates/rust-cli/native/ci.yml").replace("\r\n", "\n")
+    );
+    let old: Value = serde_saphyr::from_str(&five).unwrap();
+    let config = Config::parse(&format!("{CONFIG}{SIX_PLATFORM}")).unwrap();
+    assert_eq!(
+        config.workflows.ci,
+        Some(CiWorkflow::RustCliNativeSixPlatform)
+    );
+    let source = Workflow::Ci.template(&config).unwrap();
+    let mut six: Value = serde_saphyr::from_str(&source).unwrap();
+    let matrix = &mut six["jobs"]["native"]["strategy"]["matrix"]["include"];
+    assert_eq!(
+        *matrix,
+        json!([
+            {"target": "x86_64-unknown-linux-musl", "runner": "ubuntu-24.04", "platform": "Linux", "arch": "x86_64", "timeout_minutes": 55},
+            {"target": "aarch64-unknown-linux-musl", "runner": "ubuntu-24.04-arm", "platform": "Linux", "arch": "arm64", "timeout_minutes": 25},
+            {"target": "x86_64-apple-darwin", "runner": "macos-15-intel", "platform": "Darwin", "arch": "x86_64", "timeout_minutes": 25},
+            {"target": "aarch64-apple-darwin", "runner": "macos-26", "platform": "Darwin", "arch": "arm64", "timeout_minutes": 25},
+            {"target": "x86_64-pc-windows-msvc", "runner": "windows-2025", "platform": "Windows", "arch": "x86_64", "timeout_minutes": 25},
+            {"target": "aarch64-pc-windows-msvc", "runner": "windows-11-arm", "platform": "Windows", "arch": "arm64", "timeout_minutes": 25},
+        ])
+    );
+    *matrix = old["jobs"]["native"]["strategy"]["matrix"]["include"].clone();
+    assert_eq!(six, old);
+}
+
+#[test]
+fn six_platform_ci_uses_the_shared_updater_and_drift_check() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    fs::write(root.join("akros.toml"), format!("{CONFIG}{DECLARATION}")).unwrap();
+    fs::create_dir(root.join(".akros")).unwrap();
+    fs::write(
+        root.join(PIN_PATH),
+        "name: Fixture setup\nruns:\n  using: composite\n  steps:\n    - uses: nicodes/akros/actions/app@1111111111111111111111111111111111111111 # v1.0.0\n",
+    )
+    .unwrap();
+    assert!(workflow::render_ci(root, &config()).unwrap());
+    let path = root.join(CI);
+    let original = fs::read_to_string(&path).unwrap();
+    let config = Config::parse(&format!("{CONFIG}{SIX_PLATFORM}")).unwrap();
+    assert_eq!(
+        workflow::check_ci(root, &config).unwrap(),
+        Some(workflow::Drift::Edited)
+    );
+
+    let target = Pin::from_release(&"2".repeat(40), ReleaseTag::parse("v1.1.0").unwrap()).unwrap();
+    let render = |staged: &Path| {
+        let config = Config::parse(&fs::read_to_string(staged.join("akros.toml"))?)?;
+        workflow::render(staged, &config)?;
+        Ok(())
+    };
+    let paths = ["akros.toml", PIN_PATH, ".gitattributes", CI];
+    assert_eq!(
+        workflow::update(root, &target, Some(SIX_PLATFORM), false, render).unwrap(),
+        paths
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(
+        workflow::update(root, &target, Some(SIX_PLATFORM), true, render).unwrap(),
+        paths
+    );
+    assert_eq!(Pin::load(root).unwrap(), target);
+    assert_eq!(workflow::check_ci(root, &config).unwrap(), None);
+    assert!(
+        workflow::update(root, &target, Some(SIX_PLATFORM), true, render)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".gitattributes")).unwrap(),
+        "/.github/workflows/ci.yml text eol=lf\n"
+    );
+}
+
 fn has_workflow_drift(root: &Path) -> bool {
     akros_check::check(root)
         .unwrap()
@@ -149,15 +230,15 @@ fn native_ci_renders_deterministically_and_reports_drift() {
 
 #[test]
 fn native_ci_refuses_a_different_recipe_or_a_nonregular_destination() {
-    let legacy = format!("version = 1\nstack = 'rust-cli'\n{DECLARATION}");
-    let wrong_recipe = format!(
-        "{}{DECLARATION}",
-        CONFIG.replace("rust-cli", "rust-package")
-    );
-    for authored in [legacy, wrong_recipe] {
-        let error = Config::parse(&authored).unwrap_err();
-        assert!(error.to_string().contains("workflows.ci"));
-        assert!(error.to_string().contains("version 2 rust-cli recipe"));
+    for declaration in [DECLARATION, SIX_PLATFORM] {
+        for base in [
+            "version = 1\nstack = 'rust-cli'\n".to_owned(),
+            CONFIG.replace("rust-cli", "rust-package"),
+        ] {
+            let error = Config::parse(&format!("{base}{declaration}")).unwrap_err();
+            assert!(error.to_string().contains("workflows.ci"));
+            assert!(error.to_string().contains("version 2 rust-cli recipe"));
+        }
     }
     let fixture = tempfile::tempdir().unwrap();
     let ci = fixture.path().join(CI);

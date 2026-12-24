@@ -1,0 +1,31 @@
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            platform: Linux
+            arch: x86_64
+            timeout_minutes: 55
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            platform: Linux
+            arch: arm64
+            timeout_minutes: 25
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            platform: Darwin
+            arch: x86_64
+            timeout_minutes: 25
+          - target: aarch64-apple-darwin
+            runner: macos-26
+            platform: Darwin
+            arch: arm64
+            timeout_minutes: 25
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            platform: Windows
+            arch: x86_64
+            timeout_minutes: 25
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+            platform: Windows
+            arch: arm64
+            timeout_minutes: 25
