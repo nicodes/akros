@@ -90,6 +90,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
           version=$("$binary" version)
           [[ "$version" == "akros $AKROS_RELEASE_TAG ($AKROS_BUILD_SHA)" ]]
+          bash scripts/check_generated_workflow.sh "$(realpath "$binary")"
           if [[ "$RUNNER_OS" == Linux ]]; then
             programs=$(readelf --program-headers "$binary")
             [[ "$programs" != *INTERP* ]]

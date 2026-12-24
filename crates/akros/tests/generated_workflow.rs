@@ -184,7 +184,7 @@ fn merge_and_release_are_independent_and_report_drift_at_their_own_paths() {
                 .unwrap()
                 .split_once('\n')
                 .unwrap();
-            assert_eq!(content, template);
+            assert_eq!(content, template.replace("\r\n", "\n"));
         }
         assert!(render(root, &config).unwrap().is_empty());
         assert!(drift_findings(root).is_empty());
