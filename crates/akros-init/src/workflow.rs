@@ -1,8 +1,9 @@
 use crate::{Change, Result, apply, declared_ci_template, read_existing_bounded};
 use akros_config::{
-    AddonRelease, Config, DeployWorkflow, DocumentationHistory, MaintenanceToolsSchedule,
-    MaintenanceWorkflow, MergeWorkflow, NativeCliRelease, PrivateFixtureDeploy, PrivateGameDeploy,
-    ReleaseInitial, ReleaseMode, ReleaseWorkflow, SecurityWorkflow,
+    AddonRelease, Config, DeployWorkflow, DocumentationHistory, GodotSecurityPreparation,
+    MaintenanceToolsSchedule, MaintenanceWorkflow, MergeWorkflow, NativeCliRelease,
+    PrivateFixtureDeploy, PrivateGameDeploy, ReleaseInitial, ReleaseMode, ReleaseWorkflow,
+    SecurityWorkflow,
     proof::{CI, DEPLOY},
 };
 use std::borrow::Cow;
@@ -66,20 +67,7 @@ impl Workflow {
                     Cow::Owned(private_game_deploy(deploy))
                 }
             },
-            Self::Security => {
-                let (template, daily_at_utc) = match config.workflows.security.as_ref()? {
-                    SecurityWorkflow::RustCliNative { daily_at_utc } => (
-                        include_str!("../../../templates/rust-cli/native/security.yml"),
-                        daily_at_utc,
-                    ),
-                    SecurityWorkflow::DependencyAdvisory { daily_at_utc } => (
-                        include_str!("../../../templates/security-advisory.yml"),
-                        daily_at_utc,
-                    ),
-                };
-                let body = template.replace("@CRON@", &daily_at_utc.cron());
-                Cow::Owned(format!("{HEADER}{body}"))
-            }
+            Self::Security => Cow::Owned(security_workflow(config.workflows.security.as_ref()?)),
             Self::Documentation => {
                 let depth = match config.workflows.documentation?.history {
                     DocumentationHistory::PrivacyAware => {
@@ -117,6 +105,37 @@ fn canonical_workflow(rendered: Cow<'_, str>) -> Cow<'_, str> {
     } else {
         rendered
     }
+}
+
+fn security_workflow(profile: &SecurityWorkflow) -> String {
+    let (template, daily_at_utc) = match profile {
+        SecurityWorkflow::RustCliNative { daily_at_utc } => (
+            Cow::Borrowed(include_str!(
+                "../../../templates/rust-cli/native/security.yml"
+            )),
+            daily_at_utc,
+        ),
+        SecurityWorkflow::DependencyAdvisory { daily_at_utc } => (
+            Cow::Borrowed(include_str!("../../../templates/security-advisory.yml")),
+            daily_at_utc,
+        ),
+        SecurityWorkflow::GodotAddon {
+            daily_at_utc,
+            timeout_minutes,
+            preparation,
+        } => {
+            let command = match preparation {
+                GodotSecurityPreparation::MiseLocked => "mise install --locked",
+                GodotSecurityPreparation::NpmCi => "npm ci --no-fund --no-audit",
+            };
+            let template = include_str!("../../../templates/godot-addon/security.yml")
+                .replace("@TIMEOUT_MINUTES@", &timeout_minutes.to_string())
+                .replace("@PREPARATION@", command);
+            (Cow::Owned(template), daily_at_utc)
+        }
+    };
+    let body = template.replace("@CRON@", &daily_at_utc.cron());
+    format!("{HEADER}{body}")
 }
 
 fn maintenance_workflow(profile: MaintenanceWorkflow) -> String {

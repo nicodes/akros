@@ -111,8 +111,24 @@ pub enum DeployWorkflow {
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SecurityWorkflow {
-    RustCliNative { daily_at_utc: DailyUtcTime },
-    DependencyAdvisory { daily_at_utc: DailyUtcTime },
+    RustCliNative {
+        daily_at_utc: DailyUtcTime,
+    },
+    DependencyAdvisory {
+        daily_at_utc: DailyUtcTime,
+    },
+    GodotAddon {
+        daily_at_utc: DailyUtcTime,
+        timeout_minutes: u16,
+        preparation: GodotSecurityPreparation,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum GodotSecurityPreparation {
+    MiseLocked,
+    NpmCi,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -310,6 +326,22 @@ impl Workflows {
                     "akros.toml:workflows.security",
                     "Generated dependency advisory Security requires configuration version 2",
                 ));
+            }
+            Some(SecurityWorkflow::GodotAddon {
+                timeout_minutes, ..
+            }) => {
+                if version != 2 || !recipes.iter().any(|recipe| recipe.name == "godot-addon") {
+                    return Err(Error::new(
+                        "akros.toml:workflows.security",
+                        "Generated Godot add-on Security requires a version 2 godot-addon recipe",
+                    ));
+                }
+                if !(1..=180).contains(timeout_minutes) {
+                    return Err(Error::new(
+                        "akros.toml:workflows.security.timeout_minutes",
+                        "Expected a timeout from 1 to 180 minutes",
+                    ));
+                }
             }
             _ => {}
         }

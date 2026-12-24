@@ -245,6 +245,18 @@ Use a daily UTC time in `HH:MM` format. The workflow keeps the input-free manual
 
 For a read-only advisory job in a version 2 configuration, use `kind = "dependency-advisory"` in the same table. The `Dependency advisories` job runs `mise run test:security` on `main` with `MISE_LOCKED=true`, `contents: read` and a 20-minute timeout. Keep the task in the repository.
 
+For a version 2 configuration with a `godot-addon` recipe, declare the existing daily audit as follows.
+
+```toml
+[workflows.security]
+kind = "godot-addon"
+daily_at_utc = "04:17"
+timeout_minutes = 60
+preparation = "mise-locked"
+```
+
+Set `timeout_minutes` to the existing job timeout, from 1 to 180 minutes. Use `mise-locked` for `mise install --locked` or `npm-ci` for `npm ci --no-fund --no-audit`. The audit runs the repository's `mise run test:security` task on `main` and uses the same issue title as the native audit.
+
 Compare the generated workflow with your current schedule, runner, audit steps and issue permissions before committing the declaration. If your checkout converts line endings, add `/.github/workflows/security.yml text eol=lf` to `.gitattributes`.
 
 ### Generated Maintenance reporting
