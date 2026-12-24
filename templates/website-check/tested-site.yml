@@ -1,0 +1,7 @@
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tested-site-${{ github.sha }}
+          path: .artifacts/dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7

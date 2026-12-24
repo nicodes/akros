@@ -37,7 +37,7 @@ impl Workflow {
 
     pub fn template(self, config: &Config) -> Option<Cow<'static, str>> {
         let rendered = match self {
-            Self::Ci => Cow::Borrowed(declared_ci_template(config)?),
+            Self::Ci => declared_ci_template(config)?,
             Self::Merge => match config.workflows.merge? {
                 MergeWorkflow::Ci => Cow::Owned(format!(
                     "{HEADER}{}",

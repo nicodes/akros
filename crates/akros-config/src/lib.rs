@@ -10,8 +10,9 @@ pub mod sha256;
 mod workflows;
 pub use recipe::Recipe;
 pub use workflows::{
-    AddonRelease, CiWorkflow, DeployWorkflow, MergeWorkflow, PrivateFixtureDeploy, ReleaseInitial,
-    ReleaseMode, ReleaseWorkflow, Workflows,
+    AddonRelease, CiOptions, CiWorkflow, DeployWorkflow, MergeWorkflow, PrivateFixtureDeploy,
+    ReleaseInitial, ReleaseMode, ReleaseWorkflow, WebsiteArtifact, WebsiteCheck, WebsiteContext,
+    Workflows,
 };
 
 pub use document::{accepts_dispatch_inputs, parse_toml, parse_yaml, read_toml, read_yaml};
@@ -280,19 +281,6 @@ impl Config {
     fn validate(&self) -> Result<(), Error> {
         if let Some(project) = &self.project {
             project.validate()?;
-        }
-        if let Some(workflow) = self.workflows.ci {
-            let (profile, recipe) = match workflow {
-                CiWorkflow::GodotAddon => ("godot-addon", "godot-addon"),
-                CiWorkflow::RustCliNative => ("rust-cli-native", "rust-cli"),
-                CiWorkflow::JavascriptPackage => ("javascript-package", "github-actions"),
-            };
-            if !self.recipes.iter().any(|entry| entry.name == recipe) {
-                return Err(Error::new(
-                    "akros.toml:workflows.ci",
-                    format!("{profile} CI requires a version 2 {recipe} recipe"),
-                ));
-            }
         }
         self.workflows
             .validate(self.version, &self.recipes, self.delivery)?;

@@ -21,6 +21,9 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     };
     let command = Command::new("akros workflow")
         .about("Manage workflows declared in akros.toml")
+        .after_help(
+            "For website CI, set kind = \"website-check\" and context = \"test\" or \"ci\" under [workflows.ci].",
+        )
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommand(local_command("render", "Write declared workflow files"))
