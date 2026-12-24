@@ -1,0 +1,76 @@
+name: Intel target cache probe
+on:
+  pull_request:
+    types: [opened]
+    paths: [.github/workflows/intel-target-cache-probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    if: github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'probe/intel-target-cache-339'
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    env:
+      MISE_LOCKED: 'true'
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.artifacts/rust-target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: nicodes/komizo
+          ref: 8a80bf782d85b6540bd74e814ecd7acd61296d9e
+          persist-credentials: false
+      - name: Prepare locked app tools
+        uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78
+        with:
+          version: '2026.9.12'
+          cache: false
+          cache_save: false
+        env:
+          MISE_AUTO_INSTALL: 'false'
+          MISE_EXEC_AUTO_INSTALL: 'false'
+          MISE_TASK_RUN_AUTO_INSTALL: 'false'
+      - name: Compare target selection
+        shell: bash
+        env:
+          BASH_ENV: ''
+        run: |
+          probe=$(mktemp -d "$RUNNER_TEMP/target-cache-probe.XXXXXX")
+          trap 'rm -rf -- "$probe"' EXIT
+          download() {
+            local label=$1 source=$2 digest=$3
+            curl -fsSL --retry 2 "https://raw.githubusercontent.com/nicodes/akros/$source/actions/app/caches.sh" -o "$probe/$label.sh"
+            printf '%s  %s\n' "$digest" "$probe/$label.sh" | shasum -a 256 -c
+          }
+          download original ea80901ed42ec953fe79ab3454edfb3912166c2d a9c0575d8010af86e8af90f88ebd73f25c020f6e0a47cbb2ac1c456f3df0fa04
+          download patched 67be375d37e1a86acc1cc57f948a34f5495d5572 987b67a54233994ee642fc228c4ac41450bac32703a8cb2f50f95fb3fc2996a4
+          test "$(git rev-parse HEAD)" = 8a80bf782d85b6540bd74e814ecd7acd61296d9e
+          git rev-parse HEAD
+          uname -m
+          printf 'Outer Bash %s at %s\n' "$BASH_VERSION" "$BASH"
+          type -a bash cargo rustc || true
+          bash -c 'printf "Inner Bash %s at %s\n" "$BASH_VERSION" "$BASH"'
+          printf 'CARGO_TARGET_DIR=%s\nRUSTUP_TOOLCHAIN=%s\n' "$CARGO_TARGET_DIR" "${RUSTUP_TOOLCHAIN:-}"
+          for label in original patched; do
+            printf '::group::%s target selection\n' "$label"
+            status=0
+            : > "$probe/$label.output"
+            : > "$probe/$label.env"
+            GITHUB_OUTPUT="$probe/$label.output" GITHUB_ENV="$probe/$label.env" \
+              bash -x "$probe/$label.sh" target > "$probe/$label.stdout" 2> "$probe/$label.trace" || status=$?
+            printf 'target_exit=%s\n' "$status"
+            if grep -Eq '^[+]+ rustc -vV$' "$probe/$label.trace"; then
+              printf 'reached_rustc=yes\n'
+            else
+              printf 'reached_rustc=no\n'
+            fi
+            cat "$probe/$label.stdout" "$probe/$label.output"
+            sed -n '/^cache: /p' "$probe/$label.trace"
+            printf '::endgroup::\n'
+          done
+          for command in cargo rustc rustup mise jq; do
+            status=0
+            "$command" --version || status=$?
+            printf '%s_version_exit=%s\n' "$command" "$status"
+          done
