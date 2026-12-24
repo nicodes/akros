@@ -142,6 +142,8 @@ ci = "godot-addon"
 
 For a JavaScript package with a version 2 `github-actions` recipe, set `ci = "javascript-package"` in the same table. This profile runs a single `Build and test` job on `ubuntu-22.04` with a 10-minute timeout. Its manual dispatch accepts an optional `source` commit and verifies that commit before setup.
 
+For an existing source-bound Godot CI workflow, set `ci = "godot-app-source-bound"` in the same table. Use a version 2 `godot-app` recipe at `app` and `blacksmith = true` under `[check]`. The `Build and test` job runs on `blacksmith-4vcpu-ubuntu-2404` for ready pull requests, merge queue checks, and manual dispatch. When dispatch supplies `source`, the job checks the exact checkout before setup. Keep the caller's `mise run setup`, `mise run build`, and `mise run test` tasks and its existing browser and security report paths.
+
 For a version 2 website with a root `github-actions` or `typescript-website` recipe, select the existing check context.
 
 ```toml
