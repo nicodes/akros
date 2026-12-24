@@ -30,6 +30,9 @@ pub fn declared_ci_template(config: &Config) -> Option<&'static str> {
         CiWorkflow::GodotAddon => Some(include_str!(
             "../../../templates/godot-addon/.github/workflows/ci.yml"
         )),
+        CiWorkflow::RustCliNative => {
+            Some(include_str!("../../../templates/rust-cli/native/ci.yml"))
+        }
     }
 }
 
