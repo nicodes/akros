@@ -1,0 +1,5 @@
+paths:
+  .github/workflows/check-configuration.yml:
+    ignore:
+      # Actionlint 1.7.12 predates GitHub's job cache-mode field.
+      - '^unexpected key "cache-mode" for "job" section\.'

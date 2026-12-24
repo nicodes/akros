@@ -106,6 +106,31 @@ While the robot is paused, its output and job summary give the reason. If CI or 
 
 Run `akros merge status --owner <owner>` to list what needs somebody in all repositories of an owner. Repeat `--owner` for more owners. It lists each workflow whose newest scheduled run failed, or that failed two or more of its last seven scheduled runs in the past 7 days. The line shows how many of these runs failed. For repositories with `akros.toml` and `merge.yml`, it also lists robots without a scheduled run in the past 48 hours and Dependabot pull requests older than 7 days. It works in any directory, changes nothing and needs a little more than one GitHub request for each repository with workflows, so about 90 repositories take some minutes. A robot on an Akros version that cannot report a long pause shows up only through its old pull requests. Use `--format json` for programs. The exit status is 1 if something needs attention or a request failed; a failed request always prints an error.
 
+### Reusable configuration check
+
+Add a separate configuration check to a GitHub Actions caller. The reusable job checks the caller event's revision and runs `akros check` with GitHub annotations. It uses `contents: read` and needs no secrets, app tool installation or Actions caches. Keep the caller's existing required build and test jobs.
+
+Replace `<WORKFLOW_SHA>` with the full commit SHA that contains the reusable workflow. The caller's checked-out `./.akros` action installs its pinned executable. Use an Akros release that accepts this SHA-pinned workflow call under `C-NOREUSE`.
+
+```yaml
+name: configuration
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  configuration:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Configuration' || 'Configuration' }}
+    if: github.event.pull_request.draft != true
+    permissions:
+      contents: read
+    uses: nicodes/akros/.github/workflows/check-configuration.yml@<WORKFLOW_SHA>
+```
+
+The default runner is `ubuntu-24.04`. An organization caller with existing Blacksmith access can set `with.runner` to `blacksmith-2vcpu-ubuntu-2404`. The job executes the local action from the caller's selected revision. Use GitHub-hosted runners for untrusted pull request code. Select a non-GitHub runner only for revisions trusted to execute on that runner. GitHub reports the caller and called job names together, for example `Configuration / Check Akros configuration`.
+
 ### Project identity
 
 Identify one project and component per checkout with an optional section in `akros.toml`. Multiple components can share the same project name.
