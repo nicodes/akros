@@ -1,7 +1,8 @@
 use crate::{Change, Result, apply, declared_ci_template, read_existing_bounded};
 use akros_config::{
-    AddonRelease, Config, DeployWorkflow, MergeWorkflow, NativeCliRelease, PrivateFixtureDeploy,
-    PrivateGameDeploy, ReleaseInitial, ReleaseMode, ReleaseWorkflow, SecurityWorkflow,
+    AddonRelease, Config, DeployWorkflow, DocumentationHistory, MergeWorkflow, NativeCliRelease,
+    PrivateFixtureDeploy, PrivateGameDeploy, ReleaseInitial, ReleaseMode, ReleaseWorkflow,
+    SecurityWorkflow,
     proof::{CI, DEPLOY},
 };
 use std::borrow::Cow;
@@ -22,15 +23,17 @@ pub enum Workflow {
     Release,
     Deploy,
     Security,
+    Documentation,
 }
 
 impl Workflow {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Ci,
         Self::Merge,
         Self::Release,
         Self::Deploy,
         Self::Security,
+        Self::Documentation,
     ];
 
     pub const fn path(self) -> &'static str {
@@ -40,6 +43,7 @@ impl Workflow {
             Self::Release => ".github/workflows/release.yml",
             Self::Deploy => DEPLOY,
             Self::Security => ".github/workflows/security.yml",
+            Self::Documentation => ".github/workflows/documentation-policy.yml",
         }
     }
 
@@ -66,6 +70,17 @@ impl Workflow {
                     Cow::Owned(format!("{HEADER}{body}"))
                 }
             },
+            Self::Documentation => {
+                let depth = match config.workflows.documentation?.history {
+                    DocumentationHistory::PrivacyAware => {
+                        "${{ github.event.repository.private && 1 || 0 }}"
+                    }
+                    DocumentationHistory::Full => "0",
+                };
+                let body = include_str!("../../../templates/documentation-policy.yml")
+                    .replace("@FETCH_DEPTH@", depth);
+                Cow::Owned(format!("{HEADER}{body}"))
+            }
         };
         Some(canonical_workflow(rendered))
     }

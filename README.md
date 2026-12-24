@@ -245,6 +245,17 @@ Use a daily UTC time in `HH:MM` format. The workflow keeps the input-free manual
 
 Compare the generated workflow with your current schedule, runner, audit steps and issue permissions before committing the declaration. If your checkout converts line endings, add `/.github/workflows/security.yml text eol=lf` to `.gitattributes`.
 
+### Generated Documentation policy
+
+In a version 2 configuration, add this table to manage `.github/workflows/documentation-policy.yml` for the existing `Documentation policy` check.
+
+```toml
+[workflows.documentation]
+history = "privacy-aware"
+```
+
+The default `history = "privacy-aware"` uses a shallow checkout for private repositories and a full checkout for public repositories. Use `history = "full"` if the documentation policy requires complete history even for a private repository. The single job runs the caller's existing `python3 .github/scripts/check-documentation.py` command on `ubuntu-24.04` with read-only contents access. Keep the repository's existing script and source policy. Check the generated workflow against the existing required check before adoption.
+
 ### Native Rust toolchain setup
 
 In a native Rust job, pass one target triple as `native-rust-target` to `./.akros`. Declare the input with an empty default in `.akros/action.yml` and forward it as `native-rust-target: ${{ inputs.native-rust-target }}` to the pinned `actions/app` action. Use an Akros pin that supports the input.

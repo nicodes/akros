@@ -10,6 +10,22 @@ pub struct Workflows {
     pub release: Option<ReleaseWorkflow>,
     pub deploy: Option<DeployWorkflow>,
     pub security: Option<SecurityWorkflow>,
+    pub documentation: Option<DocumentationWorkflow>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DocumentationWorkflow {
+    #[serde(default)]
+    pub history: DocumentationHistory,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DocumentationHistory {
+    #[default]
+    PrivacyAware,
+    Full,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -270,6 +286,12 @@ impl Workflows {
             return Err(Error::new(
                 "akros.toml:workflows.security",
                 "Generated native Security requires a version 2 rust-cli recipe at .",
+            ));
+        }
+        if self.documentation.is_some() && version != 2 {
+            return Err(Error::new(
+                "akros.toml:workflows.documentation",
+                "Generated Documentation policy requires configuration version 2",
             ));
         }
         Ok(())
