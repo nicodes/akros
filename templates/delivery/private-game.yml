@@ -1,0 +1,163 @@
+name: Deploy
+run-name: Deploy · ${{ inputs.source || github.ref_name }}
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Expected exact main revision
+        type: string
+
+permissions: {}
+
+env:
+  MISE_LOCKED: 'true'
+concurrency:
+  group: deploy-source-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build-test:
+    name: Build and test delivery
+    if: github.ref == 'refs/heads/main' && (inputs.source == '' || inputs.source == github.sha)
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 170
+    permissions:
+      contents: read
+    outputs:
+      packet: ${{ steps.packet.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - uses: ./.akros
+      - run: mise run setup
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: mise run build
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: mise run test
+        timeout-minutes: 90
+      - name: Admit the tested packet at the exact source
+        run: komizo packet verify .artifacts/delivery "$GITHUB_SHA"
+      - id: packet
+        uses: actions/upload-artifact@v7
+        with:
+          name: komizo-packet-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/delivery/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: browser-${{ github.sha }}-${{ github.run_attempt }}
+          path: .artifacts/godot-tests/
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: security-${{ github.sha }}-${{ github.run_attempt }}
+          path: .artifacts/reports/security/assets/client/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  cold-setup:
+    name: Verify cold setup
+    needs: build-test
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+      - run: timeout 1450 python3 -B tests/contracts/test_cold_checkout.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  attest:
+    name: Attest packet
+    needs: [build-test, cold-setup]
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: nicodes/komizo/.github/workflows/attest-packet-private.yml@@KOMIZO_REF@
+    with:
+      komizo-ref: '@KOMIZO_REF@'
+      packet-artifact-id: ${{ needs.build-test.outputs.packet }}
+
+  publish:
+    needs: [build-test, attest]
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+      attestations: read
+    uses: nicodes/komizo/.github/workflows/publish-packet.yml@@KOMIZO_REF@
+    with:
+      runner: blacksmith-2vcpu-ubuntu-2404
+      komizo-ref: '@KOMIZO_REF@'
+      packet-artifact-id: ${{ needs.build-test.outputs.packet }}
+      proof-artifact-id: ${{ needs.attest.outputs.proof-artifact-id }}
+      application: '@APPLICATION@'
+      timeout-minutes: 15
+
+  deploy:
+    needs: publish
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+      id-token: write
+    uses: nicodes/komizo/.github/workflows/deploy-packet.yml@@KOMIZO_REF@
+    with:
+      runner: blacksmith-2vcpu-ubuntu-2404
+      komizo-ref: '@KOMIZO_REF@'
+      publication-artifact-id: ${{ needs.publish.outputs.publication-artifact-id }}
+      application: '@APPLICATION@'
+      timeout-minutes: 15
+      environment: Production
+      health-urls: |
+        @DEPLOYMENT_URL@
+        @DEPLOYMENT_URL@release-manifest.json ${{ github.sha }}
+    secrets:
+      KOMIZO_DEPLOY_KEY: ${{ secrets.KOMIZO_DEPLOY_KEY }}
+
+  notify:
+    name: Notify delivery status
+    needs: [build-test, publish, deploy]
+    if: ${{ !cancelled() && (needs.deploy.result == 'success' || contains(needs.*.result, 'failure')) }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 3
+    environment:
+      name: Production
+      deployment: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+        with:
+          task: binary-only
+      - uses: nicodes/komizo/actions/notify-discord@@KOMIZO_REF@
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          webhook-url: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          deployment-url: @DEPLOYMENT_URL@
+          environment: Production
+          status: ${{ needs.deploy.result == 'success' && 'success' || 'failure' }}
+          revision: ${{ github.sha }}

@@ -211,6 +211,18 @@ Use full commit SHAs and set `core_release` to the release tag for `core_ref`. T
 | `prepare_disposable_kvm.sh` | None |
 | `disposable_host.py` | None |
 
+For an existing private game delivery with the packet, cold setup and inline notification checks, select the fixed game profile.
+
+```toml
+[workflows.deploy]
+kind = "komizo-private-game"
+komizo_ref = "4444444444444444444444444444444444444444"
+application = "example-game"
+deployment_url = "https://game.example.org/"
+```
+
+Set `komizo_ref` to the current full provider commit and `deployment_url` to the HTTPS site root with its trailing slash. This profile uses the repository's existing Mise tasks, `tests/contracts/test_cold_checkout.py`, Blacksmith runners and `Production` environment. It verifies the site root and `release-manifest.json` for the tested revision. Compare the generated workflow with the existing caller before adoption.
+
 ### Generated native Rust CI
 
 For a version 2 configuration with a `rust-cli` recipe, select `ci = "rust-cli-native"` in `[workflows]` to generate the inline native CI workflow. This profile runs the `Test` job and five native jobs for Linux x86-64 and ARM64, macOS x86-64 and ARM64, and Windows x86-64. It uses the repository's existing Mise tasks and Cargo download cache.
