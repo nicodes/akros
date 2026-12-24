@@ -1,5 +1,5 @@
-use akros_config::{Config, Rule, proof::CI};
-use akros_init::workflow::{Drift, Workflow, check_ci, render, render_ci};
+use akros_config::{Config, PIN_PATH, Pin, ReleaseTag, Rule, proof::CI};
+use akros_init::workflow::{Drift, Workflow, check_ci, render, render_ci, update};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -9,6 +9,7 @@ const DECLARATION: &str = "[workflows]\nci = 'godot-addon'\n";
 const RELEASE: &str = "[workflows.release]\nkind = 'godot-addon'\naddon = '@example_fixture'\nenvironment = 'release'\n";
 const EXPECTED: &[u8] = include_bytes!("fixtures/generated-workflow/ci.yml");
 const EXPECTED_RELEASE: &[u8] = include_bytes!("fixtures/generated-workflow/release.yml");
+const OLD_PIN: &str = "name: App\nruns:\n  using: composite\n  steps:\n    - uses: nicodes/akros/actions/app@1111111111111111111111111111111111111111  # v1.0.0\n";
 
 fn fixture(config: &str) -> tempfile::TempDir {
     let app = tempfile::tempdir().unwrap();
@@ -37,6 +38,177 @@ fn drift_findings(root: &Path) -> Vec<akros_check::Finding> {
         .into_iter()
         .filter(|finding| finding.rule == Rule::WorkflowDrift)
         .collect()
+}
+
+#[test]
+fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_workflows() {
+    let original = format!("delivery = 'komizo'\n{CONFIG}{DECLARATION}merge = 'ci'\n{RELEASE}");
+    let app = fixture(&original);
+    let root = app.path();
+    fs::create_dir(root.join(".akros")).unwrap();
+    fs::write(root.join(PIN_PATH), OLD_PIN).unwrap();
+    render(root, &Config::parse(&original).unwrap()).unwrap();
+    let attributes = root.join(".gitattributes");
+    let original_attributes = "*.txt text eol=lf\n/.github/workflows/*.yml text eol=crlf\n";
+    fs::write(&attributes, original_attributes).unwrap();
+    let authored = root.join(".github/workflows/security.yml");
+    fs::write(&authored, "name: Audit\n").unwrap();
+    let edited_ci = String::from_utf8(EXPECTED.to_vec())
+        .unwrap()
+        .replace("actions/checkout@v7", "actions/checkout@v8");
+    fs::write(root.join(CI), &edited_ci).unwrap();
+    assert_eq!(drift_findings(root).len(), 1);
+
+    let declarations = format!(
+        "{DECLARATION}merge = 'ci'\n{RELEASE}validation_timeout = 25\n\n[workflows.deploy]\nkind = 'komizo-private-fixture'\nkomizo_ref = '{}'\napplication = 'example-fixture'\ncore_ref = '{}'\ncore_release = 'v1.0.0'\nbackup_ref = '{}'\n",
+        "a".repeat(40),
+        "b".repeat(40),
+        "c".repeat(40)
+    );
+    let target = Pin::from_release(&"2".repeat(40), ReleaseTag::parse("v1.1.0").unwrap()).unwrap();
+    let target_render = |staged: &Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(staged)?.permissions().mode() & 0o077, 0);
+        }
+        assert_eq!(Pin::load(staged).unwrap(), target);
+        let candidate = Config::parse(&fs::read_to_string(staged.join("akros.toml"))?)?;
+        assert_eq!(render(staged, &candidate)?.len(), Workflow::ALL.len());
+        Ok(())
+    };
+    let expected = [
+        "akros.toml",
+        PIN_PATH,
+        ".gitattributes",
+        CI,
+        Workflow::Release.path(),
+        Workflow::Deploy.path(),
+    ];
+    assert_eq!(
+        update(root, &target, Some(&declarations), false, target_render).unwrap(),
+        expected
+    );
+    assert_eq!(fs::read_to_string(root.join(PIN_PATH)).unwrap(), OLD_PIN);
+    assert_eq!(
+        fs::read_to_string(root.join("akros.toml")).unwrap(),
+        original
+    );
+    assert_eq!(fs::read_to_string(root.join(CI)).unwrap(), edited_ci);
+    assert_eq!(
+        fs::read_to_string(&attributes).unwrap(),
+        original_attributes
+    );
+    assert!(!root.join(Workflow::Deploy.path()).exists());
+
+    assert_eq!(
+        update(root, &target, Some(&declarations), true, target_render).unwrap(),
+        expected
+    );
+    assert_eq!(Pin::load(root).unwrap(), target);
+    let source = fs::read_to_string(root.join("akros.toml")).unwrap();
+    assert!(source.starts_with(&format!("delivery = 'komizo'\n{CONFIG}")));
+    assert!(source.contains("validation_timeout = 25"));
+    assert_eq!(fs::read_to_string(authored).unwrap(), "name: Audit\n");
+    assert!(drift_findings(root).is_empty());
+    let mut expected_attributes = original_attributes.to_owned();
+    for workflow in Workflow::ALL {
+        expected_attributes.push_str(&format!("/{} text eol=lf\n", workflow.path()));
+    }
+    assert_eq!(
+        fs::read_to_string(&attributes).unwrap(),
+        expected_attributes
+    );
+    assert!(
+        update(root, &target, None, true, target_render)
+            .unwrap()
+            .is_empty()
+    );
+    for args in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Update workflows",
+        ],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let checkout = tempfile::tempdir().unwrap();
+    let status = Command::new("git")
+        .args(["clone", "-q", "-c", "core.autocrlf=true", "--"])
+        .arg(root)
+        .arg(checkout.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for workflow in Workflow::ALL {
+        let path = workflow.path();
+        assert_eq!(
+            fs::read(root.join(path)).unwrap(),
+            fs::read(checkout.path().join(path)).unwrap()
+        );
+    }
+    assert_eq!(
+        fs::read(checkout.path().join(".github/workflows/security.yml")).unwrap(),
+        b"name: Audit\r\n"
+    );
+}
+
+#[test]
+fn workflow_update_refuses_a_failed_render_or_changed_destination_before_writing() {
+    let original = format!("{CONFIG}{DECLARATION}");
+    let app = fixture(&original);
+    let root = app.path();
+    fs::create_dir(root.join(".akros")).unwrap();
+    fs::write(root.join(PIN_PATH), OLD_PIN).unwrap();
+    let target = Pin::from_release(&"2".repeat(40), ReleaseTag::parse("v1.1.0").unwrap()).unwrap();
+    for declarations in [
+        "version = 2\n[workflows]\nci = 'godot-addon'\n",
+        "[workflows]\nmerge = 'ci'\n",
+    ] {
+        assert!(
+            update(root, &target, Some(declarations), true, |_| {
+                panic!("refuse invalid update scope before invoking a renderer")
+            })
+            .is_err()
+        );
+    }
+    let error = update(root, &target, None, true, |_| Err("target failed".into())).unwrap_err();
+    assert_eq!(error.to_string(), "target failed");
+    assert!(!root.join(CI).exists());
+
+    let config = Config::parse(&original).unwrap();
+    render(root, &config).unwrap();
+    let error = update(root, &target, None, true, |staged| {
+        render(staged, &config)?;
+        fs::write(root.join(CI), "name: Concurrent change\n")?;
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("changed while preparing"));
+    assert_eq!(fs::read_to_string(root.join(PIN_PATH)).unwrap(), OLD_PIN);
+    assert_eq!(
+        fs::read_to_string(root.join("akros.toml")).unwrap(),
+        original
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(CI)).unwrap(),
+        "name: Concurrent change\n"
+    );
 }
 
 #[test]

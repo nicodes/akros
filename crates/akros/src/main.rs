@@ -42,7 +42,7 @@ Commands:
   clean     Remove declared generated outputs
   init      Scaffold an app with repeated --recipe NAME[:PATH] [--with-komizo]
   template  Display a current recipe template
-  workflow  Render declared workflow files or check for drift
+  workflow  Render, check or update declared workflow files
   merge     Check or reconcile dependency updates; merge status lists what needs somebody for --owner NAME
   package   Archive a built application
   release   Plan, verify, or publish an application release
@@ -66,6 +66,10 @@ fn main() -> ExitCode {
         // Runs in the installed binary, so a repository pinned to an older Akros can repair the
         // references that its pinned check rejects.
         [command, rest @ ..] if command == "fix" => return fix::run(rest),
+        // The installed binary prepares the transition from the current pin to the target pin.
+        [command, action, ..] if command == "workflow" && action == "update" => {
+            return enrollment::finish(workflow::run(&arguments[1..]));
+        }
         [command, rest @ ..]
             if command == "workflow" && rest.iter().any(|a| a == "--help" || a == "-h") =>
         {
