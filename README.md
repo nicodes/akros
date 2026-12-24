@@ -195,6 +195,8 @@ Use `[[check.allow]]` with the exemptible rule, repository-relative path, and re
 
 `C-NOREUSE` requires app workflow steps to use the local `./.akros` action. A workflow job can call `nicodes/akros/.github/workflows/check-configuration.yml` at a full, lowercase 40-character commit SHA. The caller job must grant `contents: read`, use only read permissions, and pass no secrets.
 
+`C-STRUCT` allows `deploy.yml` to call `nicodes/komizo/.github/workflows/notify.yml` once as a terminal job when Komizo delivery is configured. Use the same full commit SHA and `komizo-ref` as the packet attestation, publication and deployment calls. Pass the results of `build-test`, `publish` and `deploy`, `github.sha` and the existing production environment. Give the job only `contents: read` and pass the optional `DISCORD_WEBHOOK_URL` secret explicitly. The build-and-test job remains the main proof when Deploy provides it.
+
 `C-RUNNERS` allows `blacksmith-2vcpu-ubuntu-2404`, `blacksmith-4vcpu-ubuntu-2404` and `blacksmith-4vcpu-ubuntu-2204` with `[check] blacksmith = true` in `akros.toml`. The two Ubuntu 24.04 labels can end in `;scheduling=flex` only when every workflow trigger is `schedule` or `workflow_dispatch`. Flex jobs can start up to 24 hours late. This applies to direct labels and matrix entries. With Actionlint 1.7.12, list the complete label, including the suffix, under `self-hosted-runner.labels` in `.github/actionlint.yaml`, for example:
 
 ```yaml

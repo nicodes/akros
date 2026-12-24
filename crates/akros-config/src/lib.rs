@@ -10,7 +10,7 @@ pub mod sha256;
 pub use recipe::Recipe;
 
 pub use document::{accepts_dispatch_inputs, parse_toml, parse_yaml, read_toml, read_yaml};
-pub use pin::{ACTION, PIN_PATH, Pin, ReleaseTag};
+pub use pin::{ACTION, PIN_PATH, Pin, ReleaseTag, is_commit_sha};
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};

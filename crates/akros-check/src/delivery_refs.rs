@@ -9,7 +9,8 @@
 //! whole edited file parses to exactly the planned values. Planning parses a file at most
 //! `MAX_TARGETS + 2` times and reads each job's lines a fixed number of times.
 
-use crate::workflow::{CallFault, KomizoCall, OWNED_WORKFLOWS, is_commit_sha, komizo_call};
+use crate::workflow::{CallFault, KomizoCall, OWNED_WORKFLOWS, komizo_call};
+use akros_config::is_commit_sha;
 use akros_config::parse_yaml;
 use serde_json::Value;
 use std::cell::Cell;
