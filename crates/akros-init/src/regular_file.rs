@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-pub(super) fn open(path: &Path, limit: u64) -> io::Result<File> {
+pub fn open(path: &Path, limit: u64) -> io::Result<File> {
     let file = open_without_following_link(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || is_reparse_point(&metadata) || metadata.len() > limit {
@@ -40,7 +40,7 @@ fn open_without_following_link(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+pub(super) fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -48,7 +48,7 @@ fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
-fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
+pub(super) fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 

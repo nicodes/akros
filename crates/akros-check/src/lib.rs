@@ -231,6 +231,10 @@ pub fn explain(id: &str) -> Option<&'static str> {
             "Set cache-mode: read at the top of ci.yml and give cache-mode: write only to <job>-main copies limited to the trusted run: a push to main, or a dispatch on main without a head input.",
         ),
         (
+            Rule::WorkflowDrift,
+            "Run akros workflow render and commit the generated workflow.",
+        ),
+        (
             Rule::PreviewQueue,
             "A preview.yml with a job that calls Komizo's accept-packet-preview.yml must open with Komizo's three-line queue concurrency block, byte for byte as the Komizo README section \"Queued pull request previews\" gives it. Only blank lines and lines that start with # may come before it, and no other line may be indented under it. Komizo refuses a queued caller whose file does not meet its caller contract, which also restricts every later top-level line. Akros checks only the opening block.",
         ),
@@ -281,9 +285,33 @@ fn check_loaded(
     };
 
     check.pin();
-    let paths = source::paths(root)?;
+    let mut paths = source::paths(root)?;
+    let read_ci = match akros_init::workflow::check_ci(root, config) {
+        Ok(None) => true,
+        Ok(Some(drift)) => {
+            check.report(
+                Rule::WorkflowDrift,
+                akros_config::proof::CI,
+                drift.to_string(),
+            );
+            drift != akros_init::workflow::Drift::Missing
+        }
+        Err(error) => {
+            check.report_with_fix(
+                Rule::WorkflowDrift,
+                akros_config::proof::CI,
+                1,
+                error.to_string(),
+                Some("Make the workflow path a regular file inside the repository, then run akros workflow render."),
+                None,
+            );
+            paths.remove(akros_config::proof::CI);
+            check.delivery_plan = Some(None);
+            false
+        }
+    };
     let test_plan = tasks::check(&mut check, &paths, inputs);
-    workflow::check(&mut check, &paths);
+    workflow::check(&mut check, &paths, read_ci);
     source::check(&mut check, &paths);
     documentation::check(&mut check);
 

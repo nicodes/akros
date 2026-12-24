@@ -12,12 +12,13 @@ mod lifecycle;
 mod process_output;
 mod publication;
 mod reconciliation;
-mod regular_file;
 mod runtime;
 mod runtime_inputs;
 mod security;
 mod source_scan;
+mod workflow;
 
+use akros_init::regular_file;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
@@ -41,6 +42,7 @@ Commands:
   clean     Remove declared generated outputs
   init      Scaffold an app with repeated --recipe NAME[:PATH] [--with-komizo]
   template  Display a current recipe template
+  workflow  Render declared workflow files or check for drift
   merge     Check or reconcile dependency updates; merge status lists what needs somebody for --owner NAME
   package   Archive a built application
   release   Plan, verify, or publish an application release
@@ -64,6 +66,9 @@ fn main() -> ExitCode {
         // Runs in the installed binary, so a repository pinned to an older Akros can repair the
         // references that its pinned check rejects.
         [command, rest @ ..] if command == "fix" => return fix::run(rest),
+        [command, rest @ ..] if command == "workflow" => {
+            return enrollment::finish(workflow::run(rest));
+        }
         // Looks at many repositories, so the pin of the current one does not matter.
         [command, action, rest @ ..] if command == "merge" && action == "status" => {
             return enrollment::finish(reconciliation::status(rest));

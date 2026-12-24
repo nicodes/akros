@@ -1,16 +1,18 @@
 #![forbid(unsafe_code)]
 
 mod recipe;
+pub mod regular_file;
 mod release;
+pub mod workflow;
 
 use akros_config::{Config, Delivery, Pin, Stack};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Item, Table};
 
-pub use recipe::{initialize_recipes, parse_recipe_spec, recipe_template};
+pub use recipe::{declared_ci_template, initialize_recipes, parse_recipe_spec, recipe_template};
 pub use release::{resolve, resolve_with};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -245,36 +247,58 @@ struct Snapshot {
 }
 
 fn read_existing(root: &Path, relative: &str) -> io::Result<Option<Snapshot>> {
+    read_existing_bounded(root, relative, u64::MAX)
+}
+
+fn read_existing_bounded(root: &Path, relative: &str, limit: u64) -> io::Result<Option<Snapshot>> {
     let destination = root.join(relative);
-    for parent in destination
-        .ancestors()
-        .skip(1)
-        .take_while(|path| *path != root)
+    let mut directory = root.to_owned();
+    for component in Path::new(relative)
+        .parent()
+        .into_iter()
+        .flat_map(Path::components)
     {
-        match parent.symlink_metadata() {
-            Ok(metadata) if !metadata.is_dir() => {
+        directory.push(component);
+        match directory.symlink_metadata() {
+            Ok(metadata) if !metadata.is_dir() || regular_file::is_reparse_point(&metadata) => {
                 return Err(io::Error::other(format!(
                     "{} must be a real directory",
-                    parent.display()
+                    directory.display()
                 )));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         }
     }
-    match destination.symlink_metadata() {
-        Ok(metadata) if metadata.is_file() => Ok(Some(Snapshot {
-            contents: fs::read(destination)?,
-            permissions: metadata.permissions(),
-        })),
-        Ok(_) => Err(io::Error::other(format!(
-            "{} must be a regular file",
-            destination.display()
-        ))),
+    match read_snapshot(&destination, limit) {
+        Ok(snapshot) => Ok(Some(snapshot)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+fn read_snapshot(path: &Path, limit: u64) -> io::Result<Snapshot> {
+    let file = regular_file::open(path, limit).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Cannot read {} as a regular file: {error}", path.display()),
+        )
+    })?;
+    let permissions = file.metadata()?.permissions();
+    let mut contents = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut contents)?;
+    if contents.len() as u64 > limit {
+        return Err(io::Error::other(format!(
+            "{} exceeds {limit} bytes",
+            path.display()
+        )));
+    }
+    Ok(Snapshot {
+        contents,
+        permissions,
+    })
 }
 
 fn stage(destination: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
@@ -291,8 +315,8 @@ fn stage(destination: &Path, bytes: &[u8]) -> io::Result<NamedTempFile> {
 fn commit(change: &Change, file: NamedTempFile) -> io::Result<()> {
     match &change.previous {
         Some(previous) => {
-            let metadata = change.path.symlink_metadata()?;
-            if !metadata.is_file() || fs::read(&change.path)? != previous.contents {
+            let current = read_snapshot(&change.path, previous.contents.len() as u64)?;
+            if current.contents != previous.contents {
                 return Err(io::Error::other(
                     "destination changed while preparing files",
                 ));
@@ -310,9 +334,8 @@ fn commit(change: &Change, file: NamedTempFile) -> io::Result<()> {
 }
 
 fn restore(change: &Change) -> io::Result<()> {
-    if !change.path.symlink_metadata()?.is_file()
-        || fs::read(&change.path)? != change.contents.as_bytes()
-    {
+    let current = read_snapshot(&change.path, change.contents.len() as u64)?;
+    if current.contents != change.contents.as_bytes() {
         return Err(io::Error::other("destination changed after it was written"));
     }
     if let Some(previous) = &change.previous {

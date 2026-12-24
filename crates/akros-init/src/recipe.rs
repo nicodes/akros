@@ -1,5 +1,5 @@
 use crate::{DELIVERY_TOOL, Result, apply, plan_change, read_existing, template};
-use akros_config::{Config, Delivery, Pin, Recipe, Stack};
+use akros_config::{CiWorkflow, Config, Delivery, Pin, Recipe, Stack};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,14 @@ const FILES: &[&str] = &[
 const AKROS_INSTALLED: &str = "command -v akros >/dev/null || { echo 'Install Akros on this computer: mise use --global github:nicodes/akros' >&2; exit 1; }";
 
 const DELIVERY_WORKFLOWS: &[&str] = &[".github/workflows/deploy.yml", ".github/workflows/ops.yml"];
+
+pub fn declared_ci_template(config: &Config) -> Option<&'static str> {
+    match config.workflows.ci? {
+        CiWorkflow::GodotAddon => Some(include_str!(
+            "../../../templates/godot-addon/.github/workflows/ci.yml"
+        )),
+    }
+}
 
 pub fn parse_recipe_spec(spec: &str) -> Result<Recipe> {
     let (name, path) = spec.split_once(':').unwrap_or((spec, "."));
