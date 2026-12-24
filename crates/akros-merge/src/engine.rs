@@ -1,3 +1,4 @@
+mod runner_capacity;
 mod stale;
 
 use crate::api::{get, http_status, pages};
@@ -1117,9 +1118,12 @@ struct Pull {
 
 impl Pull {
     fn eligible(&self, repository: &str) -> bool {
+        self.user.login == BOT && self.open_for_main(repository)
+    }
+
+    fn open_for_main(&self, repository: &str) -> bool {
         self.state == "open"
             && !self.draft
-            && self.user.login == BOT
             && self.base.name == BASE
             && self
                 .head
@@ -1157,6 +1161,8 @@ struct Run {
     conclusion: Option<String>,
     display_title: Option<String>,
     actor: Option<Actor>,
+    created_at: Option<String>,
+    run_started_at: Option<String>,
 }
 
 impl Run {
