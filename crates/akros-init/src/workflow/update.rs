@@ -4,7 +4,8 @@ use akros_config::{CONFIG_PATH, PIN_PATH, Pin};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use toml_edit::DocumentMut;
+use toml_edit::visit_mut::{self, VisitMut};
+use toml_edit::{DocumentMut, Item, Table, TableLike};
 
 const ATTRIBUTES: &str = ".gitattributes";
 
@@ -164,12 +165,92 @@ fn candidate_config(source: &str, declarations: Option<&str>) -> Result<String> 
     {
         return Err("Keep all existing workflow declarations in the replacement table".into());
     }
-    current.insert("workflows", patch["workflows"].clone());
+    let original_values: toml::Table = toml::from_str(source)?;
+    let requested_values: toml::Table = toml::from_str(declarations)?;
+    let original = original_values
+        .get("workflows")
+        .and_then(toml::Value::as_table);
+    let requested = requested_values
+        .get("workflows")
+        .and_then(toml::Value::as_table)
+        .ok_or("The declarations file must contain only the workflows table")?;
+    if original == Some(requested) {
+        return Ok(source.to_owned());
+    }
+    if let Some(existing) = current
+        .get_mut("workflows")
+        .and_then(Item::as_table_like_mut)
+    {
+        update_workflow_fields(existing, workflows, original, requested);
+    } else {
+        current.insert("workflows", copy_without_positions(&patch["workflows"]));
+    }
     let candidate = current.to_string();
     if candidate.len() as u64 > MAX_WORKFLOW_BYTES {
         return Err("The updated akros.toml exceeds 1 MiB".into());
     }
     Ok(candidate)
+}
+
+fn update_workflow_fields(
+    current: &mut dyn TableLike,
+    requested: &dyn TableLike,
+    before: Option<&toml::Table>,
+    after: &toml::Table,
+) {
+    let removed: Vec<_> = current
+        .iter()
+        .filter(|(key, _)| !requested.contains_key(key))
+        .map(|(key, _)| key.to_owned())
+        .collect();
+    for key in removed {
+        current.remove(&key);
+    }
+    for (key, proposed) in requested.iter() {
+        let before = before.and_then(|table| table.get(key));
+        let after = after.get(key);
+        if before == after {
+            continue;
+        }
+        if let (Some(existing), Some(proposed), Some(after)) = (
+            current.get_mut(key).and_then(Item::as_table_like_mut),
+            proposed.as_table_like(),
+            after.and_then(toml::Value::as_table),
+        ) {
+            update_workflow_fields(
+                existing,
+                proposed,
+                before.and_then(toml::Value::as_table),
+                after,
+            );
+            continue;
+        }
+        let mut replacement = copy_without_positions(proposed);
+        if let Some(existing) = current.get_mut(key)
+            && let (Some(old), Some(new)) = (existing.as_value(), replacement.as_value_mut())
+        {
+            *new.decor_mut() = old.decor().clone();
+            *existing = replacement;
+        } else {
+            current.insert(key, replacement);
+        }
+    }
+}
+
+fn copy_without_positions(item: &Item) -> Item {
+    struct ClearPositions;
+
+    impl VisitMut for ClearPositions {
+        fn visit_table_mut(&mut self, table: &mut Table) {
+            // Positions belong to the source document. Insert new tables at their destination.
+            table.set_position(None);
+            visit_mut::visit_table_mut(self, table);
+        }
+    }
+
+    let mut item = item.clone();
+    ClearPositions.visit_item_mut(&mut item);
+    item
 }
 
 fn candidate_pin(source: &str, target: &Pin) -> Result<String> {

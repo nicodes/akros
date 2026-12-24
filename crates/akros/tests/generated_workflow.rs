@@ -180,6 +180,36 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
 }
 
 #[test]
+fn workflow_update_keeps_explicit_workflow_declarations_byte_stable() {
+    let original = format!(
+        "{CONFIG}\n[project]\nname = 'Lantern'\nkind = 'package'\ncomponent = 'Addon'\n\n[merge]\nmode = 'auto'\n\n# Managed workflows for this caller.\n[workflows]\nci  = 'godot-addon' # Keep this comment.\nmerge = 'ci'\n"
+    );
+    let app = fixture(&original);
+    let root = app.path();
+    fs::create_dir(root.join(".akros")).unwrap();
+    fs::write(root.join(PIN_PATH), OLD_PIN).unwrap();
+    let pin = Pin::load(root).unwrap();
+    render(root, &Config::parse(&original).unwrap()).unwrap();
+
+    let declarations = format!("[workflows]\nci = \"godot-addon\"\nmerge = \"ci\"\n\n{RELEASE}");
+    let target_render = |staged: &Path| {
+        let config = Config::parse(&fs::read_to_string(staged.join("akros.toml"))?)?;
+        render(staged, &config)?;
+        Ok(())
+    };
+    assert_eq!(
+        update(root, &pin, Some(&declarations), true, target_render).unwrap(),
+        ["akros.toml", ".gitattributes", Workflow::Release.path()]
+    );
+    let second = update(root, &pin, Some(&declarations), true, target_render).unwrap();
+    assert!(second.is_empty(), "second apply planned {second:?}");
+    assert_eq!(
+        fs::read_to_string(root.join("akros.toml")).unwrap(),
+        format!("{original}\n{RELEASE}")
+    );
+}
+
+#[test]
 fn workflow_update_refuses_a_failed_render_or_changed_destination_before_writing() {
     let original = format!("{CONFIG}{DECLARATION}");
     let app = fixture(&original);
