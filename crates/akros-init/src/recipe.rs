@@ -1,7 +1,7 @@
 use crate::{DELIVERY_TOOL, Result, apply, plan_change, read_existing, template};
 use akros_config::{
-    CiOptions, CiWorkflow, Config, Delivery, Pin, Recipe, Stack, WebsiteArtifact, WebsiteCheck,
-    WebsiteContext,
+    CiOptions, CiWorkflow, Config, Delivery, Pin, QualificationReports, Recipe, Stack,
+    WebsiteArtifact, WebsiteCheck, WebsiteContext,
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -51,8 +51,29 @@ pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
         CiWorkflow::Configured(CiOptions::WebsiteCheck(options)) => {
             return Some(Cow::Owned(website_ci(options)));
         }
+        CiWorkflow::Configured(CiOptions::PreparedApplication(options)) => {
+            return Some(Cow::Owned(prepared_application_ci(
+                options.qualification_reports,
+            )));
+        }
     };
     Some(Cow::Borrowed(template))
+}
+
+fn prepared_application_ci(reports: QualificationReports) -> String {
+    let paths = match reports {
+        QualificationReports::BrowserIntegrationE2e => concat!(
+            "            .artifacts/browser/\n",
+            "            .artifacts/integration/\n",
+            "            .artifacts/e2e/",
+        ),
+        QualificationReports::SecurityIntegration => concat!(
+            "            .artifacts/security/\n",
+            "            .artifacts/integration/",
+        ),
+    };
+    include_str!("../../../templates/prepared-application/ci.yml")
+        .replace("@QUALIFICATION_PATHS@", paths)
 }
 
 fn native_ci_six_platform(darwin_arm_runner: &str) -> String {

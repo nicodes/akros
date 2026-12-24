@@ -144,6 +144,16 @@ For a JavaScript package with a version 2 `github-actions` recipe, set `ci = "ja
 
 For an existing source-bound Godot CI workflow, set `ci = "godot-app-source-bound"` in the same table. Use a version 2 `godot-app` recipe at `app` and `blacksmith = true` under `[check]`. The `Build and test` job runs on `blacksmith-4vcpu-ubuntu-2404` for ready pull requests, merge queue checks, and manual dispatch. When dispatch supplies `source`, the job checks the exact checkout before setup. Keep the caller's `mise run setup`, `mise run build`, and `mise run test` tasks and its existing browser and security report paths.
 
+For existing application CI with prepared dependency merges, use a version 2 configuration and `blacksmith = true` under `[check]`.
+
+```toml
+[workflows.ci]
+kind = "prepared-application"
+qualification_reports = "browser-integration-e2e"
+```
+
+Use `browser-integration-e2e` to upload `.artifacts/browser/`, `.artifacts/integration/`, and `.artifacts/e2e/`. Use `security-integration` to upload `.artifacts/security/` and `.artifacts/integration/`. The `Build and test` and `Validate dependency merge` checks use the same `blacksmith-4vcpu-ubuntu-2404` job. Prepared dispatch verifies `source`, prepares the exact `pr` and `head`, and checks the resulting tree after testing. Keep the caller's existing setup, build, test, report, and delivery tasks.
+
 For a version 2 website with a root `github-actions` or `typescript-website` recipe, select the existing check context.
 
 ```toml

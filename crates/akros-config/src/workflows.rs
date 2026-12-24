@@ -70,6 +70,20 @@ pub enum CiWorkflow {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum CiOptions {
     WebsiteCheck(WebsiteCheck),
+    PreparedApplication(PreparedApplication),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedApplication {
+    pub qualification_reports: QualificationReports,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum QualificationReports {
+    BrowserIntegrationE2e,
+    SecurityIntegration,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -260,7 +274,7 @@ impl Workflows {
         delivery: Option<Delivery>,
     ) -> Result<(), Error> {
         if let Some(ci) = self.ci {
-            ci.validate(recipes)?;
+            ci.validate(version, recipes)?;
         }
         if self.merge.is_some() && version != 2 {
             return Err(Error::new(
@@ -381,7 +395,7 @@ impl Workflows {
 }
 
 impl CiWorkflow {
-    fn validate(self, recipes: &[Recipe]) -> Result<(), Error> {
+    fn validate(self, version: u32, recipes: &[Recipe]) -> Result<(), Error> {
         let (profile, recipe) = match self {
             Self::GodotAddon => ("godot-addon", "godot-addon"),
             Self::GodotAppSourceBound => {
@@ -412,6 +426,15 @@ impl CiWorkflow {
                 return Err(Error::new(
                     "akros.toml:workflows.ci",
                     "website-check CI requires a version 2 github-actions or typescript-website recipe at the repository root",
+                ));
+            }
+            Self::Configured(CiOptions::PreparedApplication(_)) => {
+                if version == 2 {
+                    return Ok(());
+                }
+                return Err(Error::new(
+                    "akros.toml:workflows.ci",
+                    "prepared-application CI requires configuration version 2",
                 ));
             }
         };
