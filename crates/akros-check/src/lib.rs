@@ -14,6 +14,7 @@ pub use stack::test_plan;
 mod workflow;
 
 use akros_config::{CONFIG_PATH, Config, PIN_PATH, Pin, Rule, read_yaml};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
@@ -232,7 +233,7 @@ pub fn explain(id: &str) -> Option<&'static str> {
         ),
         (
             Rule::WorkflowDrift,
-            "Run akros workflow render and commit the generated workflow.",
+            "Run akros workflow render and commit the declared workflow files.",
         ),
         (
             Rule::PreviewQueue,
@@ -286,32 +287,36 @@ fn check_loaded(
 
     check.pin();
     let mut paths = source::paths(root)?;
-    let read_ci = match akros_init::workflow::check_ci(root, config) {
-        Ok(None) => true,
-        Ok(Some(drift)) => {
-            check.report(
-                Rule::WorkflowDrift,
-                akros_config::proof::CI,
-                drift.to_string(),
-            );
-            drift != akros_init::workflow::Drift::Missing
+    let mut unavailable = BTreeSet::new();
+    for workflow in akros_init::workflow::Workflow::ALL {
+        let path = workflow.path();
+        match workflow.check(root, config) {
+            Ok(None) => {}
+            Ok(Some(drift)) => {
+                check.report(Rule::WorkflowDrift, path, drift.to_string());
+                if drift == akros_init::workflow::Drift::Missing {
+                    unavailable.insert(path);
+                }
+            }
+            Err(error) => {
+                check.report_with_fix(
+                    Rule::WorkflowDrift,
+                    path,
+                    1,
+                    error.to_string(),
+                    Some("Make the workflow path a regular file inside the repository, then run akros workflow render."),
+                    None,
+                );
+                unavailable.insert(path);
+                check.delivery_plan = Some(None);
+            }
         }
-        Err(error) => {
-            check.report_with_fix(
-                Rule::WorkflowDrift,
-                akros_config::proof::CI,
-                1,
-                error.to_string(),
-                Some("Make the workflow path a regular file inside the repository, then run akros workflow render."),
-                None,
-            );
-            paths.remove(akros_config::proof::CI);
-            check.delivery_plan = Some(None);
-            false
-        }
-    };
+    }
+    for path in &unavailable {
+        paths.remove(*path);
+    }
     let test_plan = tasks::check(&mut check, &paths, inputs);
-    workflow::check(&mut check, &paths, read_ci);
+    workflow::check(&mut check, &paths, &unavailable);
     source::check(&mut check, &paths);
     documentation::check(&mut check);
 

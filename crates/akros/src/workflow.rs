@@ -1,11 +1,12 @@
-use akros_config::{Config, proof::CI};
+use akros_config::Config;
+use akros_init::workflow::{Workflow, render};
 use clap::Command;
 use std::env;
 use std::ffi::{OsStr, OsString};
 
 pub(super) fn run(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     let command = Command::new("akros workflow")
-        .about("Manage workflows declared in akros.toml")
+        .about("Manage CI, merge and release workflows declared in akros.toml")
         .subcommand_required(true)
         .arg_required_else_help(true)
         .subcommand(Command::new("render").about("Write declared workflow files"))
@@ -19,11 +20,17 @@ pub(super) fn run(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Erro
         .ok_or("No akros.toml found in this directory or its parents")?;
     let config = Config::load(root)?;
     if matches.subcommand_name() == Some("render") {
-        if akros_init::workflow::render_ci(root, &config)? {
-            println!("{CI}");
+        for path in render(root, &config)? {
+            println!("{path}");
         }
-    } else if let Some(drift) = akros_init::workflow::check_ci(root, &config)? {
-        return Err(format!("{CI}: {drift}. Run akros workflow render.").into());
+    } else {
+        for workflow in Workflow::ALL {
+            if let Some(drift) = workflow.check(root, &config)? {
+                return Err(
+                    format!("{}: {drift}. Run akros workflow render.", workflow.path()).into(),
+                );
+            }
+        }
     }
     Ok(())
 }

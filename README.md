@@ -131,7 +131,7 @@ jobs:
 
 The default runner is `ubuntu-24.04`. An organization caller with existing Blacksmith access can set `with.runner` to `blacksmith-2vcpu-ubuntu-2404`. The job executes the local action from the caller's selected revision. Use GitHub-hosted runners for untrusted pull request code. Select a non-GitHub runner only for revisions trusted to execute on that runner. GitHub reports the caller and called job names together, for example `Configuration / Check Akros configuration`.
 
-### Generated CI
+### Generated workflows
 
 For a version 2 configuration with a `godot-addon` recipe, add this table to `akros.toml`.
 
@@ -142,9 +142,24 @@ ci = "godot-addon"
 
 For a JavaScript package with a version 2 `github-actions` recipe, set `ci = "javascript-package"` in the same table. This profile runs a single `Build and test` job on `ubuntu-22.04` with a 10-minute timeout. Its manual dispatch accepts an optional `source` commit and verifies that commit before setup.
 
-The workflow commands use the Akros release pinned in `.akros/action.yml`. Update the pin to a release that supports your CI profile before opting in or in the same commit. Run `akros workflow render`, review the change to `.github/workflows/ci.yml` and commit that file with the declaration. The command can replace an existing CI file. The generated workflow runs the repository's Mise setup, build and test tasks.
+The workflow commands use the Akros release pinned in `.akros/action.yml`. Update the pin to a release that supports each declaration before opting in or in the same commit. Run `akros workflow render`, review the declared workflow files and commit them with the declarations. The generated CI runs the repository's Mise setup, build and test tasks.
 
-Run `akros workflow check` to compare the checked-in file with the template byte for byte. If your CI already runs `akros check`, that check reports drift as `C-WORKFLOW-DRIFT`. Add the declaration only when the template matches the repository's CI contract.
+Run `akros workflow check` to compare the checked-in files with their templates byte for byte. If your CI already runs `akros check`, that check reports drift as `C-WORKFLOW-DRIFT`. Declare each workflow only when its template matches the repository's existing behavior.
+
+In a version 2 configuration, `merge = "ci"` under `[workflows]` generates `.github/workflows/merge.yml`. This template watches completed `ci` runs and supports the standard scheduled and manual merge checks.
+
+If a `godot-addon` recipe uses the `addon` directory and publishes a flat ZIP through the standard manual release workflow, declare the existing archive stem and environment.
+
+```toml
+[workflows.release]
+kind = "godot-addon"
+addon = "@example_fixture"
+environment = "release"
+```
+
+Set `environment` to the existing release environment when the publication job uses one. The release template uses `addon/plugin.cfg` for the version. It runs the repository's Mise tasks and verifies the attested assets before publication. Rendering writes the workflow definition only.
+
+Use `tag_prefix` for a prefix other than `v`. `mode` defaults to `bump` and supports `plugin` to read the version directly. In bump mode, `initial = "bump"` uses `0.0.0` as the baseline when there are no prior tags. Set `resume = true` when the repository supports resuming an exact tagged release. Timeouts are in minutes. `validation_timeout` defaults to 20 and `publish_timeout` defaults to 10. Set `checksum = false` for a release without a separate checksum asset. List the basenames of extra attested files in `dist` under `evidence_assets`.
 
 ### Generated native Rust CI
 
