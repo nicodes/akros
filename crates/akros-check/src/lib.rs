@@ -151,7 +151,7 @@ pub fn explain(id: &str) -> Option<&'static str> {
         ),
         (
             Rule::NoReuse,
-            "Call ./.akros from app workflows to keep the updateable pin in one place.",
+            "Call ./.akros from app workflow steps. A job can call nicodes/akros/.github/workflows/check-configuration.yml at a full commit SHA with contents: read and no secrets.",
         ),
         (
             Rule::Sha,

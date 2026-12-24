@@ -164,7 +164,7 @@ fn check_workflow(
             "Set workflow permissions to an empty mapping and declare permission per job",
         );
     }
-    if references_akros(&document) {
+    if references_akros_in_workflow(&document) {
         check.report(
             Rule::NoReuse,
             path,
@@ -585,7 +585,21 @@ fn check_job(
     triggers: &BTreeSet<&str>,
 ) {
     let permissions = job.get("permissions").and_then(Value::as_object);
-    if triggers.contains("pull_request") && grants_write(&job["permissions"]) {
+    if calls_configuration_workflow(job)
+        && permissions.is_none_or(|permissions| {
+            permissions.get("contents").and_then(Value::as_str) != Some("read")
+                || permissions
+                    .values()
+                    .any(|scope| !matches!(scope.as_str(), Some("read" | "none")))
+        })
+    {
+        check.report_required(
+            Rule::Permissions,
+            path,
+            1,
+            format!("Give Akros configuration job {name} contents: read and only read permissions"),
+        );
+    } else if triggers.contains("pull_request") && grants_write(&job["permissions"]) {
         check.report_required(
             Rule::Permissions,
             path,
@@ -1570,18 +1584,54 @@ pub(crate) fn is_commit_sha(pin: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn calls_configuration_workflow(job: &Value) -> bool {
+    job["uses"]
+        .as_str()
+        .and_then(|reference| {
+            reference.strip_prefix("nicodes/akros/.github/workflows/check-configuration.yml@")
+        })
+        .is_some_and(is_commit_sha)
+}
+
+fn references_akros_in_workflow(document: &Value) -> bool {
+    let Some(entries) = document.as_object() else {
+        return references_akros(document);
+    };
+    entries.iter().any(|(key, value)| {
+        if key == "jobs"
+            && let Some(jobs) = value.as_object()
+        {
+            return jobs.iter().any(|(name, job)| {
+                if let Some(fields) = job.as_object()
+                    && calls_configuration_workflow(job)
+                {
+                    return fields
+                        .iter()
+                        .any(|(key, value)| key != "uses" && akros_reference_entry(key, value));
+                }
+                akros_reference_entry(name, job)
+            });
+        }
+        akros_reference_entry(key, value)
+    })
+}
+
 fn references_akros(document: &Value) -> bool {
     match document {
-        Value::Object(object) => object.iter().any(|(key, value)| {
-            (key == "uses"
-                && value.as_str().is_some_and(|reference| {
-                    reference.to_ascii_lowercase().starts_with("nicodes/akros/")
-                }))
-                || references_akros(value)
-        }),
+        Value::Object(object) => object
+            .iter()
+            .any(|(key, value)| akros_reference_entry(key, value)),
         Value::Array(values) => values.iter().any(references_akros),
         _ => false,
     }
+}
+
+fn akros_reference_entry(key: &str, value: &Value) -> bool {
+    (key == "uses"
+        && value
+            .as_str()
+            .is_some_and(|reference| reference.to_ascii_lowercase().starts_with("nicodes/akros/")))
+        || references_akros(value)
 }
 
 fn check_secrets(
@@ -1593,7 +1643,8 @@ fn check_secrets(
     pull_request: bool,
     reusable: bool,
 ) {
-    let named_allowed = !pull_request
+    let named_allowed = !calls_configuration_workflow(job)
+        && !pull_request
         && (matches!(
             workflow,
             "release.yml" | "deploy.yml" | "ops.yml" | "preview.yml"
