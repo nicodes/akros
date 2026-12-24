@@ -9,6 +9,7 @@ pub struct Workflows {
     pub merge: Option<MergeWorkflow>,
     pub release: Option<ReleaseWorkflow>,
     pub deploy: Option<DeployWorkflow>,
+    pub security: Option<SecurityWorkflow>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -63,6 +64,47 @@ pub enum ReleaseWorkflow {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum DeployWorkflow {
     KomizoPrivateFixture(PrivateFixtureDeploy),
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SecurityWorkflow {
+    RustCliNative { daily_at_utc: DailyUtcTime },
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub struct DailyUtcTime {
+    hour: u8,
+    minute: u8,
+}
+
+impl TryFrom<String> for DailyUtcTime {
+    type Error = &'static str;
+
+    fn try_from(input: String) -> Result<Self, Self::Error> {
+        const INVALID: &str = "Expected a daily UTC time in HH:MM format";
+        let (hour, minute) = input.split_once(':').ok_or(INVALID)?;
+        let component = |part: &str, max| {
+            if part.len() != 2 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(INVALID);
+            }
+            part.parse::<u8>()
+                .ok()
+                .filter(|&value| value <= max)
+                .ok_or(INVALID)
+        };
+        Ok(Self {
+            hour: component(hour, 23)?,
+            minute: component(minute, 59)?,
+        })
+    }
+}
+
+impl DailyUtcTime {
+    pub fn cron(&self) -> String {
+        format!("{} {} * * *", self.minute, self.hour)
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -166,6 +208,17 @@ impl Workflows {
                 ));
             }
             deploy.validate()?;
+        }
+        if let Some(SecurityWorkflow::RustCliNative { .. }) = &self.security
+            && (version != 2
+                || !recipes
+                    .iter()
+                    .any(|recipe| recipe.name == "rust-cli" && recipe.path == "."))
+        {
+            return Err(Error::new(
+                "akros.toml:workflows.security",
+                "Generated native Security requires a version 2 rust-cli recipe at .",
+            ));
         }
         Ok(())
     }
