@@ -231,7 +231,7 @@ Compare the rendered CI with your existing jobs and runner requirements before o
 
 If you render files without `workflow update` and Git converts line endings on checkout, add a rule such as `/.github/workflows/ci.yml text eol=lf` to the repository's root `.gitattributes` for each generated file.
 
-### Generated native scheduled Security
+### Generated scheduled Security
 
 For a version 2 configuration with a root `rust-cli` recipe, add this table to manage `.github/workflows/security.yml`.
 
@@ -242,6 +242,8 @@ daily_at_utc = "04:07"
 ```
 
 Use a daily UTC time in `HH:MM` format. The workflow keeps the input-free manual dispatch and the audit job on `main`. It runs the repository's Mise setup and security tasks. If the job fails, it comments on an open issue titled `Security checks failed` or creates an issue with that title.
+
+For a read-only advisory job in a version 2 configuration, use `kind = "dependency-advisory"` in the same table. The `Dependency advisories` job runs `mise run test:security` on `main` with `MISE_LOCKED=true`, `contents: read` and a 20-minute timeout. Keep the task in the repository.
 
 Compare the generated workflow with your current schedule, runner, audit steps and issue permissions before committing the declaration. If your checkout converts line endings, add `/.github/workflows/security.yml text eol=lf` to `.gitattributes`.
 

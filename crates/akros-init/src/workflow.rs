@@ -63,13 +63,20 @@ impl Workflow {
                     Cow::Owned(private_game_deploy(deploy))
                 }
             },
-            Self::Security => match config.workflows.security.as_ref()? {
-                SecurityWorkflow::RustCliNative { daily_at_utc } => {
-                    let body = include_str!("../../../templates/rust-cli/native/security.yml")
-                        .replace("@CRON@", &daily_at_utc.cron());
-                    Cow::Owned(format!("{HEADER}{body}"))
-                }
-            },
+            Self::Security => {
+                let (template, daily_at_utc) = match config.workflows.security.as_ref()? {
+                    SecurityWorkflow::RustCliNative { daily_at_utc } => (
+                        include_str!("../../../templates/rust-cli/native/security.yml"),
+                        daily_at_utc,
+                    ),
+                    SecurityWorkflow::DependencyAdvisory { daily_at_utc } => (
+                        include_str!("../../../templates/security-advisory.yml"),
+                        daily_at_utc,
+                    ),
+                };
+                let body = template.replace("@CRON@", &daily_at_utc.cron());
+                Cow::Owned(format!("{HEADER}{body}"))
+            }
             Self::Documentation => {
                 let depth = match config.workflows.documentation?.history {
                     DocumentationHistory::PrivacyAware => {
