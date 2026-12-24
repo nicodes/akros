@@ -2997,6 +2997,222 @@ jobs:
 }
 
 #[test]
+fn r_check_komizo_notification_requires_a_terminal_deploy_job_at_the_delivery_pin() {
+    let repo = Repository::new();
+    let pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let config = "version = 1\nstack = 'godot-game'\ndelivery = 'komizo'\n";
+    let path = akros_config::proof::DEPLOY;
+    let deploy = include_str!("../../../tests/fixtures/terminal-notification.yml");
+    let (upstream, notification) = deploy.split_once("  notify:\n").unwrap();
+    repo.write("akros.toml", config);
+    repo.write(MERGE_PATH, MERGE.replace("[ci]", "[ci, Deploy example]"));
+    let deploy_findings = || {
+        repo.findings()
+            .into_iter()
+            .filter(|finding| [path, MERGE_PATH].contains(&finding.path.as_str()))
+            .collect::<Vec<_>>()
+    };
+    repo.write(path, deploy);
+    assert!(deploy_findings().is_empty(), "{:#?}", deploy_findings());
+    repo.write(
+        path,
+        format!(
+            "{upstream}  notify:\n{}",
+            notification.replace("environment: Production", "environment: production")
+        ),
+    );
+    assert!(deploy_findings().is_empty(), "{:#?}", deploy_findings());
+    let document = akros_config::parse_yaml(path, deploy).unwrap();
+    assert_eq!(
+        akros_config::proof::deploy_job(&document).unwrap(),
+        "Build and test example"
+    );
+
+    let pin_ref = format!("komizo-ref: {pin}");
+    let other_ref = format!("komizo-ref: {other}");
+    let tagged_pin = format!("notify.yml@{pin}");
+    let unknown = format!("unknown-notify.yml@{pin}");
+    for (from, to, message) in [
+        (tagged_pin.as_str(), "notify.yml@v1", "full commit SHA"),
+        (tagged_pin.as_str(), &unknown, "unknown Komizo provider"),
+        ("/notify.yml@", "/Notify.yml@", "pin the exact"),
+        (
+            "[build-test, publish, deploy]",
+            "[build-test, deploy]",
+            "run after build-test",
+        ),
+        ("!cancelled() &&", "always() &&", "except on cancellation"),
+        (
+            "needs.publish.result",
+            "needs.deploy.result",
+            "three upstream results",
+        ),
+        (
+            "revision: ${{ github.sha }}",
+            "revision: ${{ github.ref }}",
+            "github.sha",
+        ),
+        (
+            "environment: Production",
+            "environment: Preview",
+            "existing production environment",
+        ),
+        (
+            "contents: read",
+            "contents: write",
+            "grant only contents: read",
+        ),
+        (
+            "secrets:\n      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}",
+            "secrets: inherit",
+            "explicitly named optional",
+        ),
+        (
+            "https://app.example.invalid/",
+            "https://${{ secrets.EXAMPLE_TOKEN }}",
+            "literal runner, timeout and URL",
+        ),
+        (
+            "notify-runner: ubuntu-24.04",
+            "notify-runner: example-runner",
+            "Use an allowed runner",
+        ),
+        (pin_ref.as_str(), &other_ref, "use one full Komizo commit"),
+    ] {
+        assert!(notification.contains(from), "fixture missing {from}");
+        repo.write(
+            path,
+            format!("{upstream}  notify:\n{}", notification.replace(from, to)),
+        );
+        assert!(
+            deploy_findings()
+                .iter()
+                .any(|finding| finding.severity == Severity::Error
+                    && finding.message.contains(message)),
+            "{from} -> {to}: {:#?}",
+            deploy_findings()
+        );
+    }
+    for (bad, message) in [
+        (
+            format!("{upstream}  notify:\n{}", notification.replace(pin, other)),
+            "use one full Komizo commit",
+        ),
+        (
+            deploy.replacen("needs: publish", "needs: [publish, NOTIFY]", 1),
+            "independent of the notification",
+        ),
+        (
+            deploy.replace(
+                "needs.publish.outputs.publication-artifact-id",
+                "needs.build-test.outputs.packet",
+            ),
+            "keep the tested packet",
+        ),
+        (
+            deploy.replace(
+                "  workflow_dispatch:",
+                "  schedule: [{cron: '0 0 * * *'}]\n  workflow_dispatch:",
+            ),
+            "except on cancellation",
+        ),
+        (
+            deploy.replace("mise run test\n", "mise run test:quick\n"),
+            "runs mise run setup",
+        ),
+        (
+            deploy.replace("Build and test example", "Report example delivery / Notify"),
+            "distinct from the Deploy proof check",
+        ),
+    ] {
+        repo.write(path, bad);
+        assert!(
+            deploy_findings()
+                .iter()
+                .any(|finding| finding.message.contains(message)),
+            "{:#?}",
+            deploy_findings()
+        );
+    }
+
+    repo.write(
+        akros_config::proof::CI,
+        CI.replace("  push: {branches: [main]}\n", ""),
+    );
+    repo.write(
+        path,
+        format!(
+            "{upstream}  notify:\n{}",
+            notification.split_once("    secrets:").unwrap().0
+        ),
+    );
+    assert!(deploy_findings().is_empty(), "{:#?}", deploy_findings());
+
+    let misplaced = ".github/workflows/example.yml";
+    repo.write(
+        misplaced,
+        format!("on: push\npermissions: {{}}\njobs:\n  notify:\n{notification}"),
+    );
+    assert!(repo.findings().iter().any(|finding| {
+        finding.path == misplaced
+            && finding.rule == Rule::Structure
+            && finding.message.contains("only in deploy.yml")
+    }));
+}
+
+#[test]
+fn check_and_fixer_agree_on_all_four_terminal_delivery_refs() {
+    let repo = Repository::new();
+    let path = akros_config::proof::DEPLOY;
+    let fixture = include_str!("../../../tests/fixtures/terminal-notification.yml");
+    let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let stale = fixture.replace(&format!("@{old}"), &format!("@{new}"));
+    repo.write(
+        "akros.toml",
+        "version = 1\nstack = 'godot-game'\ndelivery = 'komizo'\n",
+    );
+    repo.write(
+        ".github/workflows/ops.yml",
+        format!(
+            "on: {{schedule: [{{cron: '0 0 * * *'}}]}}\npermissions: {{}}\njobs:\n{}",
+            delivery_job(
+                "operate",
+                &komizo("operations-packet.yml", new),
+                &format!("    with:\n      komizo-ref: {new}\n")
+            )
+        ),
+    );
+    repo.write(
+        "mise.toml",
+        MISE.replace("[tools]", "[tools]\n'github:nicodes/komizo' = '1.2.3'"),
+    );
+    repo.write(
+        "mise.lock",
+        format!("{LOCK}\n[[tools.'github:nicodes/komizo']]\nversion = '1.2.3'\n"),
+    );
+    repo.write(path, &stale);
+
+    let findings = repo.findings();
+    let stale_refs = findings.iter().filter(|finding| {
+        finding.delivery_cause() == Some(DeliveryCause::StaleRef) && names_fix(finding)
+    });
+    assert_eq!(stale_refs.count(), 4, "{findings:#?}");
+    let plan = akros_check::delivery_refs::plan(&repo.0).unwrap();
+    assert!(plan.refusals.is_empty(), "{:?}", plan.refusals);
+    assert_eq!(plan.changes.len(), 4);
+    assert!(plan.apply(&repo.0).failure.is_none());
+    assert_eq!(
+        fs::read_to_string(repo.0.join(path)).unwrap(),
+        fixture.replace(old, new)
+    );
+    let aligned = akros_check::delivery_refs::plan(&repo.0).unwrap();
+    assert!(aligned.changes.is_empty() && aligned.refusals.is_empty());
+    assert!(repo.findings().is_empty(), "{:#?}", repo.findings());
+}
+
+#[test]
 fn r_check_blacksmith_flex_is_only_for_scheduled_or_manual_workflows() {
     let repo = Repository::new();
     repo.write(

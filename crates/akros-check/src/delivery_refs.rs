@@ -1,4 +1,4 @@
-//! Align the `komizo-ref` input of each delegated job with the commit its workflow pins in `uses`.
+//! Align the `komizo-ref` input of each supported Komizo call with the commit it pins in `uses`.
 //! Dependabot updates only the `uses` pin, so the duplicated input falls behind until it is
 //! rewritten. The command edits exactly the values that `akros check` compares and nothing else.
 //!
@@ -9,8 +9,8 @@
 //! whole edited file parses to exactly the planned values. Planning parses a file at most
 //! `MAX_TARGETS + 2` times and reads each job's lines a fixed number of times.
 
-use crate::workflow::{CallFault, KomizoCall, OWNED_WORKFLOWS, is_commit_sha, komizo_call};
-use akros_config::parse_yaml;
+use crate::workflow::{CallFault, KomizoCall, OWNED_WORKFLOWS, komizo_call};
+use akros_config::{is_commit_sha, parse_yaml, proof};
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -384,11 +384,11 @@ fn plan_source(path: &str, source: &str) -> FilePlan {
     let mut compared = Vec::new();
     for (job_name, job) in jobs {
         match komizo_call(name, job_name, job) {
-            KomizoCall::None
-            | KomizoCall::Invalid {
+            KomizoCall::None => {}
+            KomizoCall::Invalid {
                 fault: CallFault::Route,
                 ..
-            } => {}
+            } if !proof::calls_notification(job) => {}
             KomizoCall::Invalid { key, message, .. } => plan
                 .refusals
                 .push(refusal(index.key_line(job_name, key), message)),
@@ -508,6 +508,15 @@ fn plan_source(path: &str, source: &str) -> FilePlan {
         if let Some(value) = expected.pointer_mut(&target.pointer) {
             *value = Value::String(pin.clone());
         }
+    }
+    // The notification participates only if the repaired Deploy workflow meets the same
+    // terminal job contract as the checker and merge robot.
+    if path == proof::DEPLOY
+        && jobs.values().any(proof::calls_notification)
+        && let Err(message) = proof::deploy_contract(&expected)
+    {
+        plan.refusals.push(refusal(1, message));
+        return plan;
     }
     let confirmed = same_outside(source, &rewritten, &bounds, pin.len())
         && parse(path, &rewritten).is_ok_and(|after| after == expected);

@@ -179,7 +179,7 @@ pub fn explain(id: &str) -> Option<&'static str> {
         ),
         (
             Rule::Structure,
-            "Keep the stack's required workflows. For Deploy main proof, configure delivery, run unconditional setup, build and full tests in a read-only job on main, and require that job's success for delivery. A follow-up may run on failure with only read or issues-write permissions, without creating a deployment or gating delivery. Watch Deploy by name alongside ci in merge.yml.",
+            "Keep the stack's required workflows. For Deploy main proof, configure delivery, run unconditional setup, build and full tests in a read-only job on main, and require that job's success for delivery. A local follow-up may run on failure with only read or issues-write permissions, without creating a deployment or gating delivery. The pinned Komizo notification is a terminal Deploy job. Give it contents: read and pass the tested delivery jobs' results, github.sha and the same pinned Komizo source. Watch Deploy by name alongside ci in merge.yml.",
         ),
         (
             Rule::Runners,

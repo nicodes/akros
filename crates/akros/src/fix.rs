@@ -6,8 +6,8 @@ use std::process::ExitCode;
 
 const USAGE: &str = "Usage: akros fix delivery-refs [--check] [--format json]
 
-Set the komizo-ref input of each job that delegates to a pinned Komizo workflow
-to the commit that job's uses pin names, which is the commit the workflow runs.
+Set the komizo-ref input of each supported Komizo call to its uses pin.
+This covers packet delivery and the terminal notification in Deploy.
 A komizo-ref deliberately set to another commit is moved back to the pin. Only
 the values akros check compares change, and every other byte of the file is
 kept. A value is changed only when written as komizo-ref: <value> on its own

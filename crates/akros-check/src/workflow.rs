@@ -2,7 +2,7 @@ use crate::trusted::{self, TRUSTED};
 use crate::{Check, DeliveryCause, Rule, Scope, delivery_refs};
 use akros_config::expression::{self, Token};
 use akros_config::proof::{self, triggers};
-use akros_config::{accepts_dispatch_inputs, read_yaml};
+use akros_config::{accepts_dispatch_inputs, is_commit_sha, read_yaml};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
@@ -69,22 +69,37 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>) {
 }
 
 fn check_main_proof(check: &mut Check<'_>) -> BTreeSet<String> {
-    let Ok(ci) = read_yaml(check.root, proof::CI) else {
-        return BTreeSet::new();
-    };
-    if triggers(ci.get("on")).contains("push") {
-        return BTreeSet::new();
-    }
-    if check.config.delivery.is_none() {
+    let uses_deploy =
+        read_yaml(check.root, proof::CI).is_ok_and(|ci| !triggers(ci.get("on")).contains("push"));
+    if uses_deploy && check.config.delivery.is_none() {
         check.report_required(Rule::Structure, proof::CI, 1,
             "Configure delivery in akros.toml to use Deploy as main proof when ci.yml has no push trigger");
         return BTreeSet::new();
     }
     let Ok(deploy) = read_yaml(check.root, proof::DEPLOY) else {
-        check.report_required(Rule::Structure, proof::CI, 1,
-            "Provide a readable deploy.yml to use Deploy as main proof when ci.yml has no push trigger");
+        if uses_deploy {
+            check.report_required(Rule::Structure, proof::CI, 1,
+                "Provide a readable deploy.yml to use Deploy as main proof when ci.yml has no push trigger");
+        }
         return BTreeSet::new();
     };
+    if !uses_deploy {
+        if !deploy["jobs"]
+            .as_object()
+            .is_some_and(|jobs| jobs.values().any(proof::calls_notification))
+        {
+            return BTreeSet::new();
+        }
+        if check.config.delivery.is_none() {
+            check.report_required(
+                Rule::Structure,
+                proof::DEPLOY,
+                1,
+                "Configure Komizo delivery in akros.toml to use the terminal notification",
+            );
+            return BTreeSet::new();
+        }
+    }
     let follow_ups = match proof::deploy_contract(&deploy) {
         Ok((_, follow_ups)) => follow_ups,
         Err(message) => {
@@ -92,6 +107,9 @@ fn check_main_proof(check: &mut Check<'_>) -> BTreeSet<String> {
             return BTreeSet::new();
         }
     };
+    if !uses_deploy {
+        return BTreeSet::new();
+    }
     let name = deploy["name"].as_str().unwrap_or(proof::DEPLOY);
     let path = ".github/workflows/merge.yml";
     if let Ok(merge) = read_yaml(check.root, path)
@@ -662,7 +680,34 @@ fn check_job(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let owned = owned_workflow(workflow);
-    let delegation = if owned {
+    let notification = proof::calls_notification(job);
+    if notification {
+        let uses_line = check.job_line(path, name, "uses");
+        if path != proof::DEPLOY {
+            check.report_required(
+                Rule::Structure,
+                path,
+                uses_line,
+                "Call the Komizo terminal notification only in deploy.yml",
+            );
+        }
+        if let Some(runner) = job.pointer("/with/notify-runner").and_then(Value::as_str)
+            && runner != "ubuntu-slim"
+            && (!allowed_runner(check, runner) || runner.ends_with(FLEX))
+        {
+            check.report_required(
+                Rule::Runners,
+                path,
+                uses_line,
+                format!(
+                    "Use an allowed runner for {name} and opt in to Blacksmith where installed"
+                ),
+            );
+        }
+    }
+    let delegation = if notification && path != proof::DEPLOY {
+        Delegation::TerminalNotification
+    } else if owned {
         delivery_delegation(workflow, name, job, triggers)
     } else {
         Delegation::Other
@@ -821,6 +866,7 @@ fn check_job(
 }
 
 /// Komizo delivery workflows that each app workflow may call, and the events it may run on.
+const DEPLOY_EVENTS: &[&str] = &["push", "workflow_dispatch"];
 const DELIVERY_ROUTES: &[(&str, &[&str], &[&str])] = &[
     (
         "deploy.yml",
@@ -829,7 +875,7 @@ const DELIVERY_ROUTES: &[(&str, &[&str], &[&str])] = &[
             "publish-packet.yml",
             "deploy-packet.yml",
         ],
-        &["push", "workflow_dispatch"],
+        DEPLOY_EVENTS,
     ),
     (
         "preview.yml",
@@ -1315,10 +1361,19 @@ pub(crate) fn komizo_call<'a>(workflow: &str, name: &str, job: &'a Value) -> Kom
             ),
         );
     }
-    let route = DELIVERY_ROUTES
+    if action == proof::NOTIFY && workflow != "deploy.yml" {
+        return invalid(
+            CallFault::Route,
+            "uses",
+            format!("Call the terminal Komizo notification in deploy.yml for job {name}"),
+        );
+    }
+    let events = DELIVERY_ROUTES
         .iter()
-        .find(|(file, providers, _)| *file == workflow && providers.contains(&provider));
-    let Some((_, _, events)) = route else {
+        .find(|(file, providers, _)| *file == workflow && providers.contains(&provider))
+        .map(|(_, _, events)| *events)
+        .or((action == proof::NOTIFY).then_some(DEPLOY_EVENTS));
+    let Some(events) = events else {
         let known: Vec<_> = DELIVERY_ROUTES
             .iter()
             .filter(|(_, providers, _)| providers.contains(&provider))
@@ -1366,6 +1421,8 @@ pub(crate) fn komizo_call<'a>(workflow: &str, name: &str, job: &'a Value) -> Kom
 enum Delegation {
     /// The job hands delivery to a pinned Komizo workflow.
     Delegates,
+    /// The job calls the notification whose terminal position is checked with the Deploy graph.
+    TerminalNotification,
     /// The job does not call a Komizo workflow, so the ordinary job rules apply.
     Other,
     /// The job calls a Komizo workflow but breaks the delegation contract.
@@ -1475,7 +1532,11 @@ fn delivery_delegation(
             ),
         );
     }
-    Delegation::Delegates
+    if proof::calls_notification(job) {
+        Delegation::TerminalNotification
+    } else {
+        Delegation::Delegates
+    }
 }
 
 fn delegates_ci(workflow: &str, job: &Value) -> bool {
@@ -1575,13 +1636,6 @@ fn check_use(check: &mut Check<'_>, path: &str, reference: &str) {
             format!("Use a GitHub major tag or a full commit SHA for {reference}"),
         );
     }
-}
-
-pub(crate) fn is_commit_sha(pin: &str) -> bool {
-    pin.len() == 40
-        && pin
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn calls_configuration_workflow(job: &Value) -> bool {

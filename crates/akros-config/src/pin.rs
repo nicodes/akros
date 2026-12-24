@@ -12,7 +12,7 @@ pub struct Pin {
 
 impl Pin {
     pub fn from_release(sha: &str, tag: ReleaseTag) -> Result<Self, Error> {
-        if !is_commit(sha) {
+        if !is_commit_sha(sha) {
             return Err(Error::new(PIN_PATH, "expected a 40-character commit SHA"));
         }
         Ok(Self {
@@ -43,7 +43,7 @@ impl Pin {
         let (action, sha) = reference.trim().rsplit_once('@').ok_or_else(|| {
             Error::new(PIN_PATH, "expected an action reference pinned to a commit")
         })?;
-        if action != ACTION || !is_commit(sha) {
+        if action != ACTION || !is_commit_sha(sha) {
             return Err(Error::new(
                 PIN_PATH,
                 format!("expected {ACTION} pinned to a 40-character commit SHA"),
@@ -98,7 +98,7 @@ impl ReleaseTag {
     }
 }
 
-fn is_commit(sha: &str) -> bool {
+pub fn is_commit_sha(sha: &str) -> bool {
     sha.len() == 40
         && sha
             .bytes()

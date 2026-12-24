@@ -154,6 +154,67 @@ fn fix_delivery_refs_rewrites_the_input_and_is_idempotent() {
 }
 
 #[test]
+fn fix_delivery_refs_updates_the_four_terminal_delivery_calls_together() {
+    let app = app();
+    let root = app.path();
+    fs::write(
+        root.join("akros.toml"),
+        "version = 1\nstack = 'godot-game'\ndelivery = 'komizo'\n",
+    )
+    .unwrap();
+    let fixture = include_str!("../../../tests/fixtures/terminal-notification.yml");
+    let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let stale = fixture.replace(&format!("@{old}"), &format!("@{PINNED}"));
+    fs::write(root.join(DEPLOY), &stale).unwrap();
+
+    let output = fix(root, &["delivery-refs", "--check", "--format=json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let preview = report(&output);
+    let jobs: Vec<_> = preview["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|change| change["job"].as_str().unwrap())
+        .collect();
+    assert_eq!(jobs, ["attest", "publish", "deploy", "notify"]);
+    assert_eq!(read(root, DEPLOY), stale);
+
+    let output = fix(root, &["delivery-refs"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(read(root, DEPLOY), fixture.replace(old, PINNED));
+    let output = fix(root, &["delivery-refs", "--check", "--format=json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(report(&output)["changes"], serde_json::json!([]));
+
+    for (invalid, reason) in [
+        (
+            stale.replace(
+                &format!("notify.yml@{PINNED}"),
+                &format!("notify.yml@{old}"),
+            ),
+            "pins more than one Komizo commit",
+        ),
+        (
+            stale.replace("revision: ${{ github.sha }}", "revision: ${{ github.ref }}"),
+            "pass the three upstream results",
+        ),
+    ] {
+        fs::write(root.join(DEPLOY), &invalid).unwrap();
+        let output = fix(root, &["delivery-refs"]);
+        assert_eq!(output.status.code(), Some(65), "{output:?}");
+        assert!(stdout(&output).contains(reason), "{output:?}");
+        assert_eq!(read(root, DEPLOY), invalid);
+    }
+
+    fs::remove_file(root.join(DEPLOY)).unwrap();
+    fs::write(root.join(OPS), &stale).unwrap();
+    let output = fix(root, &["delivery-refs"]);
+    assert_eq!(output.status.code(), Some(65), "{output:?}");
+    assert!(stdout(&output).contains("Call the terminal Komizo notification in deploy.yml"));
+    assert_eq!(read(root, OPS), stale);
+}
+
+#[test]
 fn fix_delivery_refs_reports_json_changes() {
     let app = app();
     let root = app.path();
