@@ -1,4 +1,4 @@
-use crate::{Error, Recipe};
+use crate::{Delivery, Error, Recipe, ReleaseTag, is_commit_sha};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 
@@ -8,6 +8,7 @@ pub struct Workflows {
     pub ci: Option<CiWorkflow>,
     pub merge: Option<MergeWorkflow>,
     pub release: Option<ReleaseWorkflow>,
+    pub deploy: Option<DeployWorkflow>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -28,6 +29,22 @@ pub enum MergeWorkflow {
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ReleaseWorkflow {
     GodotAddon(AddonRelease),
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum DeployWorkflow {
+    KomizoPrivateFixture(PrivateFixtureDeploy),
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateFixtureDeploy {
+    pub komizo_ref: String,
+    pub application: String,
+    pub core_ref: String,
+    pub core_release: String,
+    pub backup_ref: String,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -86,7 +103,12 @@ fn default_publish_timeout() -> u16 {
 }
 
 impl Workflows {
-    pub(super) fn validate(&self, version: u32, recipes: &[Recipe]) -> Result<(), Error> {
+    pub(super) fn validate(
+        &self,
+        version: u32,
+        recipes: &[Recipe],
+        delivery: Option<Delivery>,
+    ) -> Result<(), Error> {
         if self.merge.is_some() && version != 2 {
             return Err(Error::new(
                 "akros.toml:workflows.merge",
@@ -104,6 +126,57 @@ impl Workflows {
                 ));
             }
             release.validate()?;
+        }
+        if let Some(DeployWorkflow::KomizoPrivateFixture(deploy)) = &self.deploy {
+            if version != 2 || delivery != Some(Delivery::Komizo) {
+                return Err(Error::new(
+                    "akros.toml:workflows.deploy",
+                    "Generated private fixture Deploy requires version 2 with delivery = \"komizo\"",
+                ));
+            }
+            deploy.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl PrivateFixtureDeploy {
+    fn validate(&self) -> Result<(), Error> {
+        let invalid =
+            |field, message| Error::new(format!("akros.toml:workflows.deploy.{field}"), message);
+        for (field, sha) in [
+            ("komizo_ref", &self.komizo_ref),
+            ("core_ref", &self.core_ref),
+            ("backup_ref", &self.backup_ref),
+        ] {
+            if !is_commit_sha(sha) {
+                return Err(invalid(
+                    field,
+                    "Expected a lowercase 40-character commit SHA",
+                ));
+            }
+        }
+        if ReleaseTag::parse(&self.core_release).is_err() {
+            return Err(invalid(
+                "core_release",
+                "Expected a release tag in vX.Y.Z format",
+            ));
+        }
+        if self.application.len() > 63
+            || !self
+                .application
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_lowercase)
+            || !self
+                .application
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        {
+            return Err(invalid(
+                "application",
+                "Expected a Komizo application name of up to 63 lowercase letters, digits or hyphens",
+            ));
         }
         Ok(())
     }

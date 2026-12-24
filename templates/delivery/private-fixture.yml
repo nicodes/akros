@@ -1,0 +1,181 @@
+name: Private fixture packet
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Expected merged main revision
+        type: string
+
+permissions: {}
+
+jobs:
+  build-test:
+    name: Build and test delivery
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      packet: ${{ steps.packet.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Confirm dispatched source
+        if: inputs.source != ''
+        env:
+          EXPECTED_SOURCE: ${{ inputs.source }}
+        run: test "$GITHUB_SHA" = "$EXPECTED_SOURCE"
+      - uses: ./.akros
+      - run: mise run setup
+      - run: mise run build
+      - run: mise run test
+      - name: Build the source-bound PostgreSQL OCI archive
+        run: bash tests/build_stateful_oci.sh
+      - name: Assemble the tested fixture packet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: komizo packet build deploy/packet.toml .artifacts/delivery
+      - id: packet
+        uses: actions/upload-artifact@v7
+        with:
+          name: komizo-packet-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/delivery/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    name: Attest packet
+    needs: build-test
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: nicodes/komizo/.github/workflows/attest-packet-private.yml@@KOMIZO_REF@
+    with:
+      komizo-ref: '@KOMIZO_REF@'
+      packet-artifact-id: ${{ needs.build-test.outputs.packet }}
+
+  publish:
+    needs: [build-test, attest]
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+      attestations: read
+    uses: nicodes/komizo/.github/workflows/publish-packet.yml@@KOMIZO_REF@
+    with:
+      komizo-ref: '@KOMIZO_REF@'
+      packet-artifact-id: ${{ needs.build-test.outputs.packet }}
+      proof-artifact-id: ${{ needs.attest.outputs.proof-artifact-id }}
+      application: '@APPLICATION@'
+
+  verify-registry:
+    name: Verify the fixture registry with read authority
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      host-inputs: ${{ steps.host-inputs.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+        with:
+          task: binary-only
+      - uses: actions/checkout@v7
+        with:
+          repository: nicodes/komizo
+          ref: '@KOMIZO_REF@'
+          persist-credentials: false
+          path: _packet_actions
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.publish.outputs.publication-artifact-id }}
+          path: published
+      - name: Confirm the published manifest and archive digest
+        env:
+          PACKET_REGISTRY_TOKEN: ${{ github.token }}
+        run: python3 -I -B tests/verify_packet_registry.py
+      - name: Check out the reviewed backup provider
+        uses: actions/checkout@v7
+        with:
+          repository: nicodes/komizo
+          ref: '@BACKUP_REF@'
+          persist-credentials: false
+          fetch-depth: 0
+          path: _backup_source
+      - uses: actions/checkout@v7
+        with:
+          repository: nicodes/komizo
+          ref: '@CORE_REF@'
+          persist-credentials: false
+          sparse-checkout: |
+            tests/support
+            tests/fixtures/native_host
+          path: _komizo_core
+      - name: Prepare the signed disposable host inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tests/prepare_disposable_host_inputs.sh '@CORE_REF@' '@CORE_RELEASE@' '@BACKUP_REF@'
+      - id: host-inputs
+        uses: actions/upload-artifact@v7
+        with:
+          name: fixture-host-inputs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: host-inputs/
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy-fixture:
+    name: Deploy to an owned disposable host
+    needs: [publish, verify-registry]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: packet-fixture
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+        with:
+          task: binary-only
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.verify-registry.outputs.host-inputs }}
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.publish.outputs.publication-artifact-id }}
+          path: published
+      - name: Install the verified backup provider bundle
+        run: bash tests/install_disposable_backup_provider.sh '@BACKUP_REF@'
+      - name: Prepare the disposable runner's KVM tools
+        run: bash tests/prepare_disposable_kvm.sh
+      - name: Activate the published packet and compare the HTTPS body
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KOMIZO_REGISTRY_USER: ${{ github.repository_owner }}
+          KOMIZO_REGISTRY_TOKEN: ${{ github.token }}
+        run: python3 -I -B tests/disposable_host.py
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fixture-host-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .artifacts/disposable-deployment/activation.json
+            .artifacts/disposable-deployment/cleanup.json
+            .artifacts/disposable-deployment/console.log
+          if-no-files-found: warn
+          retention-days: 7

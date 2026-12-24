@@ -71,6 +71,9 @@ pub(super) fn check(check: &mut Check<'_>, paths: &BTreeSet<String>, unavailable
 }
 
 fn check_main_proof(check: &mut Check<'_>, unavailable: &BTreeSet<&str>) -> BTreeSet<String> {
+    if unavailable.contains(proof::DEPLOY) {
+        return BTreeSet::new();
+    }
     let uses_deploy = !unavailable.contains(proof::CI)
         && read_yaml(check.root, proof::CI)
             .is_ok_and(|ci| !triggers(ci.get("on")).contains("push"));

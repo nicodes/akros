@@ -161,6 +161,29 @@ Set `environment` to the existing release environment when the publication job u
 
 Use `tag_prefix` for a prefix other than `v`. `mode` defaults to `bump` and supports `plugin` to read the version directly. In bump mode, `initial = "bump"` uses `0.0.0` as the baseline when there are no prior tags. Set `resume = true` when the repository supports resuming an exact tagged release. Timeouts are in minutes. `validation_timeout` defaults to 20 and `publish_timeout` defaults to 10. Set `checksum = false` for a release without a separate checksum asset. List the basenames of extra attested files in `dist` under `evidence_assets`.
 
+For a private disposable fixture with version 2 and `delivery = "komizo"`, declare its existing packet application and immutable provider inputs.
+
+```toml
+[workflows.deploy]
+kind = "komizo-private-fixture"
+komizo_ref = "1111111111111111111111111111111111111111"
+application = "example-fixture"
+core_ref = "2222222222222222222222222222222222222222"
+core_release = "v0.7.1"
+backup_ref = "3333333333333333333333333333333333333333"
+```
+
+Use full commit SHAs and set `core_release` to the release tag for `core_ref`. The profile writes `.github/workflows/deploy.yml` for the existing `packet-fixture` environment. Its repository-owned scripts have fixed entrypoints.
+
+| Script in `tests/` | Arguments in order |
+| --- | --- |
+| `build_stateful_oci.sh` | None |
+| `verify_packet_registry.py` | None |
+| `prepare_disposable_host_inputs.sh` | Core commit, Core release tag, backup commit |
+| `install_disposable_backup_provider.sh` | Backup commit |
+| `prepare_disposable_kvm.sh` | None |
+| `disposable_host.py` | None |
+
 ### Generated native Rust CI
 
 For a version 2 configuration with a `rust-cli` recipe, select `ci = "rust-cli-native"` in `[workflows]` to generate the inline native CI workflow. This profile runs the `Test` job and five native jobs for Linux x86-64 and ARM64, macOS x86-64 and ARM64, and Windows x86-64. It uses the repository's existing Mise tasks and Cargo download cache.
