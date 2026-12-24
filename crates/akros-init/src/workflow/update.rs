@@ -69,9 +69,9 @@ pub fn update(
     let mut changed = Vec::new();
     let mut planned = Vec::new();
     let mut plan = |path, previous: Option<Snapshot>, contents: String| {
-        if !previous
+        if previous
             .as_ref()
-            .is_some_and(|file| file.contents == contents.as_bytes())
+            .is_none_or(|file| file.contents != contents.as_bytes())
         {
             changed.push(path);
             planned.push(Change {
