@@ -73,9 +73,10 @@ pub enum CiWorkflow {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum CiOptions {
     WebsiteCheck(WebsiteCheck),
+    WebsiteCheckInline {},
     PreparedApplication(PreparedApplication),
 }
 
@@ -150,11 +151,23 @@ pub enum SecurityWorkflow {
     DependencyAdvisory {
         daily_at_utc: DailyUtcTime,
     },
+    WebsiteAdvisory {
+        daily_at_utc: DailyUtcTime,
+        task: WebsiteAdvisoryTask,
+    },
     GodotAddon {
         daily_at_utc: DailyUtcTime,
         timeout_minutes: u16,
         preparation: GodotSecurityPreparation,
     },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebsiteAdvisoryTask {
+    #[serde(rename = "test:security")]
+    TestSecurity,
+    Vuln,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -360,6 +373,17 @@ impl Workflows {
                     "Generated dependency advisory Security requires configuration version 2",
                 ));
             }
+            Some(SecurityWorkflow::WebsiteAdvisory { .. })
+                if version != 2
+                    || !recipes
+                        .iter()
+                        .any(|recipe| recipe.name == "typescript-website") =>
+            {
+                return Err(Error::new(
+                    "akros.toml:workflows.security",
+                    "Generated website advisory Security requires a version 2 typescript-website recipe",
+                ));
+            }
             Some(SecurityWorkflow::GodotAddon {
                 timeout_minutes, ..
             }) => {
@@ -430,7 +454,7 @@ impl CiWorkflow {
                 "rust-cli",
             ),
             Self::JavascriptPackage => ("javascript-package", "github-actions"),
-            Self::Configured(CiOptions::WebsiteCheck(_)) => {
+            Self::Configured(CiOptions::WebsiteCheck(_) | CiOptions::WebsiteCheckInline {}) => {
                 if recipes.iter().any(|entry| {
                     entry.path == "."
                         && matches!(entry.name.as_str(), "github-actions" | "typescript-website")

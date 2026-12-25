@@ -6,6 +6,7 @@ use std::process::Command;
 
 const ROOT_RECIPE: &str = "version = 2\n[[recipes]]\nname = 'github-actions'\npath = '.'\n";
 const DECLARATION: &str = "[workflows.ci]\nkind = 'website-check'\n";
+const INLINE_DECLARATION: &str = "[workflows.ci]\nkind = 'website-check-inline'\n";
 
 #[test]
 fn website_ci_renders_and_checks_the_typed_profiles() {
@@ -129,6 +130,27 @@ fn website_ci_renders_and_checks_the_typed_profiles() {
 }
 
 #[test]
+fn inline_website_ci_renders_and_reports_drift() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let config = Config::parse(&format!("{ROOT_RECIPE}{INLINE_DECLARATION}")).unwrap();
+    assert_eq!(check_ci(root, &config).unwrap(), Some(Drift::Missing));
+    assert_eq!(render(root, &config).unwrap(), [CI]);
+    let path = root.join(CI);
+    let source = fs::read_to_string(&path).unwrap();
+    assert!(source.contains("test \"$GITHUB_ACTOR\" = 'github-actions[bot]'"));
+    assert!(source.contains("      - run: mise run setup\n      - run: mise run check\n"));
+    assert_eq!(check_ci(root, &config).unwrap(), None);
+    assert!(render(root, &config).unwrap().is_empty());
+    fs::write(
+        &path,
+        source.replace("    timeout-minutes: 40", "    timeout-minutes: 41"),
+    )
+    .unwrap();
+    assert_eq!(check_ci(root, &config).unwrap(), Some(Drift::Edited));
+}
+
+#[test]
 fn website_ci_rejects_unsupported_recipes_and_options() {
     for config in [
         format!("version = 1\nstack = 'github-actions'\n{DECLARATION}context = 'test'\n"),
@@ -145,6 +167,8 @@ fn website_ci_rejects_unsupported_recipes_and_options() {
         format!("{ROOT_RECIPE}{DECLARATION}context = 'test'\nartifact = 'arbitrary'\n"),
         format!("{ROOT_RECIPE}{DECLARATION}context = 'test'\npath = 'docs'\n"),
         format!("{ROOT_RECIPE}[workflows]\nci = 'website-check'\n"),
+        format!("{ROOT_RECIPE}{INLINE_DECLARATION}context = 'ci'\n"),
+        format!("{ROOT_RECIPE}{INLINE_DECLARATION}artifact = 'tested-site'\n"),
     ] {
         let error = Config::parse(&config).unwrap_err();
         assert!(error.to_string().contains("workflows.ci"), "{error}");

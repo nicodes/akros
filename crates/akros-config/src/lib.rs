@@ -14,7 +14,8 @@ pub use workflows::{
     DocumentationWorkflow, GodotSecurityPreparation, MaintenanceToolsSchedule, MaintenanceWorkflow,
     MergeWorkflow, NativeCliRelease, PreparedApplication, PreviewSignalRunner,
     PrivateFixtureDeploy, PrivateGameDeploy, QualificationReports, ReleaseInitial, ReleaseMode,
-    ReleaseWorkflow, SecurityWorkflow, WebsiteArtifact, WebsiteCheck, WebsiteContext, Workflows,
+    ReleaseWorkflow, SecurityWorkflow, WebsiteAdvisoryTask, WebsiteArtifact, WebsiteCheck,
+    WebsiteContext, Workflows,
 };
 
 pub use document::{accepts_dispatch_inputs, parse_toml, parse_yaml, read_toml, read_yaml};

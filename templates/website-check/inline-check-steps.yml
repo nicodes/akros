@@ -1,0 +1,14 @@
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTOR" = 'github-actions[bot]'
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "$AKROS_BASE"
+          test "$(git rev-parse HEAD)" = "$AKROS_BASE"
+          [[ "$AKROS_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          git -c user.name=Akros -c user.email=akros@example.invalid -c commit.gpgsign=false \
+            merge --no-ff --no-edit "$AKROS_HEAD"
+          test "$(git show -s --format=%P HEAD)" = "$AKROS_BASE $AKROS_HEAD"
+          printf 'tree=%s\n' "$(git show -s --format=%T HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: ./.akros
+      - run: mise run setup
+      - run: mise run check

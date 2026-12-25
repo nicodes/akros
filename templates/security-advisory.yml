@@ -25,4 +25,4 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.akros
-      - run: mise run test:security
+@SETUP@      - run: mise run @TASK@

@@ -166,6 +166,8 @@ context = "test"
 
 Use `context = "test"` for the `Test` check or `context = "ci"` for the `ci` check. The single job runs `mise run setup` and `mise run check` on `ubuntu-24.04` with a 40-minute timeout. If the existing check stages the website under `.artifacts/dist/` and uploads it for validation, add `artifact = "tested-site"`. The job uploads that directory, including hidden files, for seven days. It fails on an empty artifact. Site publishing stays with the repository's delivery provider.
 
+Set `kind = "website-check-inline"` under `[workflows.ci]` for the fixed `Test` workflow that prepares dependency merges inline and runs the existing Mise setup and check tasks.
+
 The `workflow render` and `workflow check` commands use the Akros release pinned in `.akros/action.yml`. Update the pin to a release that supports each declaration before opting in or in the same commit. Run `akros workflow render`, review the declared workflow files and commit them with the declarations.
 
 Run `akros workflow check` to compare the checked-in files with their templates byte for byte. If your CI already runs `akros check`, that check reports drift as `C-WORKFLOW-DRIFT`. Declare each workflow only when its template matches the repository's existing behavior.
@@ -264,6 +266,8 @@ daily_at_utc = "04:07"
 Use a daily UTC time in `HH:MM` format. The workflow keeps the input-free manual dispatch and the audit job on `main`. It runs the repository's Mise setup and security tasks. If the job fails, it comments on an open issue titled `Security checks failed` or creates an issue with that title.
 
 For a read-only advisory job in a version 2 configuration, use `kind = "dependency-advisory"` in the same table. The `Dependency advisories` job runs `mise run test:security` on `main` with `MISE_LOCKED=true`, `contents: read` and a 20-minute timeout. Keep the task in the repository.
+
+For a `typescript-website` recipe that runs setup before the advisory check, set `kind = "website-advisory"`, `daily_at_utc`, and `task = "test:security"` or `task = "vuln"` in `[workflows.security]`.
 
 For a version 2 configuration with a `godot-addon` recipe, declare the existing daily audit as follows.
 
