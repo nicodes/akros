@@ -14,6 +14,15 @@ const RUST_TOOLS: &str = include_str!("../../../templates/rust-cli/mise.toml");
 const JS_TOOLS: &str = include_str!("../../../templates/react-native/mise.toml");
 const GODOT_TOOLS: &str = include_str!("../../../templates/godot-game/mise.toml");
 const ACTIONS_TOOLS: &str = include_str!("../../../templates/github-actions/mise.toml");
+const GODOT_ADDON_CI: &str =
+    include_str!("../../../templates/godot-addon/.github/workflows/ci.yml");
+const GODOT_ADDON_SETUP: &str = "      - name: Setup\n        run: mise run setup\n";
+const GODOT_ADDON_SETUP_TOKEN: &str = concat!(
+    "      - name: Setup\n",
+    "        run: mise run setup\n",
+    "        env:\n",
+    "          GITHUB_TOKEN: ${{ github.token }}\n",
+);
 const NATIVE_CI: &str = include_str!("../../../templates/rust-cli/native/ci.yml");
 const NATIVE_CARGO_CACHE: &str = "          cache: cargo\n";
 const NATIVE_TRUSTED_WINDOWS_CACHE: &str = concat!(
@@ -41,8 +50,20 @@ const DELIVERY_WORKFLOWS: &[&str] = &[".github/workflows/deploy.yml", ".github/w
 
 pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
     let template = match config.workflows.ci? {
-        CiWorkflow::GodotAddon => {
-            include_str!("../../../templates/godot-addon/.github/workflows/ci.yml")
+        CiWorkflow::GodotAddon => GODOT_ADDON_CI,
+        CiWorkflow::GodotAddon20Minutes => {
+            return Some(Cow::Owned(godot_addon_ci(
+                GODOT_ADDON_CI,
+                20,
+                GODOT_ADDON_SETUP,
+            )));
+        }
+        CiWorkflow::GodotAddon40MinutesSetupToken => {
+            return Some(Cow::Owned(godot_addon_ci(
+                GODOT_ADDON_CI,
+                40,
+                GODOT_ADDON_SETUP_TOKEN,
+            )));
         }
         CiWorkflow::GodotAppSourceBound => {
             include_str!("../../../templates/godot-app/source-bound/ci.yml")
@@ -82,6 +103,17 @@ pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
         }
     };
     Some(Cow::Borrowed(template))
+}
+
+fn godot_addon_ci(template: &str, timeout_minutes: u8, setup: &str) -> String {
+    let template = canonical_workflow(Cow::Borrowed(template));
+    template
+        .replacen(
+            "    timeout-minutes: 45\n",
+            &format!("    timeout-minutes: {timeout_minutes}\n"),
+            1,
+        )
+        .replacen(GODOT_ADDON_SETUP, setup, 1)
 }
 
 fn prepared_application_ci(reports: QualificationReports) -> String {
@@ -619,7 +651,28 @@ fn dependabot(recipes: &[Recipe]) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{NATIVE_CI, NATIVE_TRUSTED_WINDOWS_CACHE, native_ci_six_platform};
+    use super::{
+        GODOT_ADDON_CI, GODOT_ADDON_SETUP, GODOT_ADDON_SETUP_TOKEN, NATIVE_CI,
+        NATIVE_TRUSTED_WINDOWS_CACHE, godot_addon_ci, native_ci_six_platform,
+    };
+
+    #[test]
+    fn godot_addon_variants_render_from_lf_and_crlf_templates() {
+        let lf = GODOT_ADDON_CI.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        for (timeout, setup, token_count) in
+            [(20, GODOT_ADDON_SETUP, 0), (40, GODOT_ADDON_SETUP_TOKEN, 1)]
+        {
+            let actual = godot_addon_ci(&lf, timeout, setup);
+            assert_eq!(godot_addon_ci(&crlf, timeout, setup), actual);
+            assert!(actual.contains(&format!("    timeout-minutes: {timeout}\n")));
+            assert!(actual.contains("    permissions:\n      contents: read\n"));
+            assert_eq!(
+                actual.matches("GITHUB_TOKEN: ${{ github.token }}").count(),
+                token_count
+            );
+        }
+    }
 
     #[test]
     fn native_windows_cache_renders_from_lf_and_crlf_templates() {

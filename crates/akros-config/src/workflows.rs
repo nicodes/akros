@@ -56,6 +56,10 @@ pub enum DocumentationHistory {
 #[serde(rename_all = "kebab-case")]
 pub enum CiWorkflow {
     GodotAddon,
+    #[serde(rename = "godot-addon-20-minutes")]
+    GodotAddon20Minutes,
+    #[serde(rename = "godot-addon-40-minutes-setup-token")]
+    GodotAddon40MinutesSetupToken,
     GodotAppSourceBound,
     RustCliNative,
     RustCliNativeSixPlatform,
@@ -400,6 +404,10 @@ impl CiWorkflow {
     fn validate(self, version: u32, recipes: &[Recipe]) -> Result<(), Error> {
         let (profile, recipe) = match self {
             Self::GodotAddon => ("godot-addon", "godot-addon"),
+            Self::GodotAddon20Minutes => ("godot-addon-20-minutes", "godot-addon"),
+            Self::GodotAddon40MinutesSetupToken => {
+                ("godot-addon-40-minutes-setup-token", "godot-addon")
+            }
             Self::GodotAppSourceBound => {
                 if recipes
                     .iter()
