@@ -1,3 +1,4 @@
+use crate::workflow::canonical_workflow;
 use crate::{DELIVERY_TOOL, Result, apply, plan_change, read_existing, template};
 use akros_config::{
     CiOptions, CiWorkflow, Config, Delivery, Pin, QualificationReports, Recipe, Stack,
@@ -49,18 +50,21 @@ pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
         CiWorkflow::RustCliNative => NATIVE_CI,
         CiWorkflow::RustCliNativeSixPlatform => {
             return Some(Cow::Owned(native_ci_six_platform(
+                NATIVE_CI,
                 "macos-26",
                 NATIVE_CARGO_CACHE,
             )));
         }
         CiWorkflow::RustCliNativeSixPlatformMacos15 => {
             return Some(Cow::Owned(native_ci_six_platform(
+                NATIVE_CI,
                 "macos-15",
                 NATIVE_CARGO_CACHE,
             )));
         }
         CiWorkflow::RustCliNativeSixPlatformMacos15WindowsCache => {
             return Some(Cow::Owned(native_ci_six_platform(
+                NATIVE_CI,
                 "macos-15",
                 NATIVE_TRUSTED_WINDOWS_CACHE,
             )));
@@ -96,13 +100,14 @@ fn prepared_application_ci(reports: QualificationReports) -> String {
         .replace("@QUALIFICATION_PATHS@", paths)
 }
 
-fn native_ci_six_platform(darwin_arm_runner: &str, native_cache: &str) -> String {
+fn native_ci_six_platform(template: &str, darwin_arm_runner: &str, native_cache: &str) -> String {
     const MATRIX_START: &str = "        include:";
     const MATRIX_END: &str = "    runs-on: ${{ matrix.runner }}";
     const MATRIX: &str =
         include_str!("../../../templates/rust-cli/native/ci-matrix-six-platform.yml");
 
-    let (before, matrix_and_job) = NATIVE_CI
+    let template = canonical_workflow(Cow::Borrowed(template));
+    let (before, matrix_and_job) = template
         .split_once(MATRIX_START)
         .expect("native CI has a matrix include list");
     let (_, after) = matrix_and_job
@@ -610,4 +615,22 @@ fn dependabot(recipes: &[Recipe]) -> Result<String> {
         }));
     }
     Ok(serde_saphyr::to_string(&document)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NATIVE_CI, NATIVE_TRUSTED_WINDOWS_CACHE, native_ci_six_platform};
+
+    #[test]
+    fn native_windows_cache_renders_from_lf_and_crlf_templates() {
+        let lf = NATIVE_CI.replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        let expected = native_ci_six_platform(&lf, "macos-15", NATIVE_TRUSTED_WINDOWS_CACHE);
+
+        assert!(expected.contains(NATIVE_TRUSTED_WINDOWS_CACHE));
+        assert_eq!(
+            native_ci_six_platform(&crlf, "macos-15", NATIVE_TRUSTED_WINDOWS_CACHE),
+            expected
+        );
+    }
 }

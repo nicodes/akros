@@ -109,9 +109,9 @@ impl Workflow {
     }
 }
 
-fn canonical_workflow(rendered: Cow<'_, str>) -> Cow<'_, str> {
-    // Templates can inherit the build checkout's line endings. Compare caller files
-    // with the same bytes on every platform by normalizing only generated output.
+pub(crate) fn canonical_workflow(rendered: Cow<'_, str>) -> Cow<'_, str> {
+    // Embedded templates can inherit the build checkout's line endings.
+    // Normalize them for line-based substitutions and compare generated output as LF.
     if rendered.contains("\r\n") {
         Cow::Owned(rendered.replace("\r\n", "\n"))
     } else {
