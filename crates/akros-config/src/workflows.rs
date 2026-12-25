@@ -13,6 +13,13 @@ pub struct Workflows {
     pub documentation: Option<DocumentationWorkflow>,
     pub maintenance: Option<MaintenanceWorkflow>,
     pub preview_signal: Option<PreviewSignalRunner>,
+    pub source_checks: Option<SourceChecksWorkflow>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceChecksWorkflow {
+    BashScript,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -52,7 +59,7 @@ pub enum DocumentationHistory {
     Full,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum CiWorkflow {
     GodotAddon,
@@ -72,12 +79,54 @@ pub enum CiWorkflow {
     Configured(CiOptions),
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum CiOptions {
     WebsiteCheck(WebsiteCheck),
     WebsiteCheckInline {},
     PreparedApplication(PreparedApplication),
+    RustCliNativeFourPlatform(NativeFourPlatform),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NativeFourPlatform {
+    pub advisory_env: NativeAdvisoryEnv,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub struct NativeAdvisoryEnv(String);
+
+impl NativeAdvisoryEnv {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for NativeAdvisoryEnv {
+    type Error = &'static str;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        let invalid = "expected an uppercase product prefix followed by _RUN_ADVISORIES";
+        let prefix = name.strip_suffix("_RUN_ADVISORIES").ok_or(invalid)?;
+        if !prefix
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_uppercase)
+            || prefix.len() > 32
+            || !prefix
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            || matches!(
+                prefix,
+                "AKROS" | "ACTIONS" | "CI" | "GITHUB" | "INPUT" | "MISE" | "RUNNER"
+            )
+        {
+            return Err(invalid);
+        }
+        Ok(Self(name))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -292,7 +341,7 @@ impl Workflows {
         recipes: &[Recipe],
         delivery: Option<Delivery>,
     ) -> Result<(), Error> {
-        if let Some(ci) = self.ci {
+        if let Some(ci) = &self.ci {
             ci.validate(version, recipes)?;
         }
         if self.merge.is_some() && version != 2 {
@@ -414,6 +463,12 @@ impl Workflows {
                 "Generated Maintenance requires configuration version 2",
             ));
         }
+        if self.source_checks.is_some() && version != 2 {
+            return Err(Error::new(
+                "akros.toml:workflows.source_checks",
+                "Generated Source checks requires configuration version 2",
+            ));
+        }
         if self.preview_signal.is_some() && (version != 2 || delivery != Some(Delivery::Komizo)) {
             return Err(Error::new(
                 "akros.toml:workflows.preview_signal",
@@ -425,7 +480,7 @@ impl Workflows {
 }
 
 impl CiWorkflow {
-    fn validate(self, version: u32, recipes: &[Recipe]) -> Result<(), Error> {
+    fn validate(&self, version: u32, recipes: &[Recipe]) -> Result<(), Error> {
         let (profile, recipe) = match self {
             Self::GodotAddon => ("godot-addon", "godot-addon"),
             Self::GodotAddon20Minutes => ("godot-addon-20-minutes", "godot-addon"),
@@ -445,6 +500,9 @@ impl CiWorkflow {
                 ));
             }
             Self::RustCliNative => ("rust-cli-native", "rust-cli"),
+            Self::Configured(CiOptions::RustCliNativeFourPlatform(_)) => {
+                ("rust-cli-native-four-platform", "rust-cli")
+            }
             Self::RustCliNativeSixPlatform => ("rust-cli-native-six-platform", "rust-cli"),
             Self::RustCliNativeSixPlatformMacos15 => {
                 ("rust-cli-native-six-platform-macos-15", "rust-cli")

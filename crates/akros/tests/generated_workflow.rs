@@ -39,6 +39,51 @@ fn fixture(config: &str) -> tempfile::TempDir {
     app
 }
 
+#[test]
+fn source_checks_are_opt_in_and_use_the_fixed_script() {
+    let default = Config::parse(CONFIG).unwrap();
+    assert!(Workflow::SourceChecks.template(&default).is_none());
+    let config = Config::parse(&format!(
+        "{CONFIG}[workflows]\nsource_checks = 'bash-script'\n"
+    ))
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let workflow = Workflow::SourceChecks;
+    assert_eq!(
+        workflow.check(root.path(), &config).unwrap(),
+        Some(Drift::Missing)
+    );
+    assert_eq!(render(root.path(), &config).unwrap(), [workflow.path()]);
+    let path = root.path().join(workflow.path());
+    let output = fs::read_to_string(&path).unwrap();
+    let document = parse_yaml(workflow.path(), &output).unwrap();
+    assert_eq!(
+        document["on"],
+        json!({
+            "pull_request": {"types": ["opened", "synchronize", "reopened", "ready_for_review"]}
+        })
+    );
+    let job = &document["jobs"]["source-checks"];
+    assert_eq!(job["permissions"], json!({"contents": "read"}));
+    assert_eq!(job["runs-on"], "ubuntu-24.04");
+    assert_eq!(job["timeout-minutes"], 5);
+    assert_eq!(job["steps"][1]["with"]["task"], "binary-only");
+    assert_eq!(job["steps"][2]["run"], "akros check");
+    assert_eq!(job["steps"][3]["run"], "bash -e scripts/source-checks.sh");
+    assert_eq!(workflow.check(root.path(), &config).unwrap(), None);
+    fs::write(path, output + "# edited\n").unwrap();
+    assert_eq!(
+        workflow.check(root.path(), &config).unwrap(),
+        Some(Drift::Edited)
+    );
+    assert!(
+        Config::parse(&format!(
+            "{CONFIG}[workflows]\nsource_checks = 'other.sh'\n"
+        ))
+        .is_err()
+    );
+}
+
 fn drift_findings(root: &Path) -> Vec<akros_check::Finding> {
     akros_check::check(root)
         .unwrap()
@@ -70,7 +115,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
     assert_eq!(drift_findings(root).len(), 1);
 
     let declarations = format!(
-        "{DECLARATION}merge = 'ci'\npreview_signal = 'ubuntu-24.04'\n{RELEASE}validation_timeout = 25\n\n[workflows.deploy]\nkind = 'komizo-private-fixture'\nkomizo_ref = '{}'\napplication = 'example-fixture'\ncore_ref = '{}'\ncore_release = 'v1.0.0'\nbackup_ref = '{}'\n\n[workflows.security]\nkind = 'rust-cli-native'\ndaily_at_utc = '04:07'\n\n[workflows.documentation]\nhistory = 'full'\n\n[workflows.maintenance]\nkind = 'tools'\nschedule = 'daily'\n",
+        "{DECLARATION}merge = 'ci'\npreview_signal = 'ubuntu-24.04'\nsource_checks = 'bash-script'\n{RELEASE}validation_timeout = 25\n\n[workflows.deploy]\nkind = 'komizo-private-fixture'\nkomizo_ref = '{}'\napplication = 'example-fixture'\ncore_ref = '{}'\ncore_release = 'v1.0.0'\nbackup_ref = '{}'\n\n[workflows.security]\nkind = 'rust-cli-native'\ndaily_at_utc = '04:07'\n\n[workflows.documentation]\nhistory = 'full'\n\n[workflows.maintenance]\nkind = 'tools'\nschedule = 'daily'\n",
         "a".repeat(40),
         "b".repeat(40),
         "c".repeat(40)
@@ -98,6 +143,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
         Workflow::Documentation.path(),
         Workflow::Maintenance.path(),
         Workflow::PreviewSignal.path(),
+        Workflow::SourceChecks.path(),
     ];
     assert_eq!(
         update(root, &target, Some(&declarations), false, target_render).unwrap(),
@@ -117,6 +163,7 @@ fn workflow_update_previews_and_applies_only_the_candidate_pin_and_declared_work
     assert!(!root.join(Workflow::Security.path()).exists());
     assert!(!root.join(Workflow::Maintenance.path()).exists());
     assert!(!root.join(Workflow::PreviewSignal.path()).exists());
+    assert!(!root.join(Workflow::SourceChecks.path()).exists());
 
     assert_eq!(
         update(root, &target, Some(&declarations), true, target_render).unwrap(),

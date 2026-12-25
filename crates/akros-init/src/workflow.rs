@@ -3,7 +3,7 @@ use akros_config::{
     AddonRelease, Config, DeployWorkflow, DocumentationHistory, GodotSecurityPreparation,
     MaintenanceToolsSchedule, MaintenanceWorkflow, MergeWorkflow, NativeCliRelease,
     PreviewSignalRunner, PrivateFixtureDeploy, PrivateGameDeploy, ReleaseInitial, ReleaseMode,
-    ReleaseWorkflow, SecurityWorkflow, WebsiteAdvisoryTask,
+    ReleaseWorkflow, SecurityWorkflow, SourceChecksWorkflow, WebsiteAdvisoryTask,
     proof::{CI, DEPLOY},
 };
 use std::borrow::Cow;
@@ -27,10 +27,11 @@ pub enum Workflow {
     Documentation,
     Maintenance,
     PreviewSignal,
+    SourceChecks,
 }
 
 impl Workflow {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Ci,
         Self::Merge,
         Self::Release,
@@ -39,6 +40,7 @@ impl Workflow {
         Self::Documentation,
         Self::Maintenance,
         Self::PreviewSignal,
+        Self::SourceChecks,
     ];
 
     pub const fn path(self) -> &'static str {
@@ -51,6 +53,7 @@ impl Workflow {
             Self::Documentation => ".github/workflows/documentation-policy.yml",
             Self::Maintenance => ".github/workflows/maintenance.yml",
             Self::PreviewSignal => ".github/workflows/preview-signal.yml",
+            Self::SourceChecks => ".github/workflows/source-checks.yml",
         }
     }
 
@@ -83,6 +86,12 @@ impl Workflow {
                 Cow::Owned(format!("{HEADER}{body}"))
             }
             Self::Maintenance => Cow::Owned(maintenance_workflow(config.workflows.maintenance?)),
+            Self::SourceChecks => match config.workflows.source_checks? {
+                SourceChecksWorkflow::BashScript => Cow::Owned(format!(
+                    "{HEADER}{}",
+                    include_str!("../../../templates/source-checks.yml")
+                )),
+            },
             Self::PreviewSignal => {
                 let runner = match config.workflows.preview_signal? {
                     PreviewSignalRunner::Blacksmith => "blacksmith-2vcpu-ubuntu-2404",

@@ -178,6 +178,8 @@ When Dependabot or an advisory identifies an action update for a generated workf
 
 In a version 2 configuration, `merge = "ci"` under `[workflows]` generates `.github/workflows/merge.yml`. This template watches completed `ci` runs and supports the standard scheduled and manual merge checks.
 
+Set `source_checks = "bash-script"` under `[workflows]` to generate the pull-request-only `Source checks` job. Check in `scripts/source-checks.sh` with the repository's source test commands. The job runs `akros check` before the script and stops on a failing command.
+
 Use `merge = "ci-legacy"` to preserve a CI-only workflow that also starts after eligible skipped runs. The repository checker still reports `C-MERGE-SKIPPED` for this profile. With `delivery = "komizo"`, use `merge = "ci-deploy-blacksmith"` to watch completed `ci` and `Deploy` runs on `blacksmith-2vcpu-ubuntu-2404`. Both `ci` and `ci-deploy-blacksmith` skip upstream runs with the conclusion `skipped`. All three profiles use the repository's existing merge policy and proof requirements.
 
 If a `godot-addon` recipe uses the `addon` directory and publishes a flat ZIP through the standard manual release workflow, declare the existing archive stem and environment.
@@ -248,6 +250,8 @@ Select `ci = "rust-cli-native-six-platform"` for the same workflow with the six-
 Select `ci = "rust-cli-native-six-platform-macos-15"` when the six-platform workflow uses `macos-15` for macOS ARM64.
 
 Select `ci = "rust-cli-native-six-platform-macos-15-windows-cache"` to add the Cargo compile cache for Windows x86-64 on pushes to `main` and pull requests targeting `main`. All other jobs and events use the Cargo download cache.
+
+For the fixed four-target Linux and macOS profile, set `kind = "rust-cli-native-four-platform"` and an `advisory_env` such as `"DEMO_RUN_ADVISORIES"` under `[workflows.ci]`. The profile runs the existing `_test-native` Mise task and enables that advisory setting only on Linux ARM64.
 
 Compare the rendered CI with your existing jobs and runner requirements before opting in. Use `akros workflow render` to write the workflow and `akros workflow check` to check it. If the existing Mise test tasks run `akros check`, that command checks the generated workflow in the same jobs.
 
