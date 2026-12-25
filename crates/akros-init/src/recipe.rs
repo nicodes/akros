@@ -24,6 +24,19 @@ const GODOT_ADDON_SETUP_TOKEN: &str = concat!(
     "          GITHUB_TOKEN: ${{ github.token }}\n",
 );
 const NATIVE_CI: &str = include_str!("../../../templates/rust-cli/native/ci.yml");
+const WEBSITE_CI: &str = include_str!("../../../templates/website-check/ci.yml");
+const WEBSITE_CHECK_STEPS: &str = concat!(
+    "        uses: ./.akros\n",
+    "        with:\n",
+    "          task: prepare-merge\n",
+    "      - uses: ./.akros\n",
+    "      - name: Setup\n",
+    "        run: mise run setup\n",
+    "      - name: Check\n",
+    "        run: mise run check\n",
+);
+const WEBSITE_INLINE_CHECK_STEPS: &str =
+    include_str!("../../../templates/website-check/inline-check-steps.yml");
 const NATIVE_CARGO_CACHE: &str = "          cache: cargo\n";
 const NATIVE_TRUSTED_WINDOWS_CACHE: &str = concat!(
     "          cache: >-\n",
@@ -94,7 +107,21 @@ pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
             include_str!("../../../templates/javascript-package/.github/workflows/ci.yml")
         }
         CiWorkflow::Configured(CiOptions::WebsiteCheck(options)) => {
-            return Some(Cow::Owned(website_ci(options)));
+            return Some(Cow::Owned(website_ci(
+                WEBSITE_CI,
+                options,
+                WEBSITE_CHECK_STEPS,
+            )));
+        }
+        CiWorkflow::Configured(CiOptions::WebsiteCheckInline {}) => {
+            return Some(Cow::Owned(website_ci(
+                WEBSITE_CI,
+                WebsiteCheck {
+                    context: WebsiteContext::Test,
+                    artifact: None,
+                },
+                WEBSITE_INLINE_CHECK_STEPS,
+            )));
         }
         CiWorkflow::Configured(CiOptions::PreparedApplication(options)) => {
             return Some(Cow::Owned(prepared_application_ci(
@@ -150,8 +177,7 @@ fn native_ci_six_platform(template: &str, darwin_arm_runner: &str, native_cache:
     format!("{before}{matrix}{MATRIX_END}{after}")
 }
 
-fn website_ci(options: WebsiteCheck) -> String {
-    const TEMPLATE: &str = include_str!("../../../templates/website-check/ci.yml");
+fn website_ci(template: &str, options: WebsiteCheck, steps: &str) -> String {
     const TESTED_SITE: &str = include_str!("../../../templates/website-check/tested-site.yml");
     let context = match options.context {
         WebsiteContext::Test => "Test",
@@ -161,8 +187,9 @@ fn website_ci(options: WebsiteCheck) -> String {
         Some(WebsiteArtifact::TestedSite) => TESTED_SITE,
         None => "",
     };
-    TEMPLATE
+    template
         .replace("@CONTEXT@", context)
+        .replace("@CHECK_STEPS@", steps)
         .replace("@ARTIFACT@", artifact)
 }
 
@@ -653,8 +680,28 @@ fn dependabot(recipes: &[Recipe]) -> Result<String> {
 mod tests {
     use super::{
         GODOT_ADDON_CI, GODOT_ADDON_SETUP, GODOT_ADDON_SETUP_TOKEN, NATIVE_CI,
-        NATIVE_TRUSTED_WINDOWS_CACHE, godot_addon_ci, native_ci_six_platform,
+        NATIVE_TRUSTED_WINDOWS_CACHE, WEBSITE_CI, WEBSITE_INLINE_CHECK_STEPS, WebsiteCheck,
+        WebsiteContext, canonical_workflow, godot_addon_ci, native_ci_six_platform, website_ci,
     };
+    use std::borrow::Cow;
+
+    #[test]
+    fn inline_website_ci_preserves_output_from_crlf_templates() {
+        let template = WEBSITE_CI.replace("\r\n", "\n");
+        let steps = WEBSITE_INLINE_CHECK_STEPS.replace("\r\n", "\n");
+        let options = WebsiteCheck {
+            context: WebsiteContext::Test,
+            artifact: None,
+        };
+        let expected = website_ci(&template, options, &steps);
+        let from_crlf = website_ci(
+            &template.replace('\n', "\r\n"),
+            options,
+            &steps.replace('\n', "\r\n"),
+        );
+
+        assert_eq!(canonical_workflow(Cow::Owned(from_crlf)), expected);
+    }
 
     #[test]
     fn godot_addon_variants_render_from_lf_and_crlf_templates() {

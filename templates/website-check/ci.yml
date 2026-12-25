@@ -53,15 +53,7 @@ jobs:
         env:
           AKROS_BASE: ${{ inputs.source }}
           AKROS_HEAD: ${{ inputs.head }}
-        uses: ./.akros
-        with:
-          task: prepare-merge
-      - uses: ./.akros
-      - name: Setup
-        run: mise run setup
-      - name: Check
-        run: mise run check
-@ARTIFACT@      - name: Validated tree ${{ steps.merge.outputs.tree }}
+@CHECK_STEPS@@ARTIFACT@      - name: Validated tree ${{ steps.merge.outputs.tree }}
         if: inputs.head != ''
         env:
           AKROS_TREE: ${{ steps.merge.outputs.tree }}

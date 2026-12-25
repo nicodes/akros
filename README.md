@@ -166,6 +166,8 @@ context = "test"
 
 Use `context = "test"` for the `Test` check or `context = "ci"` for the `ci` check. The single job runs `mise run setup` and `mise run check` on `ubuntu-24.04` with a 40-minute timeout. If the existing check stages the website under `.artifacts/dist/` and uploads it for validation, add `artifact = "tested-site"`. The job uploads that directory, including hidden files, for seven days. It fails on an empty artifact. Site publishing stays with the repository's delivery provider.
 
+Set `kind = "website-check-inline"` under `[workflows.ci]` for the fixed `Test` workflow that prepares dependency merges inline and runs the existing Mise setup and check tasks.
+
 The `workflow render` and `workflow check` commands use the Akros release pinned in `.akros/action.yml`. Update the pin to a release that supports each declaration before opting in or in the same commit. Run `akros workflow render`, review the declared workflow files and commit them with the declarations.
 
 Run `akros workflow check` to compare the checked-in files with their templates byte for byte. If your CI already runs `akros check`, that check reports drift as `C-WORKFLOW-DRIFT`. Declare each workflow only when its template matches the repository's existing behavior.

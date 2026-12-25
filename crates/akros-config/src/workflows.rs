@@ -73,9 +73,10 @@ pub enum CiWorkflow {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "kebab-case")]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum CiOptions {
     WebsiteCheck(WebsiteCheck),
+    WebsiteCheckInline {},
     PreparedApplication(PreparedApplication),
 }
 
@@ -430,7 +431,7 @@ impl CiWorkflow {
                 "rust-cli",
             ),
             Self::JavascriptPackage => ("javascript-package", "github-actions"),
-            Self::Configured(CiOptions::WebsiteCheck(_)) => {
+            Self::Configured(CiOptions::WebsiteCheck(_) | CiOptions::WebsiteCheckInline {}) => {
                 if recipes.iter().any(|entry| {
                     entry.path == "."
                         && matches!(entry.name.as_str(), "github-actions" | "typescript-website")
