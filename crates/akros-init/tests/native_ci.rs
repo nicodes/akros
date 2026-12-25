@@ -9,6 +9,8 @@ const CONFIG: &str = "version = 2\n[[recipes]]\nname = 'rust-cli'\npath = '.'\n"
 const DECLARATION: &str = "[workflows]\nci = 'rust-cli-native'\n";
 const SIX_PLATFORM: &str = "[workflows]\nci = 'rust-cli-native-six-platform'\n";
 const SIX_PLATFORM_MACOS_15: &str = "[workflows]\nci = 'rust-cli-native-six-platform-macos-15'\n";
+const SIX_PLATFORM_MACOS_15_WINDOWS_CACHE: &str =
+    "[workflows]\nci = 'rust-cli-native-six-platform-macos-15-windows-cache'\n";
 
 fn config() -> Config {
     Config::parse(&format!("{CONFIG}{DECLARATION}")).unwrap()
@@ -138,6 +140,26 @@ fn six_platform_macos_15_changes_only_the_darwin_arm_runner_bytes() {
 }
 
 #[test]
+fn six_platform_windows_cache_changes_only_the_native_cache_bytes() {
+    let standard = Config::parse(&format!("{CONFIG}{SIX_PLATFORM_MACOS_15}")).unwrap();
+    let windows_cache =
+        Config::parse(&format!("{CONFIG}{SIX_PLATFORM_MACOS_15_WINDOWS_CACHE}")).unwrap();
+    let standard = Workflow::Ci.template(&standard).unwrap();
+    let actual = Workflow::Ci.template(&windows_cache).unwrap();
+    let plain_cache = "          cache: cargo\n      - name: Prepare musl toolchain\n";
+    let trusted_cache = concat!(
+        "          cache: >-\n",
+        "            ${{ matrix.target == 'x86_64-pc-windows-msvc' &&\n",
+        "            (github.event_name == 'push' && github.ref == 'refs/heads/main' ||\n",
+        "             github.event_name == 'pull_request' && github.base_ref == 'main') &&\n",
+        "            'cargo cargo-target' || 'cargo' }}\n",
+        "      - name: Prepare musl toolchain\n",
+    );
+    assert_eq!(standard.matches(plain_cache).count(), 1);
+    assert_eq!(actual, standard.replacen(plain_cache, trusted_cache, 1));
+}
+
+#[test]
 fn six_platform_ci_uses_the_shared_updater_and_drift_check() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
@@ -156,12 +178,13 @@ fn six_platform_ci_uses_the_shared_updater_and_drift_check() {
         workflow::render(staged, &config)?;
         Ok(())
     };
-    let profiles: [(&str, &[&str]); 2] = [
+    let profiles: [(&str, &[&str]); 3] = [
         (
             SIX_PLATFORM,
             &["akros.toml", PIN_PATH, ".gitattributes", CI],
         ),
         (SIX_PLATFORM_MACOS_15, &["akros.toml", CI]),
+        (SIX_PLATFORM_MACOS_15_WINDOWS_CACHE, &["akros.toml", CI]),
     ];
     for (declaration, paths) in profiles {
         let original = fs::read_to_string(&path).unwrap();

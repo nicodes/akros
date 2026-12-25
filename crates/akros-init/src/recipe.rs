@@ -14,6 +14,14 @@ const JS_TOOLS: &str = include_str!("../../../templates/react-native/mise.toml")
 const GODOT_TOOLS: &str = include_str!("../../../templates/godot-game/mise.toml");
 const ACTIONS_TOOLS: &str = include_str!("../../../templates/github-actions/mise.toml");
 const NATIVE_CI: &str = include_str!("../../../templates/rust-cli/native/ci.yml");
+const NATIVE_CARGO_CACHE: &str = "          cache: cargo\n";
+const NATIVE_TRUSTED_WINDOWS_CACHE: &str = concat!(
+    "          cache: >-\n",
+    "            ${{ matrix.target == 'x86_64-pc-windows-msvc' &&\n",
+    "            (github.event_name == 'push' && github.ref == 'refs/heads/main' ||\n",
+    "             github.event_name == 'pull_request' && github.base_ref == 'main') &&\n",
+    "            'cargo cargo-target' || 'cargo' }}\n",
+);
 
 const FILES: &[&str] = &[
     "akros.toml",
@@ -40,10 +48,22 @@ pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
         }
         CiWorkflow::RustCliNative => NATIVE_CI,
         CiWorkflow::RustCliNativeSixPlatform => {
-            return Some(Cow::Owned(native_ci_six_platform("macos-26")));
+            return Some(Cow::Owned(native_ci_six_platform(
+                "macos-26",
+                NATIVE_CARGO_CACHE,
+            )));
         }
         CiWorkflow::RustCliNativeSixPlatformMacos15 => {
-            return Some(Cow::Owned(native_ci_six_platform("macos-15")));
+            return Some(Cow::Owned(native_ci_six_platform(
+                "macos-15",
+                NATIVE_CARGO_CACHE,
+            )));
+        }
+        CiWorkflow::RustCliNativeSixPlatformMacos15WindowsCache => {
+            return Some(Cow::Owned(native_ci_six_platform(
+                "macos-15",
+                NATIVE_TRUSTED_WINDOWS_CACHE,
+            )));
         }
         CiWorkflow::JavascriptPackage => {
             include_str!("../../../templates/javascript-package/.github/workflows/ci.yml")
@@ -76,7 +96,7 @@ fn prepared_application_ci(reports: QualificationReports) -> String {
         .replace("@QUALIFICATION_PATHS@", paths)
 }
 
-fn native_ci_six_platform(darwin_arm_runner: &str) -> String {
+fn native_ci_six_platform(darwin_arm_runner: &str, native_cache: &str) -> String {
     const MATRIX_START: &str = "        include:";
     const MATRIX_END: &str = "    runs-on: ${{ matrix.runner }}";
     const MATRIX: &str =
@@ -89,6 +109,7 @@ fn native_ci_six_platform(darwin_arm_runner: &str) -> String {
         .split_once(MATRIX_END)
         .expect("native CI has a matrix runner after the include list");
     let matrix = MATRIX.replace("'@DARWIN_ARM_RUNNER@'", darwin_arm_runner);
+    let after = after.replacen(NATIVE_CARGO_CACHE, native_cache, 1);
     format!("{before}{matrix}{MATRIX_END}{after}")
 }
 
