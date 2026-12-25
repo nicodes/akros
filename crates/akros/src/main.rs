@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod audit;
+mod changed_paths;
 mod clean;
 mod enrollment;
 mod fix;
@@ -29,6 +30,7 @@ Commands:
   inspect   Describe the app and its declared commands [--format json]
   doctor    Diagnose local configuration and Mise availability [--format json]
   plan      Preview setup, build and test, or a single phase [--recipe ID | --changed PATH | --since REV]
+  changed-paths  Check whether a GitHub pull request changed any of the given paths
   setup     Run the repository setup task
   build     Build and verify outputs
   test      Run implemented tests
@@ -109,6 +111,7 @@ fn main() -> ExitCode {
         return result;
     }
     match arguments.as_slice() {
+        [command, rest @ ..] if command == "changed-paths" => return changed_paths::run(rest),
         [command, rest @ ..] if matches!(command.to_str(), Some("dev" | "build" | "test")) => {
             return lifecycle::run(command.to_str().unwrap(), rest);
         }

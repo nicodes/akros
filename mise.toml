@@ -45,6 +45,7 @@ run = [
 [tasks."test:unit"]
 description = "Run isolated behavior tests"
 run = [
+  "cargo test --locked --release --package akros --test changed_paths",
   "bash tests/cli.sh",
   "bash tests/prepare_merge.sh",
   "bash tests/fetch_parent.sh",
