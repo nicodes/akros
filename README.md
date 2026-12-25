@@ -178,6 +178,8 @@ When Dependabot or an advisory identifies an action update for a generated workf
 
 In a version 2 configuration, `merge = "ci"` under `[workflows]` generates `.github/workflows/merge.yml`. This template watches completed `ci` runs and supports the standard scheduled and manual merge checks.
 
+Set `source_checks = "bash-script"` under `[workflows]` to generate the pull-request-only `Source checks` job. Check in `scripts/source-checks.sh` with the repository's source test commands. The job runs `akros check` before the script and stops on a failing command.
+
 Use `merge = "ci-legacy"` to preserve a CI-only workflow that also starts after eligible skipped runs. The repository checker still reports `C-MERGE-SKIPPED` for this profile. With `delivery = "komizo"`, use `merge = "ci-deploy-blacksmith"` to watch completed `ci` and `Deploy` runs on `blacksmith-2vcpu-ubuntu-2404`. Both `ci` and `ci-deploy-blacksmith` skip upstream runs with the conclusion `skipped`. All three profiles use the repository's existing merge policy and proof requirements.
 
 If a `godot-addon` recipe uses the `addon` directory and publishes a flat ZIP through the standard manual release workflow, declare the existing archive stem and environment.

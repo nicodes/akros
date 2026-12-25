@@ -13,6 +13,13 @@ pub struct Workflows {
     pub documentation: Option<DocumentationWorkflow>,
     pub maintenance: Option<MaintenanceWorkflow>,
     pub preview_signal: Option<PreviewSignalRunner>,
+    pub source_checks: Option<SourceChecksWorkflow>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceChecksWorkflow {
+    BashScript,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -454,6 +461,12 @@ impl Workflows {
             return Err(Error::new(
                 "akros.toml:workflows.maintenance",
                 "Generated Maintenance requires configuration version 2",
+            ));
+        }
+        if self.source_checks.is_some() && version != 2 {
+            return Err(Error::new(
+                "akros.toml:workflows.source_checks",
+                "Generated Source checks requires configuration version 2",
             ));
         }
         if self.preview_signal.is_some() && (version != 2 || delivery != Some(Delivery::Komizo)) {
