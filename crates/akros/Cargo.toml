@@ -16,6 +16,7 @@ akros-merge = { version = "0.0.0", path = "../akros-merge" }
 base64 = "0.23"
 clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions"] }
 flate2 = "1"
+globset = "0.4"
 regex = "1"
 semver = "1"
 serde = { version = "1", features = ["derive"] }

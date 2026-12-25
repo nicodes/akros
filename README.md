@@ -561,6 +561,16 @@ Conflicting project identities are rejected. Graph edges run from consumer to de
 
 Dependents lists direct consumers. Impact includes the changed checkout in a dependency-first order and returns the affected consumers separately. Cycles within that set produce a nonzero exit status with the affected projects, cycle groups and a null order.
 
+Use `changed-paths` to check file changes within one GitHub pull request. Quote each repository-relative glob. `*` matches within a path component and `**` crosses directories. A path without glob characters matches that exact path.
+
+```sh
+akros changed-paths --format json -- Cargo.lock 'assets/**' '**/*Dockerfile*'
+```
+
+For example, the command returns `{"version":1,"changed":true,"reason":"matched path","path":"assets/logo.svg"}`. Without `--format json`, it prints one line. When no path matches, or when the comparison is uncertain, `path` is null and `reason` explains the answer. Exit 0 means the command returned an answer. Exit 64 means invalid arguments.
+
+Only a `pull_request` event with full history and the expected merge commit checked out can return `changed: false`. Akros reads `GITHUB_EVENT_NAME` and `GITHUB_EVENT_PATH`. It compares the unique merge base with the PR head, then the base with the checked-out merge. Both sides of a rename count. Akros returns the first matching path in sorted order from the first comparison with any match. If a required comparison fails, Akros reports `changed: true`.
+
 ### Resume an upgrade
 
 Use a private operation directory outside version control. Each upgrade apply requires `--state-dir`. It saves the reviewed plan before writing changes and records progress per checkout.

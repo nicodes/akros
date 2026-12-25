@@ -9,6 +9,13 @@ pub(super) fn bounded(
     command: &mut Command,
     timeout: Duration,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    bounded_text(command, timeout).map(|output| output.trim().to_owned())
+}
+
+pub(super) fn bounded_text(
+    command: &mut Command,
+    timeout: Duration,
+) -> Result<String, Box<dyn std::error::Error>> {
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
     let mut child = command
@@ -55,7 +62,7 @@ pub(super) fn bounded(
     if output.len() as u64 > LIMIT {
         return Err("Command output exceeded its byte limit".into());
     }
-    Ok(output.trim().to_owned())
+    Ok(output)
 }
 
 #[cfg(all(test, unix))]

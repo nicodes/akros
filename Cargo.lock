@@ -28,6 +28,7 @@ dependencies = [
  "base64",
  "clap",
  "flate2",
+ "globset",
  "regex",
  "rustix",
  "semver",
