@@ -151,11 +151,23 @@ pub enum SecurityWorkflow {
     DependencyAdvisory {
         daily_at_utc: DailyUtcTime,
     },
+    WebsiteAdvisory {
+        daily_at_utc: DailyUtcTime,
+        task: WebsiteAdvisoryTask,
+    },
     GodotAddon {
         daily_at_utc: DailyUtcTime,
         timeout_minutes: u16,
         preparation: GodotSecurityPreparation,
     },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WebsiteAdvisoryTask {
+    #[serde(rename = "test:security")]
+    TestSecurity,
+    Vuln,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -359,6 +371,17 @@ impl Workflows {
                 return Err(Error::new(
                     "akros.toml:workflows.security",
                     "Generated dependency advisory Security requires configuration version 2",
+                ));
+            }
+            Some(SecurityWorkflow::WebsiteAdvisory { .. })
+                if version != 2
+                    || !recipes
+                        .iter()
+                        .any(|recipe| recipe.name == "typescript-website") =>
+            {
+                return Err(Error::new(
+                    "akros.toml:workflows.security",
+                    "Generated website advisory Security requires a version 2 typescript-website recipe",
                 ));
             }
             Some(SecurityWorkflow::GodotAddon {

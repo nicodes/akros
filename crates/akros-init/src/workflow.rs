@@ -3,7 +3,7 @@ use akros_config::{
     AddonRelease, Config, DeployWorkflow, DocumentationHistory, GodotSecurityPreparation,
     MaintenanceToolsSchedule, MaintenanceWorkflow, MergeWorkflow, NativeCliRelease,
     PreviewSignalRunner, PrivateFixtureDeploy, PrivateGameDeploy, ReleaseInitial, ReleaseMode,
-    ReleaseWorkflow, SecurityWorkflow,
+    ReleaseWorkflow, SecurityWorkflow, WebsiteAdvisoryTask,
     proof::{CI, DEPLOY},
 };
 use std::borrow::Cow;
@@ -128,9 +128,17 @@ fn security_workflow(profile: &SecurityWorkflow) -> String {
             daily_at_utc,
         ),
         SecurityWorkflow::DependencyAdvisory { daily_at_utc } => (
-            Cow::Borrowed(include_str!("../../../templates/security-advisory.yml")),
+            Cow::Owned(advisory_workflow("", "test:security")),
             daily_at_utc,
         ),
+        SecurityWorkflow::WebsiteAdvisory { daily_at_utc, task } => {
+            let task = match task {
+                WebsiteAdvisoryTask::TestSecurity => "test:security",
+                WebsiteAdvisoryTask::Vuln => "vuln",
+            };
+            let template = advisory_workflow("      - run: mise run setup\n", task);
+            (Cow::Owned(template), daily_at_utc)
+        }
         SecurityWorkflow::GodotAddon {
             daily_at_utc,
             timeout_minutes,
@@ -148,6 +156,12 @@ fn security_workflow(profile: &SecurityWorkflow) -> String {
     };
     let body = template.replace("@CRON@", &daily_at_utc.cron());
     format!("{HEADER}{body}")
+}
+
+fn advisory_workflow(setup: &str, task: &str) -> String {
+    include_str!("../../../templates/security-advisory.yml")
+        .replace("@SETUP@", setup)
+        .replace("@TASK@", task)
 }
 
 fn maintenance_workflow(profile: MaintenanceWorkflow) -> String {

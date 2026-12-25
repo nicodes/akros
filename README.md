@@ -267,6 +267,8 @@ Use a daily UTC time in `HH:MM` format. The workflow keeps the input-free manual
 
 For a read-only advisory job in a version 2 configuration, use `kind = "dependency-advisory"` in the same table. The `Dependency advisories` job runs `mise run test:security` on `main` with `MISE_LOCKED=true`, `contents: read` and a 20-minute timeout. Keep the task in the repository.
 
+For a `typescript-website` recipe that runs setup before the advisory check, set `kind = "website-advisory"`, `daily_at_utc`, and `task = "test:security"` or `task = "vuln"` in `[workflows.security]`.
+
 For a version 2 configuration with a `godot-addon` recipe, declare the existing daily audit as follows.
 
 ```toml

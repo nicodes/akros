@@ -4,6 +4,7 @@ use serde_json::json;
 
 const PACKAGE: &str = "version = 2\n[[recipes]]\nname = 'rust-package'\npath = '.'\n";
 const BACKEND: &str = "version = 2\n[[recipes]]\nname = 'rust-backend'\npath = 'service'\n";
+const WEBSITE: &str = "version = 2\n[[recipes]]\nname = 'typescript-website'\npath = '.'\n";
 const ADVISORY: &str =
     "[workflows.security]\nkind = 'dependency-advisory'\ndaily_at_utc = '04:17'\n";
 
@@ -62,4 +63,24 @@ fn advisory_security_renders_the_read_only_job() {
             }},
         })
     );
+}
+
+#[test]
+fn website_advisory_security_adds_setup_and_runs_only_a_fixed_task() {
+    let profile = ADVISORY.replace("dependency-advisory", "website-advisory");
+    for task in ["test:security", "vuln"] {
+        let config = Config::parse(&format!("{WEBSITE}{profile}task = '{task}'\n")).unwrap();
+        let actual = Workflow::Security.template(&config).unwrap();
+        let parsed = parse_yaml(Workflow::Security.path(), &actual).unwrap();
+        let commands = parsed["jobs"]["audit"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|step| step["run"].as_str())
+            .collect::<Vec<_>>();
+        let selected = format!("mise run {task}");
+        assert_eq!(commands, ["mise run setup", selected.as_str()]);
+    }
+    assert!(Config::parse(&format!("{WEBSITE}{profile}task = 'custom'\n")).is_err());
+    assert!(Config::parse(&format!("{PACKAGE}{profile}task = 'vuln'\n")).is_err());
 }
