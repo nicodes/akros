@@ -62,7 +62,7 @@ const AKROS_INSTALLED: &str = "command -v akros >/dev/null || { echo 'Install Ak
 const DELIVERY_WORKFLOWS: &[&str] = &[".github/workflows/deploy.yml", ".github/workflows/ops.yml"];
 
 pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
-    let template = match config.workflows.ci? {
+    let template = match config.workflows.ci.as_ref()? {
         CiWorkflow::GodotAddon => GODOT_ADDON_CI,
         CiWorkflow::GodotAddon20Minutes => {
             return Some(Cow::Owned(godot_addon_ci(
@@ -82,6 +82,12 @@ pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
             include_str!("../../../templates/godot-app/source-bound/ci.yml")
         }
         CiWorkflow::RustCliNative => NATIVE_CI,
+        CiWorkflow::Configured(CiOptions::RustCliNativeFourPlatform(options)) => {
+            return Some(Cow::Owned(native_ci_four_platform(
+                NATIVE_CI,
+                options.advisory_env.as_str(),
+            )));
+        }
         CiWorkflow::RustCliNativeSixPlatform => {
             return Some(Cow::Owned(native_ci_six_platform(
                 NATIVE_CI,
@@ -109,7 +115,7 @@ pub fn declared_ci_template(config: &Config) -> Option<Cow<'static, str>> {
         CiWorkflow::Configured(CiOptions::WebsiteCheck(options)) => {
             return Some(Cow::Owned(website_ci(
                 WEBSITE_CI,
-                options,
+                *options,
                 WEBSITE_CHECK_STEPS,
             )));
         }
@@ -160,10 +166,15 @@ fn prepared_application_ci(reports: QualificationReports) -> String {
 }
 
 fn native_ci_six_platform(template: &str, darwin_arm_runner: &str, native_cache: &str) -> String {
-    const MATRIX_START: &str = "        include:";
-    const MATRIX_END: &str = "    runs-on: ${{ matrix.runner }}";
     const MATRIX: &str =
         include_str!("../../../templates/rust-cli/native/ci-matrix-six-platform.yml");
+    let matrix = MATRIX.replace("'@DARWIN_ARM_RUNNER@'", darwin_arm_runner);
+    native_ci_matrix(template, &matrix, native_cache)
+}
+
+fn native_ci_matrix(template: &str, matrix: &str, native_cache: &str) -> String {
+    const MATRIX_START: &str = "        include:";
+    const MATRIX_END: &str = "    runs-on: ${{ matrix.runner }}";
 
     let template = canonical_workflow(Cow::Borrowed(template));
     let (before, matrix_and_job) = template
@@ -172,9 +183,37 @@ fn native_ci_six_platform(template: &str, darwin_arm_runner: &str, native_cache:
     let (_, after) = matrix_and_job
         .split_once(MATRIX_END)
         .expect("native CI has a matrix runner after the include list");
-    let matrix = MATRIX.replace("'@DARWIN_ARM_RUNNER@'", darwin_arm_runner);
     let after = after.replacen(NATIVE_CARGO_CACHE, native_cache, 1);
     format!("{before}{matrix}{MATRIX_END}{after}")
+}
+
+fn native_ci_four_platform(template: &str, advisory_env: &str) -> String {
+    const MATRIX: &str =
+        include_str!("../../../templates/rust-cli/native/ci-matrix-four-platform.yml");
+    let rendered = native_ci_matrix(template, MATRIX, NATIVE_CARGO_CACHE);
+    let mut rendered = canonical_workflow(Cow::Owned(rendered)).into_owned();
+    let test_env = format!("    timeout-minutes: 45\n    env:\n      {advisory_env}: '0'\n");
+    let native_env = format!(
+        "      AKROS_RUST_ARCH: ${{{{ matrix.arch }}}}\n      {advisory_env}: ${{{{ matrix.target == 'aarch64-unknown-linux-musl' && '1' || '0' }}}}\n"
+    );
+    for (anchor, replacement) in [
+        ("    timeout-minutes: 45\n", test_env.as_str()),
+        ("    defaults:\n      run:\n        shell: bash\n", ""),
+        (
+            "      AKROS_RUST_ARCH: ${{ matrix.arch }}\n",
+            native_env.as_str(),
+        ),
+        (
+            "        run: mise run build:native\n      - name: Test\n        run: mise run test\n",
+            "        run: mise run build:native\n      - name: Test native\n        run: mise run _test-native\n",
+        ),
+    ] {
+        let (before, after) = rendered
+            .split_once(anchor)
+            .unwrap_or_else(|| panic!("four-platform native CI template is missing {anchor:?}"));
+        rendered = format!("{before}{replacement}{after}");
+    }
+    rendered
 }
 
 fn website_ci(template: &str, options: WebsiteCheck, steps: &str) -> String {
@@ -678,12 +717,73 @@ fn dependabot(recipes: &[Recipe]) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Config, declared_ci_template, native_ci_four_platform};
     use super::{
         GODOT_ADDON_CI, GODOT_ADDON_SETUP, GODOT_ADDON_SETUP_TOKEN, NATIVE_CI,
         NATIVE_TRUSTED_WINDOWS_CACHE, WEBSITE_CI, WEBSITE_INLINE_CHECK_STEPS, WebsiteCheck,
         WebsiteContext, canonical_workflow, godot_addon_ci, native_ci_six_platform, website_ci,
     };
     use std::borrow::Cow;
+
+    #[test]
+    fn four_platform_ci_accepts_only_a_product_advisory_key() {
+        let declaration = |key: &str| {
+            format!(
+                "version = 2\n[[recipes]]\nname = 'rust-cli'\npath = '.'\n[workflows.ci]\nkind = 'rust-cli-native-four-platform'\nadvisory_env = {key:?}\n"
+            )
+        };
+        let config = Config::parse(&declaration("DEMO_RUN_ADVISORIES")).unwrap();
+        let actual = declared_ci_template(&config).unwrap();
+        let crlf = NATIVE_CI.replace("\r\n", "\n").replace('\n', "\r\n");
+        assert_eq!(
+            native_ci_four_platform(&crlf, "DEMO_RUN_ADVISORIES"),
+            actual
+        );
+        let workflow: serde_json::Value = serde_saphyr::from_str(&actual).unwrap();
+        let jobs = &workflow["jobs"];
+        assert_eq!(jobs["test"]["env"]["DEMO_RUN_ADVISORIES"], "0");
+        let native = &jobs["native"];
+        assert_eq!(
+            native["env"]["DEMO_RUN_ADVISORIES"],
+            "${{ matrix.target == 'aarch64-unknown-linux-musl' && '1' || '0' }}"
+        );
+        assert!(native.get("defaults").is_none());
+        assert_eq!(
+            native["strategy"]["matrix"]["include"],
+            serde_json::json!([
+                {"target": "x86_64-unknown-linux-musl", "runner": "ubuntu-24.04", "platform": "Linux", "arch": "x86_64", "timeout_minutes": 75},
+                {"target": "aarch64-unknown-linux-musl", "runner": "ubuntu-24.04-arm", "platform": "Linux", "arch": "arm64", "timeout_minutes": 25},
+                {"target": "x86_64-apple-darwin", "runner": "macos-15-intel", "platform": "Darwin", "arch": "x86_64", "timeout_minutes": 25},
+                {"target": "aarch64-apple-darwin", "runner": "macos-15", "platform": "Darwin", "arch": "arm64", "timeout_minutes": 25},
+            ])
+        );
+        assert_eq!(
+            native["steps"].as_array().unwrap().last().unwrap(),
+            &serde_json::json!({"name": "Test native", "run": "mise run _test-native"})
+        );
+        for key in [
+            "CI",
+            "AKROS_RUN_ADVISORIES",
+            "demo_RUN_ADVISORIES",
+            "DEMO\n_RUN_ADVISORIES",
+        ] {
+            assert!(Config::parse(&declaration(key)).is_err());
+        }
+        assert!(
+            Config::parse(&format!(
+                "{}command = 'other'\n",
+                declaration("DEMO_RUN_ADVISORIES")
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "four-platform native CI template is missing")]
+    fn four_platform_ci_rejects_a_missing_edit_anchor() {
+        let changed = NATIVE_CI.replace("    timeout-minutes: 45", "    timeout-minutes: 46");
+        native_ci_four_platform(&changed, "DEMO_RUN_ADVISORIES");
+    }
 
     #[test]
     fn inline_website_ci_preserves_output_from_crlf_templates() {
