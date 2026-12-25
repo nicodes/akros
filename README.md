@@ -243,6 +243,8 @@ Select `ci = "rust-cli-native-six-platform"` for the same workflow with the six-
 
 Select `ci = "rust-cli-native-six-platform-macos-15"` when the six-platform workflow uses `macos-15` for macOS ARM64.
 
+Select `ci = "rust-cli-native-six-platform-macos-15-windows-cache"` to add the Cargo compile cache for Windows x86-64 on pushes to `main` and pull requests targeting `main`. All other jobs and events use the Cargo download cache.
+
 Compare the rendered CI with your existing jobs and runner requirements before opting in. Use `akros workflow render` to write the workflow and `akros workflow check` to check it. If the existing Mise test tasks run `akros check`, that command checks the generated workflow in the same jobs.
 
 If you render files without `workflow update` and Git converts line endings on checkout, add a rule such as `/.github/workflows/ci.yml text eol=lf` to the repository's root `.gitattributes` for each generated file.

@@ -25,6 +25,7 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
             "For source-bound Godot app CI, set ci = \"godot-app-source-bound\" under [workflows].\n\
              For prepared application CI, set kind = \"prepared-application\" and qualification_reports = \"browser-integration-e2e\" or \"security-integration\" under [workflows.ci].\n\
              For website CI, set kind = \"website-check\" and context = \"test\" or \"ci\" under [workflows.ci].\n\
+             For macOS 15 native CI with the Windows x86-64 compile cache on pushes and pull requests to main, set ci = \"rust-cli-native-six-platform-macos-15-windows-cache\" under [workflows].\n\
              For Godot add-on Security, set kind = \"godot-addon\", daily_at_utc, timeout_minutes, and preparation under [workflows.security].\n\
              For Preview signal, set preview_signal = \"blacksmith-2vcpu-ubuntu-2404\" or \"ubuntu-24.04\" under [workflows].",
         )

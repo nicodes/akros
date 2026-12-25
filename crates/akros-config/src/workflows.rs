@@ -61,6 +61,8 @@ pub enum CiWorkflow {
     RustCliNativeSixPlatform,
     #[serde(rename = "rust-cli-native-six-platform-macos-15")]
     RustCliNativeSixPlatformMacos15,
+    #[serde(rename = "rust-cli-native-six-platform-macos-15-windows-cache")]
+    RustCliNativeSixPlatformMacos15WindowsCache,
     JavascriptPackage,
     #[serde(untagged)]
     Configured(CiOptions),
@@ -415,6 +417,10 @@ impl CiWorkflow {
             Self::RustCliNativeSixPlatformMacos15 => {
                 ("rust-cli-native-six-platform-macos-15", "rust-cli")
             }
+            Self::RustCliNativeSixPlatformMacos15WindowsCache => (
+                "rust-cli-native-six-platform-macos-15-windows-cache",
+                "rust-cli",
+            ),
             Self::JavascriptPackage => ("javascript-package", "github-actions"),
             Self::Configured(CiOptions::WebsiteCheck(_)) => {
                 if recipes.iter().any(|entry| {
