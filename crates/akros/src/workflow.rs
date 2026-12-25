@@ -23,6 +23,7 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
         .about("Manage workflows declared in akros.toml")
         .after_help(
             "For source-bound Godot app CI, set ci = \"godot-app-source-bound\" under [workflows].\n\
+             For Godot add-on CI, set ci = \"godot-addon\", \"godot-addon-20-minutes\", or \"godot-addon-40-minutes-setup-token\" under [workflows].\n\
              For prepared application CI, set kind = \"prepared-application\" and qualification_reports = \"browser-integration-e2e\" or \"security-integration\" under [workflows.ci].\n\
              For website CI, set kind = \"website-check\" and context = \"test\" or \"ci\" under [workflows.ci].\n\
              For macOS 15 native CI with the Windows x86-64 compile cache on pushes and pull requests to main, set ci = \"rust-cli-native-six-platform-macos-15-windows-cache\" under [workflows].\n\
