@@ -112,6 +112,8 @@ Run `akros merge status --owner <owner>` to list what needs somebody in all repo
 
 In JSON, each `old-pull-request` row includes `number`, `age_days` (whole elapsed days), `head_sha`, and `check_rollup`. The SHA and GitHub rollup state come from the same observed head commit. A missing value is `null`. For example, a known head can have no rollup yet. A pull request just over seven days old still has an `age_days` value of `7`. These observations do not determine whether a pull request is eligible to merge. Other row kinds keep their existing fields.
 
+To read evidence for one pull, use `akros merge status --pull 'OWNER/REPOSITORY#NUMBER' --head SHA --format json`. Use the SHA from the scan to detect a changed head. Omit `--head` to read the current head. This makes one read-only request and does not scan owners. A review label is only an observation. A current-head review decision requires a matching marker from the GitHub Actions bot among the latest 50 comments. Akros reports a failing check only if GitHub says the check is required for this pull request. The result is unknown if the head does not match or the needed evidence is missing or incomplete. A successful read exits `0`; a failed request exits `1`. Neither case determines merge eligibility.
+
 ### Reusable configuration check
 
 Add a separate configuration check to a GitHub Actions caller. The reusable job checks the caller event's revision and runs `akros check` with GitHub annotations. It uses `contents: read` and needs no secrets, app tool installation or Actions caches. Keep the caller's existing required build and test jobs.

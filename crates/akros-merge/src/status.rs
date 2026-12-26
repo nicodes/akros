@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 use std::fmt::Write;
 use time::{Duration, OffsetDateTime, serde::rfc3339};
 
+mod detail;
+pub use detail::{PullDetail, PullSelection, pull_detail};
+
 /// The robot runs each day, and GitHub can start a scheduled run some hours late.
 const ROBOT_LIMIT: Duration = Duration::hours(48);
 const ROBOT: &str = ".github/workflows/merge.yml";
