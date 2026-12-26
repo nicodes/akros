@@ -3,7 +3,7 @@ use crate::{Change, Result, Snapshot, apply, read_existing_bounded};
 use akros_config::{CONFIG_PATH, PIN_PATH, Pin};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use toml_edit::visit_mut::{self, VisitMut};
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
@@ -17,6 +17,65 @@ pub fn update(
     write: bool,
     render: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Vec<&'static str>> {
+    prepare_update(root, target, declarations, render)?.finish(write)
+}
+
+pub struct UpdatePlan {
+    root: PathBuf,
+    staged: tempfile::TempDir,
+    files: Vec<(&'static str, Change)>,
+}
+
+impl UpdatePlan {
+    pub fn changed_paths(&self) -> Vec<&'static str> {
+        self.files
+            .iter()
+            .filter(|(_, change)| differs(change))
+            .map(|(path, _)| *path)
+            .collect()
+    }
+
+    pub fn repeat(
+        &self,
+        target: &Pin,
+        declarations: Option<&str>,
+        render: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Vec<&'static str>> {
+        prepare_update(self.staged.path(), target, declarations, render)?.finish(false)
+    }
+
+    pub fn finish(self, write: bool) -> Result<Vec<&'static str>> {
+        for (path, change) in &self.files {
+            ensure_unchanged(&self.root, path, change.previous.as_ref())?;
+        }
+        let changed = self.changed_paths();
+        if write {
+            apply(
+                self.files
+                    .into_iter()
+                    .map(|(_, file)| file)
+                    .filter(differs)
+                    .collect(),
+            )?;
+        }
+        Ok(changed)
+    }
+}
+
+fn differs(change: &Change) -> bool {
+    change
+        .previous
+        .as_ref()
+        .is_none_or(|previous| previous.contents != change.contents.as_bytes())
+}
+
+/// Prepare an update without writing the checkout. Render only with a verified target.
+pub fn prepare_update(
+    root: &Path,
+    target: &Pin,
+    declarations: Option<&str>,
+    render: impl FnOnce(&Path) -> Result<()>,
+) -> Result<UpdatePlan> {
     let config = required(root, CONFIG_PATH)?;
     let pin = required(root, PIN_PATH)?;
     let attributes = read_existing_bounded(root, ATTRIBUTES, MAX_WORKFLOW_BYTES)?;
@@ -68,36 +127,29 @@ pub fn update(
     #[cfg(not(unix))]
     let staged = tempfile::tempdir()?;
     fs::create_dir(staged.path().join(".akros"))?;
-    fs::write(staged.path().join(CONFIG_PATH), &candidate_config)?;
-    fs::write(staged.path().join(PIN_PATH), &candidate_pin)?;
-    render(staged.path())?;
-
-    let mut changed = Vec::new();
-    let mut planned = Vec::new();
-    let mut plan = |path, previous: Option<Snapshot>, contents: String| {
-        if previous
-            .as_ref()
-            .is_none_or(|file| file.contents != contents.as_bytes())
-        {
-            changed.push(path);
-            planned.push(Change {
+    let mut files = Vec::new();
+    for (path, previous, contents) in [
+        (CONFIG_PATH, Some(config), candidate_config),
+        (PIN_PATH, Some(pin), candidate_pin),
+        (ATTRIBUTES, attributes, candidate_attributes),
+    ] {
+        fs::write(staged.path().join(path), &contents)?;
+        files.push((
+            path,
+            Change {
                 path: root.join(path),
                 previous,
                 contents,
-            });
-        }
-    };
-    // These inputs can also affect the render when their planned bytes are unchanged.
-    for (path, snapshot) in [
-        (CONFIG_PATH, Some(&config)),
-        (PIN_PATH, Some(&pin)),
-        (ATTRIBUTES, attributes.as_ref()),
-    ] {
-        ensure_unchanged(root, path, snapshot)?;
+            },
+        ));
     }
-    plan(CONFIG_PATH, Some(config), candidate_config);
-    plan(PIN_PATH, Some(pin), candidate_pin);
-    plan(ATTRIBUTES, attributes, candidate_attributes);
+    render(staged.path())?;
+
+    for (path, file) in &files {
+        if required(staged.path(), path)?.contents != file.contents.as_bytes() {
+            return Err(format!("The target release changed the staged {path}").into());
+        }
+    }
 
     let outputs = fs::read_dir(staged.path().join(".github/workflows"))?
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -105,14 +157,21 @@ pub fn update(
         return Err("The target release did not render exactly the declared workflows".into());
     }
     for (path, previous) in workflows {
-        ensure_unchanged(root, path, previous.as_ref())?;
         let output = required(staged.path(), path)?;
-        plan(path, previous, String::from_utf8(output.contents)?);
+        files.push((
+            path,
+            Change {
+                path: root.join(path),
+                previous,
+                contents: String::from_utf8(output.contents)?,
+            },
+        ));
     }
-    if write {
-        apply(planned)?;
-    }
-    Ok(changed)
+    Ok(UpdatePlan {
+        root: root.to_owned(),
+        staged,
+        files,
+    })
 }
 
 fn ensure_unchanged(root: &Path, path: &str, previous: Option<&Snapshot>) -> Result<()> {
