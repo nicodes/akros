@@ -17,6 +17,65 @@ use std::process::Command;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CHECKSUMS: &str = "checksums.txt";
+const PACKAGE_FLAGS: &[&str] = &[
+    "--tag",
+    "--output",
+    "--binary",
+    "--target",
+    "--archive-files",
+    "--static-windows-crt",
+    "--addon",
+    "--script-uids",
+    "--embedded-addon",
+];
+const VERIFY_ADDON_FLAGS: &[&str] = &[
+    "--verify-addon",
+    "--script-uids",
+    "--installed",
+    "--embedded-addon",
+];
+const RELEASE_FLAGS: &[&str] = &[
+    "--tag",
+    "--assets",
+    "--addon",
+    "--metadata",
+    "--addon-checksum",
+    "--evidence-assets",
+    "--resume",
+    "--embedded-addon",
+    "--notes-file",
+    "--extra-assets",
+    "--current-main",
+];
+const PLAN_FLAGS: &[&str] = &[
+    "--tag-prefix",
+    "--bump",
+    "--first",
+    "--version-file",
+    "--baseline",
+    "--mode",
+    "--resume",
+];
+
+pub(super) fn package_cli(verify: bool) -> clap::Command {
+    if verify {
+        cli("akros package", VERIFY_ADDON_FLAGS)
+    } else {
+        cli("akros package", PACKAGE_FLAGS)
+            .after_help("To verify an add-on archive, see akros package --verify-addon --help.")
+    }
+}
+
+pub(super) fn release_cli(action: &str) -> clap::Command {
+    match action {
+        "plan" => cli("akros release plan", PLAN_FLAGS),
+        "accept" => cli("akros release accept", RELEASE_FLAGS),
+        "publish" => cli("akros release publish", RELEASE_FLAGS),
+        _ => clap::Command::new("akros release")
+            .override_usage("akros release <plan|accept|publish> [OPTIONS]")
+            .about("Plan, verify, or publish an application release"),
+    }
+}
 
 pub(super) fn package(arguments: &[OsString]) -> Result<()> {
     if arguments
@@ -26,12 +85,7 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
         let flags = options(
             "akros package --verify-addon",
             arguments,
-            &[
-                "--verify-addon",
-                "--script-uids",
-                "--installed",
-                "--embedded-addon",
-            ],
+            VERIFY_ADDON_FLAGS,
         )?;
         let archive = Path::new(required(&flags, "--verify-addon")?);
         let uids = flags
@@ -50,21 +104,7 @@ pub(super) fn package(arguments: &[OsString]) -> Result<()> {
         println!("Verified {}", archive.display());
         return Ok(());
     }
-    let options = options(
-        "akros package",
-        arguments,
-        &[
-            "--tag",
-            "--output",
-            "--binary",
-            "--target",
-            "--archive-files",
-            "--static-windows-crt",
-            "--addon",
-            "--script-uids",
-            "--embedded-addon",
-        ],
-    )?;
+    let options = options("akros package", arguments, PACKAGE_FLAGS)?;
     token(required(&options, "--tag")?)?;
     let output = PathBuf::from(required(&options, "--output")?);
     if let Some(name) = options.get("--addon") {
@@ -199,19 +239,7 @@ pub(super) fn release(arguments: &[OsString]) -> Result<()> {
                     "akros release accept"
                 },
                 arguments,
-                &[
-                    "--tag",
-                    "--assets",
-                    "--addon",
-                    "--metadata",
-                    "--addon-checksum",
-                    "--evidence-assets",
-                    "--resume",
-                    "--embedded-addon",
-                    "--notes-file",
-                    "--extra-assets",
-                    "--current-main",
-                ],
+                RELEASE_FLAGS,
             )?;
             let tag = token(required(&options, "--tag")?)?;
             let directory = Path::new(required(&options, "--assets")?);
@@ -364,28 +392,30 @@ fn read_release_notes(directory: &Path, name: &str) -> Result<String> {
     Ok(notes)
 }
 
+pub(super) fn cli(program: &'static str, allowed: &[&'static str]) -> clap::Command {
+    clap::Command::new("akros")
+        .bin_name(program)
+        .args(allowed.iter().map(|flag| {
+            let name = flag.trim_start_matches("--");
+            clap::Arg::new(name)
+                .long(name)
+                .value_parser(clap::builder::NonEmptyStringValueParser::new())
+        }))
+}
+
 pub(super) fn options(
     program: &'static str,
     arguments: &[OsString],
     allowed: &[&'static str],
 ) -> Result<BTreeMap<String, String>> {
-    let names = allowed.iter().map(|flag| flag.trim_start_matches("--"));
-    let mut matches = clap::Command::new("akros")
-        .bin_name(program)
-        .args(names.clone().map(|name| {
-            clap::Arg::new(name)
-                .long(name)
-                .value_parser(clap::builder::NonEmptyStringValueParser::new())
-        }))
-        .try_get_matches_from(
-            std::iter::once(OsString::from("akros")).chain(arguments.iter().cloned()),
-        )?;
+    let mut matches = cli(program, allowed).try_get_matches_from(
+        std::iter::once(OsString::from("akros")).chain(arguments.iter().cloned()),
+    )?;
     let result = allowed
         .iter()
-        .zip(names)
-        .filter_map(|(flag, name)| {
+        .filter_map(|flag| {
             matches
-                .remove_one::<String>(name)
+                .remove_one::<String>(flag.trim_start_matches("--"))
                 .map(|value| ((*flag).to_owned(), value))
         })
         .collect();
@@ -530,19 +560,7 @@ fn archive(
 }
 
 fn plan(arguments: &[OsString]) -> Result<()> {
-    let options = options(
-        "akros release plan",
-        arguments,
-        &[
-            "--tag-prefix",
-            "--bump",
-            "--first",
-            "--version-file",
-            "--baseline",
-            "--mode",
-            "--resume",
-        ],
-    )?;
+    let options = options("akros release plan", arguments, PLAN_FLAGS)?;
     let prefix = token(options.get("--tag-prefix").map_or("v", String::as_str))?;
     let bump = options.get("--bump").map_or("patch", String::as_str);
     if !matches!(bump, "major" | "minor" | "patch") {

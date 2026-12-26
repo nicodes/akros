@@ -141,8 +141,8 @@ fn signal(pause: &Pause) -> Result<()> {
     Err("Merges have been paused for more than 24 hours".into())
 }
 
-pub(super) fn status(arguments: &[OsString]) -> Result<()> {
-    let matches = CliCommand::new("akros merge status")
+pub(super) fn status_cli() -> CliCommand {
+    CliCommand::new("akros merge status")
         .about("List failed scheduled workflows, stopped merge robots and old dependency updates")
         .long_about("List what needs somebody in the repositories of an owner: each workflow whose newest scheduled run failed or that failed two or more of its last seven scheduled runs in the past 7 days and, where akros.toml and merge.yml are on the default branch, a merge robot without a scheduled run in the past 48 hours and Dependabot pull requests older than 7 days. Changes nothing, works in any directory and uses the installed Akros. Exit status: 0 nothing needs attention, 1 something does or a request failed, 64 usage error.")
         .arg(
@@ -154,10 +154,13 @@ pub(super) fn status(arguments: &[OsString]) -> Result<()> {
                 .help("GitHub user or organization; repeat for more"),
         )
         .arg(Arg::new("format").long("format").value_parser(["json"]))
-        .try_get_matches_from(
-            std::iter::once(std::ffi::OsStr::new("akros merge status"))
-                .chain(arguments.iter().map(OsString::as_os_str)),
-        )?;
+}
+
+pub(super) fn status(arguments: &[OsString]) -> Result<()> {
+    let matches = status_cli().try_get_matches_from(
+        std::iter::once(std::ffi::OsStr::new("akros merge status"))
+            .chain(arguments.iter().map(OsString::as_os_str)),
+    )?;
     let owners: Vec<_> = matches.get_many::<String>("owner").unwrap().collect();
     let json = matches.contains_id("format");
     let status = akros_merge::status(&mut Gh, &owners).inspect_err(|error| {
@@ -268,9 +271,8 @@ struct Options {
     output: Option<PathBuf>,
 }
 
-impl Options {
-    fn parse(arguments: &[OsString]) -> Result<Self> {
-        let matches = CliCommand::new("akros merge")
+pub(super) fn cli() -> CliCommand {
+    CliCommand::new("akros merge")
             .about("Inspect or reconcile dependency updates")
             .long_about("Inspect or reconcile dependency updates. Apply requires successful proof on the exact main revision: ci.yml when it has a push trigger, or a configured Deploy workflow that builds and tests before delivery. Pull requests and proposed merge validation still use ci.yml.\n\nApply without --pr checks for hosted runner cancellations in ci.yml on current main and open same-repository pull requests to main. It retries a job when GitHub confirms it never found a hosted runner and CI uses independent jobs. The limit is three attempts per commit, including the first attempt, with at least 15 minutes between attempt starts. Scheduled and manual merge runs check for missed completions. A scheduled run fails when merges have been paused for more than 24 hours.")
             .after_help("To list what needs somebody in many repositories, see akros merge status --help.")
@@ -287,10 +289,14 @@ impl Options {
                     .value_name("REPORT")
                     .value_parser(clap::value_parser!(PathBuf)),
             )
-            .try_get_matches_from(
-                std::iter::once(std::ffi::OsStr::new("akros merge"))
-                    .chain(arguments.iter().map(OsString::as_os_str)),
-            )?;
+}
+
+impl Options {
+    fn parse(arguments: &[OsString]) -> Result<Self> {
+        let matches = cli().try_get_matches_from(
+            std::iter::once(std::ffi::OsStr::new("akros merge"))
+                .chain(arguments.iter().map(OsString::as_os_str)),
+        )?;
         Ok(Self {
             apply: matches.get_flag("apply"),
             number: matches.get_one::<u64>("pr").copied(),

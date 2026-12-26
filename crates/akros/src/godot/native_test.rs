@@ -13,22 +13,32 @@ use std::time::{Duration, Instant};
 
 const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
 const DEFERRED_ENTRY: &str = include_str!("deferred_test.gd");
+pub(super) const CHECK_FLAGS: &[&str] = &[
+    "--project",
+    "--source",
+    "--sentinel",
+    "--forbidden-diagnostics",
+    "--deferred-autoloads",
+    "--timeout",
+];
+pub(super) const TEST_FLAGS: &[&str] = &[
+    "--project",
+    "--script",
+    "--sentinel",
+    "--sentinel-regex",
+    "--assertions-regex",
+    "--timeout",
+    "--editor",
+    "--allow-error-policy",
+    "--audio-driver",
+];
+pub(super) const SUITE_FLAGS: &[&str] =
+    &["--project", "--directory", "--sentinel-prefix", "--timeout"];
 
 pub(super) fn game_check(arguments: &[OsString]) -> Result<()> {
     let separator = arguments.iter().position(|argument| argument == "--");
     let (flags, trailing) = arguments.split_at(separator.unwrap_or(arguments.len()));
-    let options = options(
-        "akros godot check",
-        flags,
-        &[
-            "--project",
-            "--source",
-            "--sentinel",
-            "--forbidden-diagnostics",
-            "--deferred-autoloads",
-            "--timeout",
-        ],
-    )?;
+    let options = options("akros godot check", flags, CHECK_FLAGS)?;
     let project = Path::new(required(&options, "--project")?).canonicalize()?;
     let source = Path::new(required(&options, "--source")?).canonicalize()?;
     let relative = source
@@ -133,21 +143,7 @@ fn check_game_output(output: &str, sentinel: Option<&str>, forbidden: &[String])
 pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     let separator = arguments.iter().position(|argument| argument == "--");
     let (flags, trailing) = arguments.split_at(separator.unwrap_or(arguments.len()));
-    let options = options(
-        "akros godot test",
-        flags,
-        &[
-            "--project",
-            "--script",
-            "--sentinel",
-            "--sentinel-regex",
-            "--assertions-regex",
-            "--timeout",
-            "--editor",
-            "--allow-error-policy",
-            "--audio-driver",
-        ],
-    )?;
+    let options = options("akros godot test", flags, TEST_FLAGS)?;
     let project = Path::new(options.get("--project").map_or(".", String::as_str)).canonicalize()?;
     let script = Path::new(required(&options, "--script")?).canonicalize()?;
     if !project.is_dir() || !script.is_file() || !script.starts_with(&project) {
@@ -213,11 +209,7 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
 }
 
 pub(super) fn suite(arguments: &[OsString]) -> Result<()> {
-    let flags = options(
-        "akros godot suite",
-        arguments,
-        &["--project", "--directory", "--sentinel-prefix", "--timeout"],
-    )?;
+    let flags = options("akros godot suite", arguments, SUITE_FLAGS)?;
     let project = flags.get("--project").map_or(".", String::as_str);
     let directory = Path::new(required(&flags, "--directory")?).canonicalize()?;
     let prefix = required(&flags, "--sentinel-prefix")?;

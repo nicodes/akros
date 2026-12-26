@@ -122,8 +122,8 @@ fn compare(patterns: &GlobSet) -> Comparison<Option<String>> {
     Ok(None)
 }
 
-pub(super) fn run(args: &[OsString]) -> ExitCode {
-    let options = Command::new("akros changed-paths")
+pub(super) fn cli() -> Command {
+    Command::new("akros changed-paths")
         .about("Check whether a GitHub pull request changed any of the given paths")
         .after_help(
             "Only pull_request with full Git history and the expected merge checked out can \
@@ -138,8 +138,11 @@ pub(super) fn run(args: &[OsString]) -> ExitCode {
                 .help("Repository-relative glob; quote it. * stays in one path component; ** crosses directories")
                 .required(true)
                 .num_args(1..),
-        );
-    let options = match options.try_get_matches_from(
+        )
+}
+
+pub(super) fn run(args: &[OsString]) -> ExitCode {
+    let options = match cli().try_get_matches_from(
         std::iter::once(OsStr::new("akros changed-paths"))
             .chain(args.iter().map(OsString::as_os_str)),
     ) {

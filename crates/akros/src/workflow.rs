@@ -10,7 +10,7 @@ use std::{env, process};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MAX_DECLARATIONS_BYTES: u64 = 1024 * 1024;
 
-pub(super) fn run(arguments: &[OsString]) -> Result<()> {
+pub(super) fn cli() -> Command {
     let local_command = |name, description| {
         Command::new(name).about(description).arg(
             Arg::new("declarations-only")
@@ -19,7 +19,7 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
                 .hide(true),
         )
     };
-    let command = Command::new("akros workflow")
+    Command::new("akros workflow")
         .about("Manage workflows declared in akros.toml")
         .after_help(
             "For source-bound Godot app CI, set ci = \"godot-app-source-bound\" under [workflows].\n\
@@ -52,8 +52,11 @@ pub(super) fn run(arguments: &[OsString]) -> Result<()> {
                         .help("Read a replacement [workflows] table from a TOML file"),
                 )
                 .arg(Arg::new("apply").long("apply").action(ArgAction::SetTrue)),
-        );
-    let matches = command.try_get_matches_from(
+        )
+}
+
+pub(super) fn run(arguments: &[OsString]) -> Result<()> {
+    let matches = cli().try_get_matches_from(
         std::iter::once(OsStr::new("akros workflow"))
             .chain(arguments.iter().map(OsString::as_os_str)),
     )?;

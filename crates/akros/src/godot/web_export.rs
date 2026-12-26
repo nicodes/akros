@@ -12,13 +12,21 @@ use std::process::Command;
 
 const MAX_TEMPLATES: u64 = 4 << 30;
 const DATA: &str = ".artifacts/godot-data";
+pub(super) const TEMPLATE_FLAGS: &[&str] = &["--version", "--sha256"];
+pub(super) const EXPORT_FLAGS: &[&str] = &[
+    "--project",
+    "--preset",
+    "--output",
+    "--required",
+    "--timeout",
+    "--import-timeout",
+    "--archive",
+    "--install",
+    "--script-uids",
+];
 
 pub(super) fn setup(arguments: &[OsString]) -> Result<()> {
-    let flags = options(
-        "akros godot web-templates",
-        arguments,
-        &["--version", "--sha256"],
-    )?;
+    let flags = options("akros godot web-templates", arguments, TEMPLATE_FLAGS)?;
     let version = Version::parse(required(&flags, "--version")?)?;
     if !version.pre.is_empty() || !version.build.is_empty() {
         return Err("Expected an exact stable Godot version".into());
@@ -121,21 +129,7 @@ fn extract_web(file: File, directory: &Path) -> Result<()> {
 }
 
 pub(super) fn run(arguments: &[OsString]) -> Result<()> {
-    let flags = options(
-        "akros godot export-web",
-        arguments,
-        &[
-            "--project",
-            "--preset",
-            "--output",
-            "--required",
-            "--timeout",
-            "--import-timeout",
-            "--archive",
-            "--install",
-            "--script-uids",
-        ],
-    )?;
+    let flags = options("akros godot export-web", arguments, EXPORT_FLAGS)?;
     let root = env::current_dir()?;
     let project_path = required(&flags, "--project")?;
     let mut project = if project_path == "." {

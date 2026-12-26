@@ -12,6 +12,10 @@ mise use --global github:nicodes/akros@0.10.1
 
 Each computer needs this global installation. The installed Akros reads the version in `.akros/action.yml` and runs that version for checks, tests, audits and merges. `.akros/action.yml` is the only place for the version. Do not add `github:nicodes/akros` to the repository's `mise.toml`: `akros check` warns about the entry. In GitHub Actions, the Akros action puts the same version on `PATH`.
 
+Use `akros <command> --help` or `-h` to show usage from the installed launcher. A help flag before `--` takes precedence over other command arguments. Help identifies the launcher version and works without reading the repository pin, running a task, or downloading a binary.
+
+Use `akros --which` to check the repository pin. Stdout gives the selected tag and path, which can be an expected cache path. Stderr identifies the launcher, the repository pin, its local availability, and the evaluator selected for pinned commands, if available. This command does not install the pin. `akros --self-version` identifies the launcher, while `akros version` follows the repository's runtime pin.
+
 ## Development
 
 With [Mise](https://mise.jdx.dev/) installed, run `mise run help` for the available tasks.
@@ -406,6 +410,8 @@ akros godot test --project . --script tests/serialization.gd --timeout 60 \
 Use `akros godot suite` with a project, test directory, and `--sentinel-prefix` to require every `*_test.gd` in that directory to pass.
 
 `akros clean` removes the generated paths supplied by the repository's cleanup task. `akros runtime-inputs MANIFEST` prepares application runtime files during explicit setup. Both commands keep path validation in the CLI and input selection in the repository.
+
+For a literal path named `--help` or `-h`, use `akros clean -- PATH`. If the launcher differs from the repository pin, use the matching Akros binary directly. Older binaries can treat `--` as another path to remove, so Akros refuses to delegate cleanup that includes the separator.
 
 Verify a built add-on against its checksum and the current checkout's `package.files` and `addon/` contents.
 
