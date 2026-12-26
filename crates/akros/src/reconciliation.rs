@@ -153,7 +153,7 @@ pub(super) fn status_cli() -> CliCommand {
                 .required(true)
                 .help("GitHub user or organization; repeat for more"),
         )
-        .arg(Arg::new("format").long("format").value_parser(["json"]))
+        .arg(Arg::new("format").long("format").value_parser(["json"]).help("Include the number, whole-day age, observed head SHA and check rollup for old dependency pull requests"))
 }
 
 pub(super) fn status(arguments: &[OsString]) -> Result<()> {

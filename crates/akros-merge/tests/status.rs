@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 const REPO: &str = "owner/app";
+const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -13,6 +14,7 @@ struct Fake {
     state: Value,
     runs: Vec<Value>,
     pulls: Vec<Value>,
+    more_pulls: bool,
     annotations: Value,
     broken: &'static str,
     requests: usize,
@@ -25,6 +27,7 @@ impl Default for Fake {
             state: json!({"state": "ACTIVE"}),
             runs: vec![run("merge", 5, "success"), run("audit", 6, "success")],
             pulls: Vec::new(),
+            more_pulls: false,
             annotations: json!([]),
             broken: "nothing",
             requests: 0,
@@ -71,8 +74,11 @@ impl GitHub for Fake {
             ]}}}})
         } else {
             assert!(text.contains(&robot()));
+            assert!(text.contains(
+                "commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }"
+            ));
             json!({"robot0": self.state, "pulls0": {"pullRequests": {
-                "pageInfo": {"hasNextPage": false}, "nodes": self.pulls
+                "pageInfo": {"hasNextPage": self.more_pulls}, "nodes": self.pulls
             }}})
         };
         Ok(json!({"data": data}))
@@ -99,7 +105,7 @@ fn run(workflow: &str, hours: i64, conclusion: &str) -> Value {
 fn pull(number: u64, days: i64, author: &str) -> Value {
     json!({"number": number, "title": "Bump example", "createdAt": hours_ago(days * 24 + 1),
         "url": format!("pull-{number}"), "author": {"login": author},
-        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]}})
+        "commits": {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {"state": "FAILURE"}}}]}})
 }
 
 /// The kind, reason and link of each result.
@@ -123,6 +129,80 @@ fn status_is_empty_for_a_healthy_robot() {
         ..Fake::default()
     };
     assert!(found(&mut fake).is_empty());
+    assert_eq!(fake.requests, 4);
+}
+
+#[test]
+fn status_reports_dependency_observations_without_extra_requests() {
+    let mut no_rollup = pull(4, 9, "dependabot");
+    no_rollup["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = Value::Null;
+    let mut no_observation = pull(5, 8, "dependabot");
+    no_observation["commits"]["nodes"] = json!([]);
+    let mut null_commit = pull(6, 7, "dependabot");
+    null_commit["commits"]["nodes"] = json!([{"commit": null}]);
+    let mut fake = Fake {
+        state: json!({"state": "DISABLED_MANUALLY"}),
+        runs: vec![run("audit", 4, "failure")],
+        ..Fake::default()
+    };
+    assert_eq!(found(&mut fake).len(), 2);
+    let baseline_requests = fake.requests;
+    assert_eq!(baseline_requests, 5); // Two owner pages, one batch, runs, and a failure annotation.
+    fake.requests = 0;
+    fake.pulls = vec![
+        pull(1, 12, "person"),
+        pull(3, 10, "dependabot"),
+        no_rollup,
+        no_observation,
+        null_commit,
+        pull(7, 6, "dependabot"),
+    ];
+    let status = status(&mut fake, &["owner"]).unwrap();
+    assert_eq!(fake.requests, baseline_requests);
+    let rows = serde_json::to_value(status.attention).unwrap();
+    assert_eq!(
+        rows[0],
+        json!({
+            "repository": REPO, "kind": "failed-run", "reason": "audit.yml failed: no annotation", "url": "run-4"
+        })
+    );
+    assert_eq!(
+        rows[1],
+        json!({
+            "repository": REPO, "kind": "robot-stopped", "reason": "merge.yml is disabled", "url": robot()
+        })
+    );
+    assert_eq!(rows.as_array().unwrap().len(), 6);
+    for (index, number, age, head, rollup, text) in [
+        (2, 3, 10, Some(HEAD), Some("FAILURE"), "failure"),
+        (3, 4, 9, Some(HEAD), None, "none"),
+        (4, 5, 8, None, None, "none"),
+        (5, 6, 7, None, None, "none"),
+    ] {
+        assert_eq!(
+            rows[index],
+            json!({
+                "repository": REPO, "kind": "old-pull-request", "url": format!("pull-{number}"),
+                "reason": format!("#{number} is {age} days old, checks: {text}: Bump example"),
+                "number": number, "age_days": age, "head_sha": head, "check_rollup": rollup,
+            })
+        );
+    }
+}
+
+#[test]
+fn status_keeps_failing_if_the_batch_cannot_cover_all_old_pulls() {
+    let mut fake = Fake {
+        more_pulls: true,
+        pulls: (1..=100).map(|number| pull(number, 8, "person")).collect(),
+        ..Fake::default()
+    };
+    let error = status(&mut fake, &["owner"]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("has more than 100 old pull requests")
+    );
     assert_eq!(fake.requests, 4);
 }
 
