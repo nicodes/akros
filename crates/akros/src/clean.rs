@@ -10,7 +10,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(super) const USAGE: &str = "Usage: akros clean [--] <PATH>...
 
 Remove generated paths from the Git checkout root. Akros refuses tracked paths,
-links and special files. Use -- before a literal path named --help or -h.";
+links and special files. This launcher accepts -- before literal paths only when
+it handles cleanup locally. It refuses to pass -- to a different pinned binary.
+
+Through v0.24.0, use only top-level akros help for cleanup help. Older launchers
+can treat --help, -h and -- as paths to remove.";
 
 pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     let paths = arguments

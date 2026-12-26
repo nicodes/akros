@@ -4,15 +4,15 @@ Akros is a Rust CLI for scaffolding repositories, checking build, test, and rele
 
 ## Install
 
-Install Akros with Mise or download an archive for your platform. [GitHub Releases](https://github.com/nicodes/akros/releases)
+Install Akros with Mise or download an archive for your platform. Replace `<VERSION>` with a published version from [GitHub Releases](https://github.com/nicodes/akros/releases). For command-level cleanup help and literal cleanup paths, choose a release that documents support for both.
 
 ```sh
-mise use --global github:nicodes/akros@0.10.1
+mise use --global 'github:nicodes/akros@<VERSION>'
 ```
 
 Each computer needs this global installation. The installed Akros reads the version in `.akros/action.yml` and runs that version for checks, tests, audits and merges. `.akros/action.yml` is the only place for the version. Do not add `github:nicodes/akros` to the repository's `mise.toml`: `akros check` warns about the entry. In GitHub Actions, the Akros action puts the same version on `PATH`.
 
-Use `akros <command> --help` or `-h` to show usage from the installed launcher. A help flag before `--` takes precedence over other command arguments. Help identifies the launcher version and works without reading the repository pin, running a task, or downloading a binary.
+On launchers that support command-level help for cleanup, use `akros <command> --help` or `-h` to show usage from the installed launcher. A help flag before `--` takes precedence over other command arguments. Help identifies the launcher version and works without reading the repository pin, running a task, or downloading a binary. On releases through v0.24.0, use only top-level `akros help` for cleanup help. Those releases can treat `--help`, `-h` and `--` as paths to remove.
 
 Use `akros --which` to check the repository pin. Stdout gives the selected tag and path, which can be an expected cache path. Stderr identifies the launcher, the repository pin, its local availability, and the evaluator selected for pinned commands, if available. This command does not install the pin. `akros --self-version` identifies the launcher, while `akros version` follows the repository's runtime pin.
 
@@ -411,7 +411,7 @@ Use `akros godot suite` with a project, test directory, and `--sentinel-prefix` 
 
 `akros clean` removes the generated paths supplied by the repository's cleanup task. `akros runtime-inputs MANIFEST` prepares application runtime files during explicit setup. Both commands keep path validation in the CLI and input selection in the repository.
 
-For a literal path named `--help` or `-h`, use `akros clean -- PATH`. If the launcher differs from the repository pin, use the matching Akros binary directly. Older binaries can treat `--` as another path to remove, so Akros refuses to delegate cleanup that includes the separator.
+Use `akros clean -- PATH` for a literal path only if the launcher supports this syntax and runs cleanup itself. If cleanup would run in a different pinned binary, Akros stops without removing anything. Before retrying, align the launcher and repository pin on a release that supports this syntax. Do not use this syntax on releases through v0.24.0.
 
 Verify a built add-on against its checksum and the current checkout's `package.files` and `addon/` contents.
 

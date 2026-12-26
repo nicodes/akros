@@ -157,7 +157,7 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
         return failure(
             arguments,
             64,
-            "Cleanup with -- requires running the matching repository pin directly",
+            "Cannot safely delegate cleanup with --. Update the launcher and repository pin to the same release that supports this syntax before retrying.",
         );
     }
     if !asset::cached(&cache, &pin) {
