@@ -22,7 +22,7 @@ Commands:
   recipe    Plan and run managed tests or shared security checks
   check     Check the current repository [--format json|github]
   fix       Align duplicate references: delivery-refs [--check] [--format json]
-  clean     Remove generated paths; use -- before a literal --help or -h path
+  clean     Remove generated paths; literal help-flag paths require local cleanup
   init      Scaffold an app with repeated --recipe NAME[:PATH] [--with-komizo]
   template  Display a current recipe template
   workflow  Render, check or update declared workflow files

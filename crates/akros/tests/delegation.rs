@@ -125,13 +125,17 @@ fn delegation_preserves_arguments_and_exit_status_for_a_cached_binary() {
 
     write_cleanup_paths(root);
     assert_cleanup_help(root);
+    let before = file_tree(root);
     let literal = launcher(root)
         .args(["clean", "generated.txt", "--", "--help"])
         .output()
         .unwrap();
     assert_eq!(literal.status.code(), Some(64));
-    assert!(String::from_utf8_lossy(&literal.stderr).contains("matching repository pin"));
-    assert_cleanup_paths(root);
+    assert_eq!(
+        String::from_utf8_lossy(&literal.stderr).trim_end(),
+        "error: Cannot safely delegate cleanup with --. Update the launcher and repository pin to the same release that supports this syntax before retrying."
+    );
+    assert_eq!(file_tree(root), before);
     let execution = launcher(root)
         .args(["clean", "generated.txt"])
         .output()
@@ -337,6 +341,10 @@ fn assert_cleanup_help(root: &Path) {
             assert!(text.starts_with("Usage: akros clean"), "{text}");
             assert!(
                 text.contains("installed launcher (repository pin not loaded)"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Through v0.24.0, use only top-level akros help"),
                 "{text}"
             );
             assert!(output.stderr.is_empty(), "{output:?}");
