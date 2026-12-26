@@ -77,12 +77,13 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
     let which = matches!(arguments, [flag] if flag == "--which");
     let current = match env::current_dir() {
         Ok(current) => current,
-        Err(error) => return failure(arguments, 78, error),
+        Err(error) => return failure(arguments, None, 78, error),
     };
     let Some(root) = akros_check::find_root(&current) else {
         return if fetch || which {
             failure(
                 arguments,
+                None,
                 78,
                 "No akros.toml found in this directory or its parents",
             )
@@ -92,8 +93,9 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
     };
     let authored = match Pin::load(root) {
         Ok(pin) => pin,
-        Err(error) => return failure(arguments, 78, error),
+        Err(error) => return failure(arguments, None, 78, error),
     };
+    let target = Some(&authored);
     let pin = match development_target(
         &authored,
         BUILD_SHA,
@@ -113,20 +115,20 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
             if which {
                 let path = match env::current_exe() {
                     Ok(path) => path,
-                    Err(error) => return failure(arguments, 69, error),
+                    Err(error) => return failure(arguments, target, 69, error),
                 };
                 println!("development {} {}", BUILD_SHA, path.display());
                 report_evaluator(&authored, None, Some(&path));
             }
             return (which || fetch).then_some(ExitCode::SUCCESS);
         }
-        Err(error) => return failure(arguments, 78, error),
+        Err(error) => return failure(arguments, target, 78, error),
     };
     if BUILD_SHA == pin.sha() {
         if which {
             let path = match env::current_exe() {
                 Ok(path) => path,
-                Err(error) => return failure(arguments, 69, error),
+                Err(error) => return failure(arguments, target, 69, error),
             };
             println!("{} {}", pin.tag().as_str(), path.display());
             report_evaluator(&authored, Some(&pin), Some(&path));
@@ -136,13 +138,14 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
     if env::var_os("AKROS_DELEGATED").is_some_and(|value| value == "1") {
         return failure(
             arguments,
+            target,
             78,
             "The delegated Akros binary does not match the repository pin",
         );
     }
     let cache = match cache_dir() {
         Ok(cache) => cache,
-        Err(error) => return failure(arguments, 69, error),
+        Err(error) => return failure(arguments, target, 69, error),
     };
     let expected = cache.join("bin").join(pin.sha()).join(asset::BINARY_NAME);
     if which {
@@ -156,6 +159,7 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
     {
         return failure(
             arguments,
+            target,
             64,
             "Cannot safely delegate cleanup with --. Update the launcher and repository pin to the same release that supports this syntax before retrying.",
         );
@@ -166,6 +170,7 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
         if !permitted {
             return failure(
                 arguments,
+                target,
                 69,
                 format!(
                     "Akros {} ({}) is unavailable; run mise run setup",
@@ -177,6 +182,7 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
         if let Err(error) = asset::install(&cache, &pin) {
             return failure(
                 arguments,
+                target,
                 if asset::download_failed(error.as_ref()) {
                     69
                 } else {
@@ -196,7 +202,7 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
         .env("AKROS_PIN_SHA", pin.sha())
         .env("AKROS_PIN_TAG", pin.tag().as_str())
         .env("AKROS_DELEGATED", "1");
-    delegate(command, arguments)
+    delegate(command, arguments, target)
 }
 
 fn development_target(
@@ -235,9 +241,17 @@ fn cache_dir() -> Result<PathBuf, &'static str> {
         .ok_or("Set AKROS_CACHE to a private cache directory")
 }
 
-fn failure(arguments: &[OsString], code: u8, message: impl std::fmt::Display) -> Option<ExitCode> {
+fn failure(
+    arguments: &[OsString],
+    target: Option<&Pin>,
+    code: u8,
+    message: impl std::fmt::Display,
+) -> Option<ExitCode> {
     let separated = |format: &OsString, value: &OsString| format == "--format" && value == "json";
     let error = message.to_string();
+    if crate::workflow::dispatch_failure(arguments, target, &error) {
+        return Some(ExitCode::from(code));
+    }
     match arguments {
         [command, format, value] if command == "check" && separated(format, value) => {
             println!(
@@ -277,16 +291,24 @@ fn failure(arguments: &[OsString], code: u8, message: impl std::fmt::Display) ->
 }
 
 #[cfg(unix)]
-fn delegate(mut command: Command, arguments: &[OsString]) -> Option<ExitCode> {
+fn delegate(
+    mut command: Command,
+    arguments: &[OsString],
+    target: Option<&Pin>,
+) -> Option<ExitCode> {
     use std::os::unix::process::CommandExt;
-    failure(arguments, 69, command.exec())
+    failure(arguments, target, 69, command.exec())
 }
 
 #[cfg(not(unix))]
-fn delegate(mut command: Command, arguments: &[OsString]) -> Option<ExitCode> {
+fn delegate(
+    mut command: Command,
+    arguments: &[OsString],
+    target: Option<&Pin>,
+) -> Option<ExitCode> {
     match command.status() {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-        Err(error) => failure(arguments, 69, error),
+        Err(error) => failure(arguments, target, 69, error),
     }
 }
 

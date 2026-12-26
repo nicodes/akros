@@ -37,7 +37,7 @@ fn main() -> ExitCode {
         [command, rest @ ..] if command == "fix" => return fix::run(rest),
         // The installed binary prepares the transition from the current pin to the target pin.
         [command, action, ..] if command == "workflow" && action == "update" => {
-            return enrollment::finish(workflow::run(&arguments[1..]));
+            return workflow::run(&arguments[1..]);
         }
         // Looks at many repositories, so the pin of the current one does not matter.
         [command, action, rest @ ..] if command == "merge" && action == "status" => {
@@ -118,7 +118,7 @@ fn main() -> ExitCode {
             return enrollment::finish(enrollment::template(path));
         }
         [command, rest @ ..] if command == "workflow" => {
-            return enrollment::finish(workflow::run(rest));
+            return workflow::run(rest);
         }
         [command, rest @ ..] if command == "check" => return check_options(rest),
         _ => {}

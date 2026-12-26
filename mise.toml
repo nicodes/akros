@@ -46,6 +46,7 @@ run = [
 description = "Run isolated behavior tests"
 run = [
   "cargo test --locked --release --package akros --test changed_paths --test delegation",
+  "cargo test --locked --release --package akros --bin akros workflow::tests",
   "bash tests/cli.sh",
   "bash tests/prepare_merge.sh",
   "bash tests/fetch_parent.sh",
