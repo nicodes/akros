@@ -26,7 +26,7 @@ Commands:
   init      Scaffold an app with repeated --recipe NAME[:PATH] [--with-komizo]
   template  Display a current recipe template
   workflow  Render, check or update declared workflow files
-  merge     Check or reconcile dependency updates; merge status lists what needs somebody for --owner NAME
+  merge     Check or reconcile dependency updates; merge status scans owners or inspects one dependency pull request
   package   Archive a built application
   release   Plan, verify, or publish an application release
   godot     Validate native Godot tests and select suites for a shard
