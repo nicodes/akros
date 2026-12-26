@@ -1,5 +1,7 @@
 use akros_config::{CONFIG_PATH, Config, Pin, ReleaseTag};
-use akros_init::workflow::{Drift, Observation, Workflow, plan_render, render, update};
+use akros_init::workflow::{
+    Drift, Observation, UpdatePlan, Workflow, plan_render, prepare_update, render,
+};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
 use std::ffi::{OsStr, OsString};
@@ -63,6 +65,13 @@ pub(super) fn cli() -> Command {
                         .value_parser(value_parser!(PathBuf))
                         .help("Read a replacement [workflows] table from a TOML file"),
                 )
+                .arg(Arg::new("format").long("format").value_parser(["json"]).help("Report the candidate, repeat check and writes as JSON"))
+                .arg(
+                    Arg::new("verify-repeat")
+                        .long("verify-repeat")
+                        .action(ArgAction::SetTrue)
+                        .help("Require a second update of the staged candidate to make no changes"),
+                )
                 .arg(Arg::new("apply").long("apply").action(ArgAction::SetTrue)),
         )
 }
@@ -80,7 +89,10 @@ pub(super) fn run(arguments: &[OsString]) -> ExitCode {
         Err(error) => return crate::enrollment::finish(Err(error.into())),
     };
     let (action, options) = matches.subcommand().unwrap();
-    if action != "update" && options.contains_id("format") {
+    if action == "update" {
+        return run_update(options);
+    }
+    if options.contains_id("format") {
         return run_json(action, options);
     }
     crate::enrollment::finish(run_text(action, options))
@@ -89,9 +101,6 @@ pub(super) fn run(arguments: &[OsString]) -> ExitCode {
 fn run_text(action: &str, options: &ArgMatches) -> Result<()> {
     let current = env::current_dir()?;
     let root = root(&current)?;
-    if action == "update" {
-        return run_update(root, options);
-    }
     let config = load(root, options)?;
     if action == "render" {
         for path in render(root, &config)? {
@@ -130,11 +139,17 @@ fn report(action: &str, pin: Option<&Pin>, evaluator: Value) -> Value {
         "status": "error",
         "evaluator": evaluator,
         "target_pin": pin.map(|pin| json!({"tag": pin.tag().as_str(), "commit": pin.sha()})),
-        "checked_paths": [],
-        "missing_paths": [],
         "changed_paths": [],
         "written_paths": [],
     })
+}
+
+fn local_report(action: &str, pin: Option<&Pin>, evaluator: Value) -> Value {
+    let mut report = report(action, pin, evaluator);
+    for key in ["checked_paths", "missing_paths"] {
+        report[key] = json!([]);
+    }
+    report
 }
 
 // The launcher can report dispatch errors, but did not evaluate any workflows.
@@ -152,7 +167,7 @@ pub(super) fn dispatch_failure(arguments: &[OsString], pin: Option<&Pin>, error:
     if action == "update" || !options.contains_id("format") {
         return false;
     }
-    let mut report = report(action, pin, Value::Null);
+    let mut report = local_report(action, pin, Value::Null);
     report["error"] = json!(error);
     println!("{report}");
     true
@@ -170,7 +185,7 @@ fn json_result(action: &str, options: &ArgMatches, current: std::io::Result<Path
         .map_err(|error| error.to_string().into())
         .and_then(|current| root(current));
     let pin = root.as_ref().ok().and_then(|root| Pin::load(root).ok());
-    let mut report = report(
+    let mut report = local_report(
         action,
         pin.as_ref(),
         json!({
@@ -247,32 +262,126 @@ fn record(report: &mut Value, file: &Observation) {
     report[key].as_array_mut().unwrap().push(json!(file.path));
 }
 
-fn run_update(root: &Path, options: &ArgMatches) -> Result<()> {
+fn run_update(options: &ArgMatches) -> ExitCode {
+    let write = options.get_flag("apply");
+    let repeat = options.get_flag("verify-repeat");
+    let mut report = report("update", None, Value::Null);
+    report["mode"] = json!(if write { "apply" } else { "preview" });
+    report["repeat"] = json!({
+        "status": if repeat { "not_run" } else { "not_requested" },
+        "changed_paths": [],
+    });
+    let result = evaluate_update(options, write, repeat, &mut report);
+    if options.contains_id("format") {
+        if let Err(error) = &result {
+            report["error"] = json!(error.to_string());
+        }
+        println!("{report}");
+        return ExitCode::from(u8::from(result.is_err()));
+    }
+    crate::enrollment::finish(result.map(|paths| {
+        for path in paths {
+            println!("{path}");
+        }
+    }))
+}
+
+fn evaluate_update(
+    options: &ArgMatches,
+    write: bool,
+    repeat: bool,
+    report: &mut Value,
+) -> Result<Vec<&'static str>> {
     let target = Pin::from_release(
         options.get_one::<String>("sha").unwrap(),
         ReleaseTag::parse(options.get_one::<String>("release").unwrap())?,
     )?;
+    report["target_pin"] = json!({"tag": target.tag().as_str(), "commit": target.sha()});
+    let current = env::current_dir()?;
+    let root = root(&current)?;
     let declarations = options
         .get_one::<PathBuf>("declarations")
         .map(|path| read_declarations(path))
         .transpose()?;
-    let write = options.get_flag("apply");
-    let paths = update(root, &target, declarations.as_deref(), write, |staged| {
-        let binary = crate::runtime::install_verified(&staged.join("release-cache"), &target)?;
-        for command in ["render", "check"] {
-            crate::process_output::bounded(
-                process::Command::new(&binary)
-                    .current_dir(staged)
-                    .args(["workflow", command, "--declarations-only"])
-                    .env_remove("AKROS_DEV")
-                    .env_remove("AKROS_ALLOW_DOWNLOAD"),
-                Duration::from_secs(30),
-            )?;
-        }
+    let mut binary = None;
+    let plan = prepare_update(root, &target, declarations.as_deref(), |staged| {
+        let executable = crate::runtime::install_verified(&staged.join("release-cache"), &target)?;
+        report["evaluator"] = json!({"version": target.tag().as_str(), "commit": target.sha()});
+        render_candidate(&executable, staged)?;
+        binary = Some(executable);
         Ok(())
     })?;
-    for path in paths {
-        println!("{path}");
+    finish_update(
+        plan,
+        &target,
+        declarations.as_deref(),
+        write,
+        repeat,
+        report,
+        |staged| render_candidate(binary.as_deref().unwrap(), staged),
+    )
+}
+
+fn finish_update(
+    plan: UpdatePlan,
+    target: &Pin,
+    declarations: Option<&str>,
+    write: bool,
+    repeat: bool,
+    report: &mut Value,
+    render: impl FnOnce(&Path) -> Result<()>,
+) -> Result<Vec<&'static str>> {
+    let changed = plan.changed_paths();
+    report["changed_paths"] = json!(changed);
+    if repeat {
+        let repeated = plan.repeat(target, declarations, render);
+        let repeated = match repeated {
+            Ok(paths) => paths,
+            Err(error) => {
+                report["repeat"]["status"] = json!("failed");
+                return Err(format!("Workflow update repeat failed: {error}").into());
+            }
+        };
+        if !repeated.is_empty() {
+            report["repeat"]["status"] = json!("changed");
+            report["repeat"]["changed_paths"] = json!(repeated);
+            return Err(format!(
+                "Workflow update repeat would change: {}",
+                repeated.join(", ")
+            )
+            .into());
+        }
+        report["repeat"]["status"] = json!("stable");
+    }
+    if write && !changed.is_empty() {
+        // The existing writer can fail during rollback, so an error may leave writes unconfirmed.
+        report["written_paths"] = Value::Null;
+    }
+    let paths = plan.finish(write)?;
+    if write {
+        report["written_paths"] = json!(paths);
+    }
+    report["status"] = json!(if paths.is_empty() {
+        "clean"
+    } else if write {
+        "applied"
+    } else {
+        "preview"
+    });
+    report["ok"] = json!(true);
+    Ok(paths)
+}
+
+fn render_candidate(binary: &Path, staged: &Path) -> Result<()> {
+    for command in ["render", "check"] {
+        crate::process_output::bounded(
+            process::Command::new(binary)
+                .current_dir(staged)
+                .args(["workflow", command, "--declarations-only"])
+                .env_remove("AKROS_DEV")
+                .env_remove("AKROS_ALLOW_DOWNLOAD"),
+            Duration::from_secs(30),
+        )?;
     }
     Ok(())
 }
@@ -418,5 +527,110 @@ mod tests {
         assert!(failed["error"].as_str().unwrap().contains(PATHS[0]));
         assert_eq!(failed["missing_paths"], json!([PATHS[1]]));
         assert_eq!(failed["written_paths"], json!([]));
+    }
+
+    #[test]
+    fn update_repeat_compares_the_complete_staged_candidate_before_any_write() {
+        let temp = fixture(&format!("{CONFIG}{DECLARATIONS}"));
+        let root = temp.path();
+        let target =
+            Pin::from_release(&"2".repeat(40), ReleaseTag::parse("v1.0.1").unwrap()).unwrap();
+        let prepare = || prepare_update(root, &target, Some(DECLARATIONS), render_fixture).unwrap();
+        let paths = [PIN_PATH, ".gitattributes", PATHS[0], PATHS[1]];
+        let source = fs::read(root.join(PIN_PATH)).unwrap();
+        let mut preview = report("update", Some(&target), Value::Null);
+        let result = finish_update(
+            prepare(),
+            &target,
+            Some(DECLARATIONS),
+            false,
+            true,
+            &mut preview,
+            render_fixture,
+        )
+        .unwrap();
+        assert_eq!(result, paths);
+        assert_eq!(preview["status"], "preview");
+        assert_eq!(preview["repeat"]["status"], "stable");
+        assert_eq!(preview["written_paths"], json!([]));
+        assert_eq!(fs::read(root.join(PIN_PATH)).unwrap(), source);
+        assert!(!root.join(".github").exists());
+        assert!(!root.join(".gitattributes").exists());
+
+        let mut applied = report("update", Some(&target), Value::Null);
+        let result = finish_update(
+            prepare(),
+            &target,
+            Some(DECLARATIONS),
+            true,
+            true,
+            &mut applied,
+            render_fixture,
+        )
+        .unwrap();
+        assert_eq!(result, paths);
+        assert_eq!(applied["written_paths"], json!(paths));
+        assert_eq!(applied["repeat"]["status"], "stable");
+        assert_eq!(Pin::load(root).unwrap(), target);
+        let before = paths.map(|path| fs::read(root.join(path)).unwrap());
+        let mut clean = report("update", Some(&target), Value::Null);
+        assert!(
+            finish_update(
+                prepare(),
+                &target,
+                Some(DECLARATIONS),
+                true,
+                false,
+                &mut clean,
+                |_| {
+                    panic!("an unrequested repeat ran");
+                }
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(clean["status"], "clean");
+        assert_eq!(clean["written_paths"], json!([]));
+        assert_eq!(paths.map(|path| fs::read(root.join(path)).unwrap()), before);
+    }
+
+    #[test]
+    fn update_refuses_to_write_if_the_repeat_changes_or_fails() {
+        let temp = fixture(&format!("{CONFIG}{DECLARATIONS}"));
+        let root = temp.path();
+        let target =
+            Pin::from_release(&"2".repeat(40), ReleaseTag::parse("v1.0.1").unwrap()).unwrap();
+        let original = fs::read(root.join(PIN_PATH)).unwrap();
+        for write in [false, true] {
+            for status in ["changed", "failed"] {
+                let plan = prepare_update(root, &target, None, render_fixture).unwrap();
+                let mut output = report("update", Some(&target), Value::Null);
+                let error =
+                    finish_update(plan, &target, None, write, true, &mut output, |staged| {
+                        render_fixture(staged)?;
+                        if status == "failed" {
+                            return Err("target check failed".into());
+                        }
+                        fs::write(staged.join(PATHS[0]), "different bytes")?;
+                        Ok(())
+                    })
+                    .unwrap_err();
+                assert!(error.to_string().contains("Workflow update repeat"));
+                assert_eq!(output["repeat"]["status"], status);
+                if status == "changed" {
+                    assert_eq!(output["repeat"]["changed_paths"], json!([PATHS[0]]));
+                }
+                assert_eq!(output["written_paths"], json!([]));
+                assert_eq!(fs::read(root.join(PIN_PATH)).unwrap(), original);
+                assert!(!root.join(".github").exists());
+                assert!(!root.join(".gitattributes").exists());
+            }
+        }
+    }
+
+    fn render_fixture(staged: &Path) -> Result<()> {
+        let config = Config::parse(&fs::read_to_string(staged.join(CONFIG_PATH))?)?;
+        render(staged, &config)?;
+        Ok(())
     }
 }
