@@ -37,7 +37,7 @@ fragment Pulls on Repository {
     pageInfo { hasNextPage }
     nodes {
       number title createdAt url author { login }
-      commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+      commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
     }
   }
 }";
@@ -54,6 +54,16 @@ pub struct Attention {
     pub kind: &'static str,
     pub reason: String,
     pub url: String,
+    #[serde(flatten)]
+    pub pull_request: Option<PullObservation>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PullObservation {
+    pub number: u64,
+    pub age_days: i64,
+    pub head_sha: Option<String>,
+    pub check_rollup: Option<String>,
 }
 
 #[derive(Debug)]
@@ -127,12 +137,13 @@ fn inspect(
     let now = OffsetDateTime::now_utc();
     for (index, listed) in repositories.iter().enumerate() {
         let repository = &listed.name;
-        let mut report = |kind, reason, url| {
+        let mut report = |kind, reason, url, pull_request| {
             attention.push(Attention {
                 repository: repository.clone(),
                 kind,
                 reason,
                 url,
+                pull_request,
             });
         };
         let path = format!("repos/{repository}/actions/runs?event=schedule&per_page=100");
@@ -171,7 +182,7 @@ fn inspect(
             };
             let url = &failures[0].html_url;
             let reason = format!("{name} failed{count}{newest}: {}", annotation(github, url)?);
-            report(kind, reason, url.clone());
+            report(kind, reason, url.clone(), None);
         }
         if !listed.robot() {
             continue;
@@ -191,42 +202,63 @@ fn inspect(
                 "robot-stopped",
                 format!("merge.yml {reason}"),
                 robot_url(repository),
+                None,
             );
         }
         let pulls: Page<Pull> = take(&mut data[format!("pulls{index}")]["pullRequests"])?;
-        let mut old = pulls
-            .nodes
-            .into_iter()
-            .take_while(|pull| now - pull.created > PULL_LIMIT)
-            .collect::<Vec<_>>();
-        if pulls.info.more && old.len() == 100 {
-            return Err(format!("{repository} has more than 100 old pull requests").into());
-        }
-        old.retain(|pull| {
-            pull.author
-                .as_ref()
-                .is_some_and(|a| a.login == "dependabot")
-        });
-        for pull in old {
-            let checks = pull
+        for pull in old_dependency_pulls(pulls, now, repository)? {
+            let commit = pull
                 .commits
                 .nodes
-                .first()
-                .and_then(|node| node.commit.rollup.as_ref())
-                .map_or("none".to_owned(), |rollup| rollup.state.to_lowercase());
+                .into_iter()
+                .next()
+                .flatten()
+                .and_then(|node| node.commit);
+            let (head_sha, check_rollup) = commit
+                .map(|commit| (commit.oid, commit.rollup.map(|rollup| rollup.state)))
+                .unwrap_or_default();
+            let age_days = (now - pull.created).whole_days();
+            let checks = check_rollup
+                .as_deref()
+                .map_or("none".to_owned(), str::to_lowercase);
             report(
                 "old-pull-request",
                 format!(
-                    "#{} is {} days old, checks: {checks}: {}",
-                    pull.number,
-                    (now - pull.created).whole_days(),
-                    pull.title
+                    "#{} is {age_days} days old, checks: {checks}: {}",
+                    pull.number, pull.title
                 ),
                 pull.url,
+                Some(PullObservation {
+                    number: pull.number,
+                    age_days,
+                    head_sha,
+                    check_rollup,
+                }),
             );
         }
     }
     Ok(())
+}
+
+fn old_dependency_pulls(
+    pulls: Page<Pull>,
+    now: OffsetDateTime,
+    repository: &str,
+) -> Result<Vec<Pull>> {
+    let mut old = pulls
+        .nodes
+        .into_iter()
+        .take_while(|pull| now - pull.created > PULL_LIMIT)
+        .collect::<Vec<_>>();
+    if pulls.info.more && old.len() == 100 {
+        return Err(format!("{repository} has more than 100 old pull requests").into());
+    }
+    old.retain(|pull| {
+        pull.author
+            .as_ref()
+            .is_some_and(|author| author.login == "dependabot")
+    });
+    Ok(old)
 }
 
 /// The reason that the failed run gives for itself.
@@ -348,7 +380,7 @@ struct Pull {
     created: OffsetDateTime,
     url: String,
     author: Option<Author>,
-    commits: Nodes<PullCommit>,
+    commits: Nodes<Option<PullCommit>>,
 }
 
 #[derive(Deserialize)]
@@ -358,11 +390,12 @@ struct Author {
 
 #[derive(Deserialize)]
 struct PullCommit {
-    commit: Commit,
+    commit: Option<Commit>,
 }
 
 #[derive(Deserialize)]
 struct Commit {
+    oid: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     rollup: Option<Rollup>,
 }
@@ -383,4 +416,32 @@ struct Note {
     level: String,
     title: Option<String>,
     message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dependency_pull_age_excludes_exactly_seven_days() {
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(100);
+        let exactly_seven_days = now - PULL_LIMIT;
+        let pulls = [
+            exactly_seven_days - Duration::seconds(1),
+            exactly_seven_days,
+            exactly_seven_days + Duration::seconds(1),
+        ];
+        let page = serde_json::from_value(json!({
+            "pageInfo": { "hasNextPage": false },
+            "nodes": pulls.iter().enumerate().map(|(index, created)| json!({
+                "number": index + 1, "createdAt": created.format(&time::format_description::well_known::Rfc3339).unwrap(),
+                "title": "Bump fixture", "url": "pull-1",
+                "author": {"login": "dependabot"}, "commits": {"nodes": []},
+            })).collect::<Vec<_>>()
+        })).unwrap();
+        let old = old_dependency_pulls(page, now, "example/fixture").unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].number, 1);
+        assert_eq!((now - old[0].created).whole_days(), 7);
+    }
 }
