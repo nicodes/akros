@@ -150,8 +150,28 @@ pub(super) fn status_cli() -> CliCommand {
                 .long("owner")
                 .value_name("NAME")
                 .action(ArgAction::Append)
-                .required(true)
+                .required_unless_present("pull")
+                .conflicts_with("pull")
                 .help("GitHub user or organization; repeat for more"),
+        )
+        .arg(
+            Arg::new("pull")
+                .long("pull")
+                .value_name("OWNER/REPOSITORY#NUMBER")
+                .value_parser(clap::value_parser!(akros_merge::PullSelection))
+                .help("Read evidence for one dependency pull request instead of scanning owners"),
+        )
+        .arg(
+            Arg::new("head")
+                .long("head")
+                .value_name("SHA")
+                .requires("pull")
+                .value_parser(|value: &str| {
+                    akros_config::is_commit_sha(value)
+                        .then(|| value.to_owned())
+                        .ok_or("Expected a 40-character commit SHA")
+                })
+                .help("Treat evidence tied to another head as unknown"),
         )
         .arg(Arg::new("format").long("format").value_parser(["json"]).help("Include the number, whole-day age, observed head SHA and check rollup for old dependency pull requests"))
 }
@@ -161,8 +181,39 @@ pub(super) fn status(arguments: &[OsString]) -> Result<()> {
         std::iter::once(std::ffi::OsStr::new("akros merge status"))
             .chain(arguments.iter().map(OsString::as_os_str)),
     )?;
-    let owners: Vec<_> = matches.get_many::<String>("owner").unwrap().collect();
     let json = matches.contains_id("format");
+    if let Some(pull) = matches.get_one::<akros_merge::PullSelection>("pull") {
+        let expected = matches.get_one::<String>("head").map(String::as_str);
+        let detail = akros_merge::pull_detail(&mut Gh, pull, expected);
+        if json {
+            println!("{}", serde_json::to_string(&detail)?);
+        } else {
+            println!("{} #{}", detail.repository, detail.number);
+            println!(
+                "Observed head: {}",
+                detail.head_sha.as_deref().unwrap_or("unknown")
+            );
+            println!(
+                "Review label: {}",
+                match detail.review_label {
+                    Some(true) => "present",
+                    Some(false) => "absent",
+                    None => "unknown",
+                }
+            );
+            println!("Review decision: {}", detail.review_decision);
+            println!("Required checks: {}", detail.required_checks);
+            if let Some(failure) = detail.first_failing_required_check {
+                println!(
+                    "First observed required failure: {} ({})",
+                    failure.name.escape_debug(),
+                    failure.state
+                );
+            }
+        }
+        return detail.error.map_or(Ok(()), |error| Err(error.into()));
+    }
+    let owners: Vec<_> = matches.get_many::<String>("owner").unwrap().collect();
     let status = akros_merge::status(&mut Gh, &owners).inspect_err(|error| {
         if json {
             let error = error.to_string();
