@@ -1,4 +1,4 @@
-use crate::{Change, Result, apply, declared_ci_template, read_existing_bounded};
+use crate::{Change, Result, Snapshot, apply, declared_ci_template, read_existing_bounded};
 use akros_config::{
     AddonRelease, Config, DeployWorkflow, DocumentationHistory, GodotSecurityPreparation,
     MaintenanceToolsSchedule, MaintenanceWorkflow, MergeWorkflow, NativeCliRelease,
@@ -106,15 +106,29 @@ impl Workflow {
     }
 
     pub fn check(self, root: &Path, config: &Config) -> io::Result<Option<Drift>> {
+        Ok(self.observe(root, config)?.and_then(|file| file.drift))
+    }
+
+    pub fn observe(self, root: &Path, config: &Config) -> io::Result<Option<Observation>> {
+        Ok(self.prepare(root, config)?.map(|file| file.observation))
+    }
+
+    fn prepare(self, root: &Path, config: &Config) -> io::Result<Option<PreparedWorkflow>> {
         let Some(expected) = self.template(config) else {
             return Ok(None);
         };
-        let current = read_existing_bounded(root, self.path(), MAX_WORKFLOW_BYTES)?;
-        Ok(match current {
+        let path = self.path();
+        let previous = read_existing_bounded(root, path, MAX_WORKFLOW_BYTES)?;
+        let drift = match &previous {
             None => Some(Drift::Missing),
             Some(file) if file.contents != expected.as_bytes() => Some(Drift::Edited),
             Some(_) => None,
-        })
+        };
+        Ok(Some(PreparedWorkflow {
+            observation: Observation { path, drift },
+            expected,
+            previous,
+        }))
     }
 }
 
@@ -264,6 +278,17 @@ pub enum Drift {
     Edited,
 }
 
+pub struct Observation {
+    pub path: &'static str,
+    pub drift: Option<Drift>,
+}
+
+struct PreparedWorkflow {
+    observation: Observation,
+    expected: Cow<'static, str>,
+    previous: Option<Snapshot>,
+}
+
 impl fmt::Display for Drift {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
@@ -274,7 +299,11 @@ impl fmt::Display for Drift {
 }
 
 pub fn render(root: &Path, config: &Config) -> Result<Vec<&'static str>> {
-    render_selected(root, config, &Workflow::ALL)
+    plan_render(root, config)?.apply()
+}
+
+pub fn plan_render(root: &Path, config: &Config) -> io::Result<RenderPlan> {
+    plan_selected(root, config, &Workflow::ALL)
 }
 
 pub fn check_ci(root: &Path, config: &Config) -> io::Result<Option<Drift>> {
@@ -285,42 +314,55 @@ pub fn render_ci(root: &Path, config: &Config) -> Result<bool> {
     if config.workflows.ci.is_none() {
         return Err("Declare workflows.ci in akros.toml to manage the CI workflow".into());
     }
-    Ok(!render_selected(root, config, &[Workflow::Ci])?.is_empty())
+    Ok(!plan_selected(root, config, &[Workflow::Ci])?
+        .apply()?
+        .is_empty())
 }
 
-fn render_selected(
-    root: &Path,
-    config: &Config,
-    workflows: &[Workflow],
-) -> Result<Vec<&'static str>> {
-    let mut declared = false;
-    let mut planned = Vec::new();
-    let mut changed = Vec::new();
+pub struct RenderPlan {
+    observations: Vec<Observation>,
+    changes: Vec<Change>,
+}
+
+impl RenderPlan {
+    pub fn observations(&self) -> &[Observation] {
+        &self.observations
+    }
+
+    pub fn apply(self) -> Result<Vec<&'static str>> {
+        if self.observations.is_empty() {
+            return Err("Declare a workflow in akros.toml to render it".into());
+        }
+        apply(self.changes)?;
+        Ok(self
+            .observations
+            .into_iter()
+            .filter(|file| file.drift.is_some())
+            .map(|file| file.path)
+            .collect())
+    }
+}
+
+fn plan_selected(root: &Path, config: &Config, workflows: &[Workflow]) -> io::Result<RenderPlan> {
+    let mut observations = Vec::new();
+    let mut changes = Vec::new();
     for &workflow in workflows {
-        let Some(expected) = workflow.template(config) else {
+        let Some(file) = workflow.prepare(root, config)? else {
             continue;
         };
-        declared = true;
-        let path = workflow.path();
-        let previous = read_existing_bounded(root, path, MAX_WORKFLOW_BYTES)?;
-        if previous
-            .as_ref()
-            .is_some_and(|file| file.contents == expected.as_bytes())
-        {
-            continue;
+        if file.observation.drift.is_some() {
+            changes.push(Change {
+                path: root.join(file.observation.path),
+                previous: file.previous,
+                contents: file.expected.into_owned(),
+            });
         }
-        planned.push(Change {
-            path: root.join(path),
-            previous,
-            contents: expected.into_owned(),
-        });
-        changed.push(path);
+        observations.push(file.observation);
     }
-    if !declared {
-        return Err("Declare a workflow in akros.toml to render it".into());
-    }
-    apply(planned)?;
-    Ok(changed)
+    Ok(RenderPlan {
+        observations,
+        changes,
+    })
 }
 
 fn addon_release(release: &AddonRelease) -> String {

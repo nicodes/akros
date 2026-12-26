@@ -246,6 +246,42 @@ fn check_and_plan_keep_json_on_a_missing_cached_binary() {
 }
 
 #[test]
+fn workflow_json_distinguishes_a_cold_pin_and_a_pin_that_did_not_load() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    fs::create_dir(root.join(".akros")).unwrap();
+    fs::write(root.join("akros.toml"), "version = 1\nstack = 'rust-cli'\n").unwrap();
+    let pin = root.join(".akros/action.yml");
+    fs::write(&pin, format!("runs:\n  using: composite\n  steps:\n    - uses: nicodes/akros/actions/app@{COMMIT}  # v0.0.1\n")).unwrap();
+    for code in [69, 78] {
+        for (action, args) in [
+            ("check", &["workflow", "check", "--format", "json"][..]),
+            ("render", &["workflow", "render", "--format=json"][..]),
+        ] {
+            let output = launcher(root).args(args).output().unwrap();
+            assert_eq!(output.status.code(), Some(code));
+            assert!(output.stderr.is_empty(), "{output:?}");
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["status"], "error");
+            assert_eq!(report["ok"], false);
+            assert_eq!(report["action"], action);
+            assert!(report["error"].is_string());
+            assert!(report["evaluator"].is_null());
+            assert_eq!(report["checked_paths"], serde_json::json!([]));
+            assert_eq!(report["written_paths"], serde_json::json!([]));
+            if code == 69 {
+                assert_eq!(report["target_pin"]["commit"], COMMIT);
+            } else {
+                assert!(report["target_pin"].is_null());
+            }
+        }
+        fs::write(&pin, "invalid").unwrap();
+    }
+    assert!(!root.join("cache").exists());
+    assert!(!root.join(".github").exists());
+}
+
+#[test]
 fn top_level_help_is_discoverable_with_a_malformed_action_pin() {
     let app = tempfile::tempdir().unwrap();
     let root = app.path();
