@@ -30,6 +30,11 @@ status=0
 [[ $("$binary" check --help) == *'--explain <RULE>'* ]]
 [[ $("$binary" init --help) == *'--with-komizo'* ]]
 [[ $("$binary" merge --help) == *'--pr <NUMBER>'* ]]
+status_help=$("$binary" merge status --help)
+[[ "$status_help" == *'--owner NAME (repeatable) or --pull OWNER/REPOSITORY#NUMBER'* ]]
+[[ "$status_help" == *'Exit 0 if nothing needs attention; exit 1 if something needs attention or a request failed.'* ]]
+[[ "$status_help" == *'Exit 0 after a successful read, even if a required check failed.'* ]]
+[[ "$status_help" == *'Evidence does not grant merge approval.'* ]]
 [[ $("$binary" fix --help) == 'Usage: akros fix delivery-refs'* ]]
 [[ "$help_output" == *'fix       Align duplicate references'* ]]
 

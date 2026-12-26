@@ -143,8 +143,15 @@ fn signal(pause: &Pause) -> Result<()> {
 
 pub(super) fn status_cli() -> CliCommand {
     CliCommand::new("akros merge status")
-        .about("List failed scheduled workflows, stopped merge robots and old dependency updates")
-        .long_about("List what needs somebody in the repositories of an owner: each workflow whose newest scheduled run failed or that failed two or more of its last seven scheduled runs in the past 7 days and, where akros.toml and merge.yml are on the default branch, a merge robot without a scheduled run in the past 48 hours and Dependabot pull requests older than 7 days. Changes nothing, works in any directory and uses the installed Akros. Exit status: 0 nothing needs attention, 1 something does or a request failed, 64 usage error.")
+        .about("Scan owners for issues or inspect one dependency pull request")
+        .long_about(
+            "Choose exactly one mode: --owner NAME (repeatable) or --pull OWNER/REPOSITORY#NUMBER (one pull request). Both modes are read-only and use the installed Akros.\n\n\
+             --owner: Report workflows whose newest scheduled run failed or whose last seven runs include at least two failures in the past seven days. Where akros.toml and merge.yml are on the default branch, also report merge robots without a scheduled run in the past 48 hours and Dependabot pull requests older than seven days.\n\
+             Exit 0 if nothing needs attention; exit 1 if something needs attention or a request failed.\n\n\
+             --pull: Read review and required-check evidence for one dependency pull request. Evidence does not grant merge approval.\n\
+             Exit 0 after a successful read, even if a required check failed. Exit 1 if the request failed.\n\n\
+             Both modes exit 64 for usage errors.",
+        )
         .arg(
             Arg::new("owner")
                 .long("owner")
@@ -173,7 +180,7 @@ pub(super) fn status_cli() -> CliCommand {
                 })
                 .help("Treat evidence tied to another head as unknown"),
         )
-        .arg(Arg::new("format").long("format").value_parser(["json"]).help("Include the number, whole-day age, observed head SHA and check rollup for old dependency pull requests"))
+        .arg(Arg::new("format").long("format").value_parser(["json"]).help("Output either report as JSON"))
 }
 
 pub(super) fn status(arguments: &[OsString]) -> Result<()> {
@@ -326,7 +333,7 @@ pub(super) fn cli() -> CliCommand {
     CliCommand::new("akros merge")
             .about("Inspect or reconcile dependency updates")
             .long_about("Inspect or reconcile dependency updates. Apply requires successful proof on the exact main revision: ci.yml when it has a push trigger, or a configured Deploy workflow that builds and tests before delivery. Pull requests and proposed merge validation still use ci.yml.\n\nApply without --pr checks for hosted runner cancellations in ci.yml on current main and open same-repository pull requests to main. It retries a job when GitHub confirms it never found a hosted runner and CI uses independent jobs. The limit is three attempts per commit, including the first attempt, with at least 15 minutes between attempt starts. Scheduled and manual merge runs check for missed completions. A scheduled run fails when merges have been paused for more than 24 hours.")
-            .after_help("To list what needs somebody in many repositories, see akros merge status --help.")
+            .after_help("To scan owners or inspect one dependency pull request, see akros merge status --help.")
             .arg(Arg::new("apply").long("apply").action(ArgAction::SetTrue))
             .arg(
                 Arg::new("pr")
