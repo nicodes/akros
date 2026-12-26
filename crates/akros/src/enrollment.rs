@@ -7,8 +7,8 @@ use std::process::ExitCode;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
-    let mut command = Command::new("akros init")
+pub(super) fn init_cli() -> Command {
+    Command::new("akros init")
         .about("Scaffold a repository")
         .group(ArgGroup::new("profile").args(["recipe", "stack"]).required(true))
         .arg(
@@ -32,7 +32,11 @@ pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
         .arg(Arg::new("with-komizo").long("with-komizo").action(ArgAction::SetTrue)
              .help("Add the Komizo client and delivery workflows"))
         .arg(Arg::new("version").long("version").value_name("TAG"))
-        .arg(Arg::new("force").long("force").action(ArgAction::SetTrue));
+        .arg(Arg::new("force").long("force").action(ArgAction::SetTrue))
+}
+
+pub(super) fn initialize(arguments: &[OsString]) -> Result<()> {
+    let mut command = init_cli();
     let arguments = command.try_get_matches_from_mut(
         std::iter::once(OsStr::new("akros init")).chain(arguments.iter().map(OsString::as_os_str)),
     )?;

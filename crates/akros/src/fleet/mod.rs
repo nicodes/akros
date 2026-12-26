@@ -188,7 +188,7 @@ fn analyze(
     Ok(row)
 }
 
-fn options() -> Command {
+pub(super) fn cli() -> Command {
     let mut cmd = Command::new("akros fleet")
         .about("Inspect checkouts, compare dependencies, verify receipts or run reviewed rollouts.")
         .arg(Arg::new("operation").required(true).value_parser([
@@ -422,7 +422,7 @@ fn execute(args: &clap::ArgMatches) -> Result<(Value, bool), String> {
 }
 
 pub(super) fn run(arguments: &[OsString]) -> ExitCode {
-    let args = match options().try_get_matches_from(
+    let args = match cli().try_get_matches_from(
         std::iter::once(OsString::from("akros fleet")).chain(arguments.iter().cloned()),
     ) {
         Ok(args) => args,
@@ -445,8 +445,8 @@ pub(super) fn run(arguments: &[OsString]) -> ExitCode {
     }
 }
 
-pub(super) fn operations_cli(arguments: &[OsString]) -> ExitCode {
-    let cmd = Command::new("akros operations")
+pub(super) fn operations_options() -> Command {
+    Command::new("akros operations")
         .about("Inspect or resume local upgrades without re-running completed edits")
         .arg(
             Arg::new("action")
@@ -465,8 +465,11 @@ pub(super) fn operations_cli(arguments: &[OsString]) -> ExitCode {
                 .long("state-dir")
                 .required(true)
                 .value_parser(clap::value_parser!(PathBuf)),
-        );
-    let args = match cmd.try_get_matches_from(
+        )
+}
+
+pub(super) fn operations_cli(arguments: &[OsString]) -> ExitCode {
+    let args = match operations_options().try_get_matches_from(
         std::iter::once(OsString::from("akros operations")).chain(arguments.iter().cloned()),
     ) {
         Ok(args) => args,

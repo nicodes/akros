@@ -17,10 +17,46 @@ pub(super) const VERSION: &str = match option_env!("AKROS_RELEASE_TAG") {
 };
 
 pub(super) fn print_version() {
+    println!("{}", identity());
+}
+
+fn identity() -> String {
     if BUILD_SHA.is_empty() {
-        println!("akros {VERSION}");
+        format!("akros {VERSION}")
     } else {
-        println!("akros {VERSION} ({BUILD_SHA})");
+        format!("akros {VERSION} ({BUILD_SHA})")
+    }
+}
+
+fn report_evaluator(authored: &Pin, selected: Option<&Pin>, evaluator: Option<&Path>) {
+    let found = if selected == Some(authored) {
+        evaluator.is_some()
+    } else {
+        BUILD_SHA == authored.sha()
+            || cache_dir().is_ok_and(|cache| asset::cached(&cache, authored))
+    };
+    eprintln!("Installed launcher: {}", identity());
+    eprintln!(
+        "Repository pin: {} ({})",
+        authored.tag().as_str(),
+        authored.sha()
+    );
+    eprintln!(
+        "Repository pin local availability: {}",
+        if found { "available" } else { "unavailable" }
+    );
+    match (selected, evaluator) {
+        (Some(pin), Some(path)) => eprintln!(
+            "Evaluator for pinned commands: {} ({}) at {}",
+            pin.tag().as_str(),
+            pin.sha(),
+            path.display()
+        ),
+        (None, Some(path)) => eprintln!(
+            "Evaluator for pinned commands: local development launcher at {}",
+            path.display()
+        ),
+        (_, None) => eprintln!("Evaluator for pinned commands: none (selected pin unavailable)"),
     }
 }
 
@@ -80,6 +116,7 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
                     Err(error) => return failure(arguments, 69, error),
                 };
                 println!("development {} {}", BUILD_SHA, path.display());
+                report_evaluator(&authored, None, Some(&path));
             }
             return (which || fetch).then_some(ExitCode::SUCCESS);
         }
@@ -92,6 +129,7 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
                 Err(error) => return failure(arguments, 69, error),
             };
             println!("{} {}", pin.tag().as_str(), path.display());
+            report_evaluator(&authored, Some(&pin), Some(&path));
         }
         return (which || fetch).then_some(ExitCode::SUCCESS);
     }
@@ -109,7 +147,18 @@ pub(super) fn dispatch(arguments: &[OsString]) -> Option<ExitCode> {
     let expected = cache.join("bin").join(pin.sha()).join(asset::BINARY_NAME);
     if which {
         println!("{} {}", pin.tag().as_str(), expected.display());
+        let evaluator = asset::cached(&cache, &pin).then_some(expected.as_path());
+        report_evaluator(&authored, Some(&pin), evaluator);
         return Some(ExitCode::SUCCESS);
+    }
+    // Older delegates can treat the separator itself as another path to remove.
+    if matches!(arguments, [command, paths @ ..] if command == "clean" && paths.iter().any(|path| path == "--"))
+    {
+        return failure(
+            arguments,
+            64,
+            "Cleanup with -- requires running the matching repository pin directly",
+        );
     }
     if !asset::cached(&cache, &pin) {
         let permitted =

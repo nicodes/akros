@@ -7,9 +7,15 @@ use std::process::Command;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+pub(super) const USAGE: &str = "Usage: akros clean [--] <PATH>...
+
+Remove generated paths from the Git checkout root. Akros refuses tracked paths,
+links and special files. Use -- before a literal path named --help or -h.";
+
 pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     let paths = arguments
-        .iter()
+        .splitn(2, |argument| argument == "--")
+        .flatten()
         .map(|value| value.to_str().ok_or("Cleanup paths must use UTF-8"))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     clean(&env::current_dir()?, &paths)

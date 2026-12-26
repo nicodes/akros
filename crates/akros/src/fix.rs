@@ -4,7 +4,7 @@ use std::env;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: akros fix delivery-refs [--check] [--format json]
+pub(super) const USAGE: &str = "Usage: akros fix delivery-refs [--check] [--format json]
 
 Set the komizo-ref input of each supported Komizo call to its uses pin.
 This covers packet delivery and the terminal notification in Deploy.
@@ -47,10 +47,6 @@ pub(super) fn run(arguments: &[OsString]) -> ExitCode {
     let mut rest = arguments.iter();
     while let Some(argument) = rest.next() {
         match argument.to_str() {
-            Some("--help" | "-h") => {
-                println!("{USAGE}");
-                return ExitCode::SUCCESS;
-            }
             Some("--check") if !check => check = true,
             Some("--format=json") if !format => format = true,
             Some("--format") if !format && rest.next().is_some_and(|value| value == "json") => {

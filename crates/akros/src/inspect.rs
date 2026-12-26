@@ -4,15 +4,11 @@ use std::env;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: akros inspect [--format json]";
+pub(super) const USAGE: &str = "Usage: akros inspect [--format json]";
 
 pub(super) fn run(arguments: &[OsString]) -> ExitCode {
     let json = match arguments {
         [] => false,
-        [help] if help == "--help" || help == "-h" => {
-            println!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
         [format, value] if format == "--format" && value == "json" => true,
         [format] if format == "--format=json" => true,
         _ => {

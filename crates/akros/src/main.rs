@@ -8,6 +8,7 @@ mod fix;
 mod fleet;
 mod github_artifacts;
 mod godot;
+mod help;
 mod inspect;
 mod lifecycle;
 mod process_output;
@@ -24,46 +25,12 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::process::ExitCode;
 
-const HELP: &str = "Usage: akros <command>
-
-Commands:
-  inspect   Describe the app and its declared commands [--format json]
-  doctor    Diagnose local configuration and Mise availability [--format json]
-  plan      Preview setup, build and test, or a single phase [--recipe ID | --changed PATH | --since REV]
-  changed-paths  Check whether a GitHub pull request changed any of the given paths
-  setup     Run the repository setup task
-  build     Build and verify outputs
-  test      Run implemented tests
-  dev       Start the declared development task
-  upgrade   Plan or apply reviewed workspace changes with --inventory FILE
-  fleet     Inspect dependencies, verify evidence and run resumable rollouts
-  operations  List, inspect or resume approved upgrades
-  recipe    Plan and run managed tests or shared security checks
-  check     Check the current repository [--format json|github]
-  fix       Align duplicate references: delivery-refs [--check] [--format json]
-  clean     Remove declared generated outputs
-  init      Scaffold an app with repeated --recipe NAME[:PATH] [--with-komizo]
-  template  Display a current recipe template
-  workflow  Render, check or update declared workflow files
-  merge     Check or reconcile dependency updates; merge status lists what needs somebody for --owner NAME
-  package   Archive a built application
-  release   Plan, verify, or publish an application release
-  godot     Validate native Godot tests and select suites for a shard
-  runtime-inputs  Prepare application runtime files from a manifest
-  help      Show available commands
-  version   Show the installed version";
-
 fn main() -> ExitCode {
     let arguments: Vec<_> = env::args_os().skip(1).collect();
+    if help::show(&arguments) {
+        return ExitCode::SUCCESS;
+    }
     match arguments.as_slice() {
-        [] => {
-            println!("{HELP}");
-            return ExitCode::SUCCESS;
-        }
-        [argument] if matches!(argument.to_str(), Some("help" | "--help" | "-h")) => {
-            println!("{HELP}");
-            return ExitCode::SUCCESS;
-        }
         [command, rest @ ..] if command == "inspect" => return inspect::run(rest),
         // Runs in the installed binary, so a repository pinned to an older Akros can repair the
         // references that its pinned check rejects.
@@ -72,28 +39,16 @@ fn main() -> ExitCode {
         [command, action, ..] if command == "workflow" && action == "update" => {
             return enrollment::finish(workflow::run(&arguments[1..]));
         }
-        [command, rest @ ..]
-            if command == "workflow" && rest.iter().any(|a| a == "--help" || a == "-h") =>
-        {
-            return enrollment::finish(workflow::run(rest));
-        }
         // Looks at many repositories, so the pin of the current one does not matter.
         [command, action, rest @ ..] if command == "merge" && action == "status" => {
             return enrollment::finish(reconciliation::status(rest));
         }
-        [command, rest @ ..]
-            if matches!(command.to_str(), Some("plan" | "doctor" | "setup"))
-                || (matches!(command.to_str(), Some("setup" | "dev" | "build" | "test"))
-                    && rest.iter().any(|a| a == "--help" || a == "-h")) =>
-        {
+        [command, rest @ ..] if matches!(command.to_str(), Some("plan" | "doctor" | "setup")) => {
             return lifecycle::run(command.to_str().unwrap(), rest);
         }
         [command, ..] if command == "upgrade" => {
             if !arguments.iter().any(|a| {
-                a == "--inventory"
-                    || a.to_str().is_some_and(|s| s.starts_with("--inventory="))
-                    || a == "--help"
-                    || a == "-h"
+                a == "--inventory" || a.to_str().is_some_and(|s| s.starts_with("--inventory="))
             }) {
                 println!(
                     "{}",
@@ -178,7 +133,7 @@ fn main() -> ExitCode {
             runtime::print_version();
         }
         _ => {
-            eprintln!("error: expected one command\n\n{HELP}");
+            eprintln!("error: expected one command\n\n{}", help::USAGE);
             return ExitCode::from(64);
         }
     }
@@ -186,8 +141,8 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn check_options(arguments: &[OsString]) -> ExitCode {
-    let options = clap::Command::new("akros check")
+fn check_cli() -> clap::Command {
+    clap::Command::new("akros check")
         .about("Check the current repository [--format json|github]")
         .arg(
             clap::Arg::new("format")
@@ -200,10 +155,12 @@ fn check_options(arguments: &[OsString]) -> ExitCode {
                 .value_name("RULE")
                 .conflicts_with("format"),
         )
-        .try_get_matches_from(
-            std::iter::once(OsStr::new("akros check"))
-                .chain(arguments.iter().map(OsString::as_os_str)),
-        );
+}
+
+fn check_options(arguments: &[OsString]) -> ExitCode {
+    let options = check_cli().try_get_matches_from(
+        std::iter::once(OsStr::new("akros check")).chain(arguments.iter().map(OsString::as_os_str)),
+    );
     let options = match options {
         Ok(options) => options,
         Err(error) => return enrollment::finish(Err(error.into())),

@@ -9,11 +9,7 @@ use std::process::{ExitCode, Stdio};
 const PHASES: [&str; 4] = ["setup", "build", "test", "dev"];
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-pub(super) fn run(command: &str, arguments: &[OsString]) -> ExitCode {
-    let json = arguments.iter().any(|a| a == "--format=json")
-        || arguments
-            .windows(2)
-            .any(|w| w[0] == "--format" && w[1] == "json");
+pub(super) fn cli(command: &str) -> Command {
     let mut cli = Command::new("akros")
         .bin_name(format!("akros {command}"))
         .arg(Arg::new("format").long("format").value_parser(["json"]));
@@ -43,7 +39,15 @@ pub(super) fn run(command: &str, arguments: &[OsString]) -> ExitCode {
                     ),
             );
     }
-    let args = match cli.try_get_matches_from(
+    cli
+}
+
+pub(super) fn run(command: &str, arguments: &[OsString]) -> ExitCode {
+    let json = arguments.iter().any(|a| a == "--format=json")
+        || arguments
+            .windows(2)
+            .any(|w| w[0] == "--format" && w[1] == "json");
+    let args = match cli(command).try_get_matches_from(
         std::iter::once(OsString::from("akros")).chain(arguments.iter().cloned()),
     ) {
         Ok(args) => args,

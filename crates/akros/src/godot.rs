@@ -6,6 +6,24 @@ use std::ffi::OsString;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+pub(super) fn cli(action: &str) -> clap::Command {
+    use crate::publication::cli;
+    match action {
+        "check" => cli("akros godot check", native_test::CHECK_FLAGS),
+        "test" => cli("akros godot test", native_test::TEST_FLAGS),
+        "suite" => cli("akros godot suite", native_test::SUITE_FLAGS),
+        "web-templates" => cli("akros godot web-templates", web_export::TEMPLATE_FLAGS),
+        "export-web" => cli("akros godot export-web", web_export::EXPORT_FLAGS),
+        "shard" => clap::Command::new("akros godot shard")
+            .override_usage("akros godot shard <INDEX/COUNT> <SUITE>..."),
+        _ => clap::Command::new("akros godot")
+            .override_usage(
+                "akros godot <check|test|suite|shard|web-templates|export-web> [OPTIONS]",
+            )
+            .about("Validate native Godot tests, select test shards, or prepare web exports"),
+    }
+}
+
 pub(super) fn run(arguments: &[OsString]) -> Result<()> {
     match arguments {
         [verb, options @ ..] if verb == "check" => native_test::game_check(options),

@@ -59,7 +59,7 @@ fn scan(root: &Path, step: &[String], structured: bool) -> Result<bool, Box<dyn 
     Ok(false)
 }
 
-pub(super) fn run(args: &[OsString]) -> ExitCode {
+pub(super) fn cli() -> Command {
     let mut command = Command::new("akros recipe security")
         .about("Run the pinned source scanner and selected dependency audits")
         .after_help(
@@ -109,7 +109,7 @@ pub(super) fn run(args: &[OsString]) -> ExitCode {
                 .help(format!("{help}; repeat for more")),
         );
     }
-    command = command
+    command
         .arg(
             Arg::new("deny")
                 .long("deny")
@@ -123,8 +123,11 @@ pub(super) fn run(args: &[OsString]) -> ExitCode {
                 .value_parser(LEVELS)
                 .default_value("high")
                 .help("The lowest severity that fails an npm or Bun audit"),
-        );
-    let args = match command.try_get_matches_from(
+        )
+}
+
+pub(super) fn run(args: &[OsString]) -> ExitCode {
+    let args = match cli().try_get_matches_from(
         std::iter::once(OsString::from("akros recipe security")).chain(args.iter().cloned()),
     ) {
         Ok(args) => args,
